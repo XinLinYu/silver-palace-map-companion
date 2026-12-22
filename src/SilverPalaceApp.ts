@@ -1395,8 +1395,10 @@ export class SilverPalaceApp {
           visibleAfterRestore &&
           pillMetrics.logicalWidth <= 50 &&
           pillMetrics.logicalHeight <= 50 &&
-          pillMetrics.hasLayered,
-        detail: `pillLogical=${Math.round(pillMetrics.logicalWidth)}x${Math.round(pillMetrics.logicalHeight)}px, hasLayered=${pillMetrics.hasLayered}, clickThrough=${pillMetrics.clickThroughState}, restoredVis=${visibleAfterRestore}`,
+          pillMetrics.hasLayered &&
+          pillMetrics.hasNoactivate &&
+          !pillMetrics.ownProcessForeground,
+        detail: `pillLogical=${Math.round(pillMetrics.logicalWidth)}x${Math.round(pillMetrics.logicalHeight)}px, hasLayered=${pillMetrics.hasLayered}, hasNoactivate=${pillMetrics.hasNoactivate}, ownFgWhilePill=${pillMetrics.ownProcessForeground}, clickThrough=${pillMetrics.clickThroughState}, restoredVis=${visibleAfterRestore}`,
       };
 
       // Vision index ready & live viewport sync IPC

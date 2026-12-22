@@ -13,7 +13,7 @@ use pack_loader::{
 };
 use screen_capture::{
     capture_rect_rgba, compute_minimap_roi_spec, detect_game_client_or_desktop_rect,
-    detect_unoccluded_game_minimap, MinimapCaptureGate, ScreenRect,
+    detect_unoccluded_game_minimap, find_game_window_hwnd, MinimapCaptureGate, ScreenRect,
 };
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -25,7 +25,7 @@ use storage::{
 };
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, Position, State, WindowEvent};
+use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
 use vision_sync::{extract_hud_minimap_patch, MapFeatureIndex, ViewportMatchResult};
 
 pub struct AppState {
@@ -37,6 +37,7 @@ pub struct AppState {
     pub vision_index: Mutex<Option<Arc<MapFeatureIndex>>>,
     pub tracker: Mutex<MinimapTrackerCore>,
     pub last_game_client_rect: Mutex<Option<ScreenRect>>,
+    pub last_external_hwnd: AtomicIsize,
     pub main_hwnd: AtomicIsize,
     pub mini_pill_mode: Mutex<bool>,
     pub pill_preferred: AtomicBool,
@@ -65,7 +66,9 @@ pub struct PillWindowMetrics {
     pub logical_height: f64,
     pub has_layered: bool,
     pub has_transparent_flag: bool,
+    pub has_noactivate: bool,
     pub click_through_state: bool,
+    pub own_process_foreground: bool,
 }
 
 struct TransitionGuard<'a>(&'a AtomicBool);
@@ -794,6 +797,261 @@ fn configure_pill_window_exstyle(
 ) {
 }
 
+/// Shows the floating pill window strictly without activating it (`SW_SHOWNOACTIVATE`) and
+/// without going through `tao::Window::set_visible(true)`, which clears `WS_EX_NOACTIVATE`
+/// and calls `ShowWindow(SW_SHOW)` (stealing foreground focus away from the game).
+#[cfg(windows)]
+fn show_pill_window_no_activate(
+    pill_win: &tauri::WebviewWindow,
+    click_through: bool,
+    always_on_top: bool,
+) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_SHOWNOACTIVATE};
+
+    configure_pill_window_exstyle(pill_win, click_through, always_on_top);
+    if let Ok(hwnd) = pill_win.hwnd() {
+        let raw_hwnd = hwnd.0 as windows_sys::Win32::Foundation::HWND;
+        unsafe {
+            let _ = ShowWindow(raw_hwnd, SW_SHOWNOACTIVATE);
+        }
+    }
+    configure_pill_window_exstyle(pill_win, click_through, always_on_top);
+}
+
+#[cfg(not(windows))]
+fn show_pill_window_no_activate(
+    pill_win: &tauri::WebviewWindow,
+    _click_through: bool,
+    _always_on_top: bool,
+) {
+    let _ = pill_win.show();
+}
+
+/// Hides the floating pill window directly via Win32 `SW_HIDE` without triggering
+/// `tao`'s cached style/exstyle rewrite.
+#[cfg(windows)]
+fn hide_pill_window_cleanly(pill_win: &tauri::WebviewWindow) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE};
+
+    if let Ok(hwnd) = pill_win.hwnd() {
+        let raw_hwnd = hwnd.0 as windows_sys::Win32::Foundation::HWND;
+        unsafe {
+            let _ = ShowWindow(raw_hwnd, SW_HIDE);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn hide_pill_window_cleanly(pill_win: &tauri::WebviewWindow) {
+    let _ = pill_win.hide();
+}
+
+#[cfg(windows)]
+fn move_pill_window_no_activate(pill_win: &tauri::WebviewWindow, x: i32, y: i32) {
+    set_window_pos_only(pill_win, x, y);
+}
+
+#[cfg(not(windows))]
+fn move_pill_window_no_activate(pill_win: &tauri::WebviewWindow, x: i32, y: i32) {
+    let _ = pill_win.set_position(tauri::Position::Physical(tauri::PhysicalPosition::new(x, y)));
+}
+
+#[cfg(windows)]
+fn is_ignored_restore_class(class_name: &str) -> bool {
+    matches!(
+        class_name,
+        "Shell_TrayWnd"
+            | "Shell_SecondaryTrayWnd"
+            | "NotifyIconOverflowWindow"
+            | "TopLevelWindowForOverflowXamlIsland"
+            | "Windows.UI.Core.CoreWindow"
+            | "MultitaskingViewFrame"
+            | "XamlExplorerHostIslandWindow"
+            | "Progman"
+            | "WorkerW"
+            | "IME"
+            | "MSCTFIME UI"
+            | "DummyDWMListenerWindow"
+            | "EdgeUiInputTopWndClass"
+    )
+}
+
+#[cfg(windows)]
+fn is_eligible_restore_target(raw_hwnd: isize, own_pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetClassNameW, GetWindowLongPtrW, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
+        IsWindow, IsWindowVisible, GWL_EXSTYLE, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    };
+
+    if raw_hwnd == 0 {
+        return false;
+    }
+    let hwnd = raw_hwnd as HWND;
+    unsafe {
+        if IsWindow(hwnd) == 0 || IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
+            return false;
+        }
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid == 0 || pid == own_pid {
+            return false;
+        }
+
+        let mut cls_buf = [0u16; 128];
+        let clen = GetClassNameW(hwnd, cls_buf.as_mut_ptr(), cls_buf.len() as i32);
+        if clen > 0 {
+            let cls = String::from_utf16_lossy(&cls_buf[..clen as usize]);
+            if is_ignored_restore_class(&cls) {
+                return false;
+            }
+        }
+
+        let mut title_buf = [0u16; 256];
+        let tlen = GetWindowTextW(hwnd, title_buf.as_mut_ptr(), title_buf.len() as i32);
+        let title = if tlen > 0 {
+            String::from_utf16_lossy(&title_buf[..tlen as usize])
+        } else {
+            String::new()
+        };
+        if screen_capture::is_self_window_title(&title) {
+            return false;
+        }
+
+        if !screen_capture::is_known_game_title(&title) {
+            let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            if (ex & ((WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW) as isize)) != 0 {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+#[cfg(windows)]
+fn is_own_process_foreground() -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, GetWindowThreadProcessId,
+    };
+
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.is_null() {
+            return false;
+        }
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(fg, &mut pid);
+        pid == std::process::id()
+    }
+}
+
+#[cfg(not(windows))]
+fn is_own_process_foreground() -> bool {
+    false
+}
+
+#[cfg(windows)]
+fn is_own_or_empty_foreground() -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, GetWindowThreadProcessId,
+    };
+
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.is_null() {
+            return true;
+        }
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(fg, &mut pid);
+        pid == 0 || pid == std::process::id()
+    }
+}
+
+#[cfg(not(windows))]
+fn is_own_or_empty_foreground() -> bool {
+    false
+}
+
+#[cfg(windows)]
+fn record_current_external_foreground(state: &AppState) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+
+    let fg = unsafe { GetForegroundWindow() };
+    let raw = fg as isize;
+    if is_eligible_restore_target(raw, std::process::id()) {
+        state.last_external_hwnd.store(raw, Ordering::SeqCst);
+    }
+}
+
+#[cfg(not(windows))]
+fn record_current_external_foreground(_state: &AppState) {}
+
+#[cfg(windows)]
+fn resolve_restore_focus_target(state: &AppState) -> Option<isize> {
+    let own_pid = std::process::id();
+    let last = state.last_external_hwnd.load(Ordering::Relaxed);
+    if is_eligible_restore_target(last, own_pid) {
+        return Some(last);
+    }
+    find_game_window_hwnd().filter(|&h| is_eligible_restore_target(h, own_pid))
+}
+
+#[cfg(not(windows))]
+fn resolve_restore_focus_target(_state: &AppState) -> Option<isize> {
+    None
+}
+
+#[cfg(windows)]
+fn restore_focus_to_hwnd(target_raw: isize) -> bool {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        AllowSetForegroundWindow, GetForegroundWindow, GetWindowThreadProcessId,
+        SetForegroundWindow,
+    };
+
+    if !is_eligible_restore_target(target_raw, std::process::id()) {
+        return false;
+    }
+    let target = target_raw as HWND;
+    unsafe {
+        if GetForegroundWindow() == target {
+            return true;
+        }
+        let mut target_pid: u32 = 0;
+        GetWindowThreadProcessId(target, &mut target_pid);
+        if target_pid != 0 {
+            let _ = AllowSetForegroundWindow(target_pid);
+        }
+        let _ = SetForegroundWindow(target);
+        GetForegroundWindow() == target
+    }
+}
+
+#[cfg(not(windows))]
+fn restore_focus_to_hwnd(_target_raw: isize) -> bool {
+    false
+}
+
+#[cfg(windows)]
+fn strip_main_transparent_exstyle(window: &tauri::WebviewWindow) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetWindowLongPtrW, SetWindowLongPtrW, GWL_EXSTYLE, WS_EX_TRANSPARENT,
+    };
+
+    if let Ok(hwnd) = window.hwnd() {
+        let raw_hwnd = hwnd.0 as windows_sys::Win32::Foundation::HWND;
+        unsafe {
+            let ex = GetWindowLongPtrW(raw_hwnd, GWL_EXSTYLE);
+            if (ex & (WS_EX_TRANSPARENT as isize)) != 0 {
+                SetWindowLongPtrW(raw_hwnd, GWL_EXSTYLE, ex & !(WS_EX_TRANSPARENT as isize));
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn strip_main_transparent_exstyle(_window: &tauri::WebviewWindow) {}
+
 #[cfg(windows)]
 fn query_pill_should_be_interactive() -> bool {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_MENU};
@@ -819,13 +1077,13 @@ fn query_pill_should_be_interactive() -> bool {
 }
 
 #[cfg(windows)]
-fn read_pill_win32_flags(pill_win: &tauri::WebviewWindow) -> (bool, bool) {
+fn read_pill_win32_flags(pill_win: &tauri::WebviewWindow) -> (bool, bool, bool) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetWindowLongPtrW, GWL_EXSTYLE, WS_EX_LAYERED, WS_EX_TRANSPARENT,
+        GetWindowLongPtrW, GWL_EXSTYLE, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TRANSPARENT,
     };
 
     let Ok(hwnd) = pill_win.hwnd() else {
-        return (false, false);
+        return (false, false, false);
     };
     let raw_hwnd = hwnd.0 as windows_sys::Win32::Foundation::HWND;
     unsafe {
@@ -833,13 +1091,14 @@ fn read_pill_win32_flags(pill_win: &tauri::WebviewWindow) -> (bool, bool) {
         (
             (ex & (WS_EX_LAYERED as isize)) != 0,
             (ex & (WS_EX_TRANSPARENT as isize)) != 0,
+            (ex & (WS_EX_NOACTIVATE as isize)) != 0,
         )
     }
 }
 
 #[cfg(not(windows))]
-fn read_pill_win32_flags(_pill_win: &tauri::WebviewWindow) -> (bool, bool) {
-    (true, false)
+fn read_pill_win32_flags(_pill_win: &tauri::WebviewWindow) -> (bool, bool, bool) {
+    (true, false, true)
 }
 
 #[cfg(windows)]
@@ -871,7 +1130,7 @@ fn disable_dwm_transitions(_window: &tauri::WebviewWindow) {}
 fn hide_main_window_instant(window: &tauri::WebviewWindow) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GetWindowLongPtrW, SetLayeredWindowAttributes, SetWindowLongPtrW, ShowWindow, GWL_EXSTYLE,
-        LWA_ALPHA, SW_HIDE, WS_EX_LAYERED,
+        LWA_ALPHA, SW_HIDE, WS_EX_LAYERED, WS_EX_TRANSPARENT,
     };
 
     if let Ok(hwnd) = window.hwnd() {
@@ -883,6 +1142,14 @@ fn hide_main_window_instant(window: &tauri::WebviewWindow) {
             }
             let _ = SetLayeredWindowAttributes(raw_hwnd, 0, 0, LWA_ALPHA);
             let _ = ShowWindow(raw_hwnd, SW_HIDE);
+            let ex_after = GetWindowLongPtrW(raw_hwnd, GWL_EXSTYLE);
+            if (ex_after & (WS_EX_TRANSPARENT as isize)) != 0 {
+                SetWindowLongPtrW(
+                    raw_hwnd,
+                    GWL_EXSTYLE,
+                    ex_after & !(WS_EX_TRANSPARENT as isize),
+                );
+            }
         }
     }
     let _ = window.hide();
@@ -891,6 +1158,51 @@ fn hide_main_window_instant(window: &tauri::WebviewWindow) {
 #[cfg(not(windows))]
 fn hide_main_window_instant(window: &tauri::WebviewWindow) {
     let _ = window.hide();
+}
+
+/// Transfers foreground focus back to `restore_target` (typically the game window) while our
+/// process still holds Win32 foreground rights, making `main_win` temporarily click-through at
+/// alpha 0 so immediate hit-tests during target `WM_ACTIVATE` pass through to the game, then
+/// hides `main_win` cleanly and verifies focus landed outside our process.
+#[cfg(windows)]
+fn hide_main_and_restore_focus(main_win: &tauri::WebviewWindow, restore_target: Option<isize>) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetWindowLongPtrW, SetLayeredWindowAttributes, SetWindowLongPtrW, GWL_EXSTYLE, LWA_ALPHA,
+        WS_EX_LAYERED, WS_EX_TRANSPARENT,
+    };
+
+    let can_transfer = is_own_or_empty_foreground();
+    if can_transfer {
+        if let Some(target) = restore_target {
+            if let Ok(hwnd) = main_win.hwnd() {
+                let raw_hwnd = hwnd.0 as windows_sys::Win32::Foundation::HWND;
+                unsafe {
+                    let ex = GetWindowLongPtrW(raw_hwnd, GWL_EXSTYLE);
+                    let want = ex | ((WS_EX_LAYERED | WS_EX_TRANSPARENT) as isize);
+                    if want != ex {
+                        SetWindowLongPtrW(raw_hwnd, GWL_EXSTYLE, want);
+                    }
+                    let _ = SetLayeredWindowAttributes(raw_hwnd, 0, 0, LWA_ALPHA);
+                }
+            }
+            let _ = restore_focus_to_hwnd(target);
+        }
+    }
+
+    hide_main_window_instant(main_win);
+
+    if can_transfer {
+        if let Some(target) = restore_target {
+            if is_own_or_empty_foreground() {
+                let _ = restore_focus_to_hwnd(target);
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn hide_main_and_restore_focus(main_win: &tauri::WebviewWindow, _restore_target: Option<isize>) {
+    hide_main_window_instant(main_win);
 }
 
 #[cfg(windows)]
@@ -1025,10 +1337,11 @@ fn show_main_window_cleanly(app: &AppHandle, main_win: &tauri::WebviewWindow, st
     }
     if let Some(pill_win) = app.get_webview_window("pill") {
         if pill_win.is_visible().unwrap_or(false) {
-            let _ = pill_win.hide();
+            hide_pill_window_cleanly(&pill_win);
         }
     }
     state.minimized_by_anim.store(false, Ordering::SeqCst);
+    strip_main_transparent_exstyle(main_win);
     if main_win.is_minimized().unwrap_or(false) {
         let _ = main_win.unminimize();
         if was_max {
@@ -1046,7 +1359,7 @@ fn position_pill_window(pill_win: &tauri::WebviewWindow, state: &AppState) {
         if px > -20000 && py > -20000 {
             let pill_phys = (44.0 * pill_win.scale_factor().unwrap_or(1.0)).round() as i32;
             let (cx, cy) = clamp_pos_to_monitor(pill_win, px, py, pill_phys, pill_phys);
-            let _ = pill_win.set_position(Position::Physical(PhysicalPosition::new(cx, cy)));
+            move_pill_window_no_activate(pill_win, cx, cy);
             return;
         }
     }
@@ -1057,7 +1370,7 @@ fn position_pill_window(pill_win: &tauri::WebviewWindow, state: &AppState) {
         let margin_y = (96.0 * mon.scale_factor()).round() as i32;
         let px = mp.x + (ms.width as i32) - margin_x;
         let py = mp.y + margin_y;
-        let _ = pill_win.set_position(Position::Physical(PhysicalPosition::new(px.max(mp.x), py)));
+        move_pill_window_no_activate(pill_win, px.max(mp.x), py);
     }
 }
 
@@ -1217,6 +1530,7 @@ fn start_pill_clickthrough_guard(app: AppHandle) {
         let mut watchdog_ticks: u32 = 0;
         loop {
             let state = app.state::<AppState>();
+            record_current_external_foreground(&state);
             let is_pill = state.mini_pill_mode.lock().map(|g| *g).unwrap_or(false);
             if !is_pill {
                 watchdog_ticks = 0;
@@ -1268,7 +1582,7 @@ fn start_pill_clickthrough_guard(app: AppHandle) {
                                 *g = false;
                             }
                             if let Some(pill_win) = app_w.get_webview_window("pill") {
-                                let _ = pill_win.hide();
+                                hide_pill_window_cleanly(&pill_win);
                             }
                             let _ = app_w.emit("pill-mode-changed", false);
                             return;
@@ -1283,16 +1597,16 @@ fn start_pill_clickthrough_guard(app: AppHandle) {
                                 &pill_win, pos.x, pos.y, pill_phys, pill_phys,
                             );
                             if (cx - pos.x).abs() > 2 || (cy - pos.y).abs() > 2 {
-                                let _ = pill_win
-                                    .set_position(Position::Physical(PhysicalPosition::new(cx, cy)));
+                                move_pill_window_no_activate(&pill_win, cx, cy);
                             }
                         } else {
                             position_pill_window(&pill_win, &st);
                         }
                         if !visible {
-                            let _ = pill_win.show();
+                            show_pill_window_no_activate(&pill_win, want_click_through, always_on_top);
+                        } else {
+                            configure_pill_window_exstyle(&pill_win, want_click_through, always_on_top);
                         }
-                        configure_pill_window_exstyle(&pill_win, want_click_through, always_on_top);
                     }
                 });
             }
@@ -1657,6 +1971,7 @@ async fn perform_clean_viewport_sync(
     expand_if_pill: bool,
 ) -> Result<ViewportMatchResult, String> {
     let state = app.state::<AppState>();
+    record_current_external_foreground(&state);
     let _guard = acquire_transition_wait(&state).await?;
 
     let idx = match state.vision_index.lock().ok().and_then(|g| g.clone()) {
@@ -1691,7 +2006,7 @@ async fn perform_clean_viewport_sync(
                     if expand_if_pill {
                         save_current_pill_position(&pill_win, &st);
                     }
-                    let _ = pill_win.hide();
+                    hide_pill_window_cleanly(&pill_win);
                     hid_pill = true;
                 }
             }
@@ -1728,8 +2043,7 @@ async fn perform_clean_viewport_sync(
             } else if was_pill && did_hide_pill {
                 if let Some(pill_win) = app_c.get_webview_window("pill") {
                     let ct = st.pill_click_through.load(Ordering::Relaxed);
-                    let _ = pill_win.show();
-                    configure_pill_window_exstyle(&pill_win, ct, always_on_top);
+                    show_pill_window_no_activate(&pill_win, ct, always_on_top);
                 }
             } else if did_hide_main {
                 if let Some(main_win) = app_c.get_webview_window("main") {
@@ -1771,10 +2085,11 @@ fn show_main_window_at_zero_alpha(
     }
     if let Some(pill_win) = app.get_webview_window("pill") {
         if pill_win.is_visible().unwrap_or(false) {
-            let _ = pill_win.hide();
+            hide_pill_window_cleanly(&pill_win);
         }
     }
     state.minimized_by_anim.store(false, Ordering::SeqCst);
+    strip_main_transparent_exstyle(main_win);
     apply_raw_window_alpha(main_win, 0, false);
     if main_win.is_minimized().unwrap_or(false) {
         let _ = main_win.unminimize();
@@ -1791,8 +2106,9 @@ fn show_main_window_at_zero_alpha(
 /// Shared collapse-to-pill implementation (caller must already hold `TransitionGuard`).
 async fn collapse_main_to_pill_inner(app: AppHandle) -> Result<bool, String> {
     let state = app.state::<AppState>();
-    let interactive_now = query_pill_should_be_interactive();
-    let init_click_through = !interactive_now;
+    // Start click-through on collapse so the pill never intercepts mouse input when returning
+    // to 3D gameplay; the 60ms guard immediately unlocks it if a visible cursor remains.
+    let init_click_through = true;
     state
         .pill_click_through
         .store(init_click_through, Ordering::SeqCst);
@@ -1832,20 +2148,30 @@ async fn collapse_main_to_pill_inner(app: AppHandle) -> Result<bool, String> {
             .get_webview_window("pill")
             .ok_or_else(|| "浮球窗口不存在".to_string())?;
 
+        let restore_target = resolve_restore_focus_target(&st);
         if let Ok(mut g) = st.mini_pill_mode.lock() {
             *g = true;
         }
         st.minimized_by_anim.store(false, Ordering::SeqCst);
+
+        // Hand foreground focus back to the game/external window and hide `main` BEFORE
+        // revealing `pill` via SW_SHOWNOACTIVATE so the pill can never steal focus.
+        hide_main_and_restore_focus(&main_win, restore_target);
+
         position_pill_window(&pill_win, &st);
         disable_dwm_transitions(&pill_win);
-        let _ = pill_win.show();
-        configure_pill_window_exstyle(&pill_win, init_click_through, always_on_top);
-        hide_main_window_instant(&main_win);
+        show_pill_window_no_activate(&pill_win, init_click_through, always_on_top);
+
+        if let Some(target) = restore_target {
+            if is_own_or_empty_foreground() {
+                let _ = restore_focus_to_hwnd(target);
+            }
+        }
         Ok(())
     })
     .await??;
 
-    let _ = app.emit("pill-interactive-changed", interactive_now);
+    let _ = app.emit("pill-interactive-changed", false);
     let _ = app.emit("pill-appear", true);
     let _ = app.emit("pill-mode-changed", true);
     emit_window_anim(&app, "idle", was_max, 0);
@@ -1865,6 +2191,7 @@ async fn expand_main_window_smoothly(
     sync_on_expand: bool,
 ) -> Result<bool, String> {
     let state = app.state::<AppState>();
+    record_current_external_foreground(&state);
     let (auto_sync, live_track, window_minutes) = state
         .config
         .lock()
@@ -1928,7 +2255,7 @@ async fn expand_main_window_smoothly(
                 let app_hp = app.clone();
                 let _ = on_main_thread(&app, move || {
                     if let Some(pill_win) = app_hp.get_webview_window("pill") {
-                        let _ = pill_win.hide();
+                        hide_pill_window_cleanly(&pill_win);
                     }
                 })
                 .await;
@@ -2010,7 +2337,7 @@ async fn expand_main_window_smoothly(
                     let app_hp = app.clone();
                     let _ = on_main_thread(&app, move || {
                         if let Some(pill_win) = app_hp.get_webview_window("pill") {
-                            let _ = pill_win.hide();
+                            hide_pill_window_cleanly(&pill_win);
                         }
                     })
                     .await;
@@ -2092,6 +2419,9 @@ async fn switch_mini_pill_mode(
     sync_on_expand: bool,
 ) -> Result<bool, String> {
     let state = app.state::<AppState>();
+    if !collapsed {
+        record_current_external_foreground(&state);
+    }
     let _guard = acquire_transition_wait(&state).await?;
 
     if collapsed {
@@ -2103,6 +2433,7 @@ async fn switch_mini_pill_mode(
 }
 
 fn handle_hotkey_toggle_and_sync(app: &AppHandle) {
+    record_current_external_foreground(&app.state::<AppState>());
     let app_clone = app.clone();
     tauri::async_runtime::spawn(async move {
         let state = app_clone.state::<AppState>();
@@ -2145,8 +2476,9 @@ fn handle_hotkey_toggle_and_sync(app: &AppHandle) {
             let _ = on_main_thread(&app_clone, move || {
                 let st = app_h.state::<AppState>();
                 if let Some(main_win) = app_h.get_webview_window("main") {
+                    let restore_target = resolve_restore_focus_target(&st);
                     save_current_expanded_rect(&main_win, &st);
-                    hide_main_window_instant(&main_win);
+                    hide_main_and_restore_focus(&main_win, restore_target);
                 }
             })
             .await;
@@ -2156,6 +2488,7 @@ fn handle_hotkey_toggle_and_sync(app: &AppHandle) {
 }
 
 fn handle_hotkey_sync_now(app: &AppHandle) {
+    record_current_external_foreground(&app.state::<AppState>());
     let app_clone = app.clone();
     tauri::async_runtime::spawn(async move {
         let _ = perform_clean_viewport_sync(app_clone, true, true).await;
@@ -2289,13 +2622,15 @@ async fn get_pill_window_metrics(app: AppHandle) -> Result<PillWindowMetrics, St
         let sz = pill
             .outer_size()
             .map_err(|e| format!("读取浮球尺寸失败: {}", e))?;
-        let (has_layered, has_transparent_flag) = read_pill_win32_flags(&pill);
+        let (has_layered, has_transparent_flag, has_noactivate) = read_pill_win32_flags(&pill);
         Ok(PillWindowMetrics {
             logical_width: sz.width as f64 / scale,
             logical_height: sz.height as f64 / scale,
             has_layered,
             has_transparent_flag,
+            has_noactivate,
             click_through_state: st.pill_click_through.load(Ordering::Relaxed),
+            own_process_foreground: is_own_process_foreground(),
         })
     })
     .await?
@@ -2424,6 +2759,7 @@ fn update_config(
                     let _ = w.set_always_on_top(aot);
                 }
                 if let Some(p) = app_c.get_webview_window("pill") {
+                    #[cfg(not(windows))]
                     let _ = p.set_always_on_top(aot);
                     if p.is_visible().unwrap_or(false) {
                         let ct = st.pill_click_through.load(Ordering::Relaxed);
@@ -2802,6 +3138,11 @@ async fn animate_minimize(app: AppHandle) -> Result<(), String> {
     };
     let _ = on_main_thread(&app, move || {
         let st = app_fin.state::<AppState>();
+        let restore_target = if is_own_or_empty_foreground() {
+            resolve_restore_focus_target(&st)
+        } else {
+            None
+        };
         if let Some(win) = app_fin.get_webview_window("main") {
             if let Some((ox, oy)) = orig_pos {
                 set_window_pos_only(&win, ox, oy);
@@ -2810,6 +3151,11 @@ async fn animate_minimize(app: AppHandle) -> Result<(), String> {
             // Mark minimized_by_anim strictly AFTER win.minimize() on main thread so no pre-minimize
             // Resized/Focused event can prematurely consume the flag and leave alpha at 0.
             st.minimized_by_anim.store(true, Ordering::SeqCst);
+            if let Some(target) = restore_target {
+                if is_own_or_empty_foreground() {
+                    let _ = restore_focus_to_hwnd(target);
+                }
+            }
         }
     })
     .await;
@@ -2857,17 +3203,18 @@ async fn hide_to_tray(app: AppHandle) {
                 prev
             })
             .unwrap_or(false);
+        let restore_target = resolve_restore_focus_target(&st);
         st.minimized_by_anim.store(false, Ordering::SeqCst);
-        if let Some(main_win) = app_c.get_webview_window("main") {
-            if main_win.is_visible().unwrap_or(false) {
-                save_current_expanded_rect(&main_win, &st);
-                hide_main_window_instant(&main_win);
-            }
-        }
         if let Some(pill_win) = app_c.get_webview_window("pill") {
             if pill_win.is_visible().unwrap_or(false) {
                 save_current_pill_position(&pill_win, &st);
-                let _ = pill_win.hide();
+                hide_pill_window_cleanly(&pill_win);
+            }
+        }
+        if let Some(main_win) = app_c.get_webview_window("main") {
+            if main_win.is_visible().unwrap_or(false) {
+                save_current_expanded_rect(&main_win, &st);
+                hide_main_and_restore_focus(&main_win, restore_target);
             }
         }
         prev_pill
@@ -2967,7 +3314,11 @@ pub fn run() {
                         let state = app_handle.state::<AppState>();
                         let is_pill = state.mini_pill_mode.lock().map(|g| *g).unwrap_or(false);
                         if !is_pill {
-                            let _ = window.hide();
+                            if let Some(pill_win) = app_handle.get_webview_window("pill") {
+                                hide_pill_window_cleanly(&pill_win);
+                            } else {
+                                let _ = window.hide();
+                            }
                         }
                     }
                     _ => {}
@@ -3041,7 +3392,7 @@ pub fn run() {
                             .unwrap_or(false);
                         if was_pill {
                             if let Some(pill_win) = app_handle.get_webview_window("pill") {
-                                let _ = pill_win.hide();
+                                hide_pill_window_cleanly(&pill_win);
                             }
                             let _ = app_handle.emit("pill-mode-changed", false);
                         }
@@ -3199,6 +3550,7 @@ pub fn run() {
                 vision_index: Mutex::new(None),
                 tracker: Mutex::new(MinimapTrackerCore::new()),
                 last_game_client_rect: Mutex::new(None),
+                last_external_hwnd: AtomicIsize::new(0),
                 main_hwnd: AtomicIsize::new(0),
                 mini_pill_mode: Mutex::new(false),
                 pill_preferred: AtomicBool::new(true),
@@ -3231,6 +3583,7 @@ pub fn run() {
             }
             if let Some(pill) = app.get_webview_window("pill") {
                 disable_dwm_transitions(&pill);
+                #[cfg(not(windows))]
                 let _ = pill.set_always_on_top(always_on_top);
                 let st = app.state::<AppState>();
                 position_pill_window(&pill, &st);
@@ -3444,5 +3797,79 @@ mod security_audit_tests {
         // Spring overshoot curve exceeds 1.0 before settling at 1.0
         let spring_peak = eval_cubic_bezier(0.34, 1.48, 0.64, 1.0, 0.55);
         assert!(spring_peak > 1.01, "Spring bezier should overshoot 1.0, got {}", spring_peak);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn restore_focus_class_filter_and_noactivate_pill_preserve_foreground() {
+        use crate::{is_eligible_restore_target, is_ignored_restore_class};
+        use std::ptr;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, GetForegroundWindow, IsWindowVisible, SetWindowPos,
+            ShowWindow, HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+            SWP_NOSENDCHANGING, SW_SHOWNOACTIVATE, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+            WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
+        };
+
+        assert!(is_ignored_restore_class("Shell_TrayWnd"));
+        assert!(is_ignored_restore_class("Progman"));
+        assert!(is_ignored_restore_class("WorkerW"));
+        assert!(is_ignored_restore_class("IME"));
+        assert!(is_ignored_restore_class("NotifyIconOverflowWindow"));
+        assert!(!is_ignored_restore_class("UnrealWindow"));
+        assert!(!is_ignored_restore_class("UnityWndClass"));
+        assert!(!is_eligible_restore_target(0, std::process::id()));
+
+        // Verify creating and revealing a pill-style popup via SW_SHOWNOACTIVATE never steals
+        // foreground focus and is rejected as an external restore target (own PID).
+        let class_name: Vec<u16> = "STATIC\0".encode_utf16().collect();
+        let title: Vec<u16> = "PillNoActivateTest\0".encode_utf16().collect();
+        let fg_before = unsafe { GetForegroundWindow() };
+        let test_hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT,
+                class_name.as_ptr(),
+                title.as_ptr(),
+                WS_POPUP,
+                8,
+                8,
+                44,
+                44,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null(),
+            )
+        };
+        assert!(!test_hwnd.is_null(), "Failed to create Win32 test popup window");
+        unsafe {
+            let _ = ShowWindow(test_hwnd, SW_SHOWNOACTIVATE);
+            let _ = SetWindowPos(
+                test_hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                44,
+                44,
+                SWP_NOMOVE | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_NOSENDCHANGING,
+            );
+            assert_ne!(IsWindowVisible(test_hwnd), 0);
+            let fg_after = GetForegroundWindow();
+            assert_ne!(
+                fg_after, test_hwnd,
+                "SW_SHOWNOACTIVATE pill window must never become foreground"
+            );
+            if !fg_before.is_null() {
+                assert_eq!(
+                    fg_after, fg_before,
+                    "Revealing pill must preserve the existing foreground window"
+                );
+            }
+            assert!(
+                !is_eligible_restore_target(test_hwnd as isize, std::process::id()),
+                "Own-process window must never be selected as external restore target"
+            );
+            let _ = DestroyWindow(test_hwnd);
+        }
     }
 }

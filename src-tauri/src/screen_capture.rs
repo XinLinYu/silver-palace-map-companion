@@ -362,12 +362,22 @@ pub fn capture_primary_desktop_gray() -> Result<GrayImage, String> {
 }
 
 #[cfg(windows)]
+pub fn is_self_window_title(title: &str) -> bool {
+    is_self_title(title)
+}
+
+#[cfg(windows)]
 fn is_self_title(title: &str) -> bool {
     title.contains("寻迹图鉴")
         || title.contains("地图悬浮助手")
         || title.contains("寻迹浮球")
         || title.contains("地图浮球")
         || title.contains("SilverPalaceMapCompanion")
+}
+
+#[cfg(windows)]
+pub fn is_known_game_title(title: &str) -> bool {
+    is_game_title(title)
 }
 
 #[cfg(windows)]
@@ -692,6 +702,56 @@ pub fn detect_unoccluded_game_minimap(
     last_client_rect: Option<ScreenRect>,
 ) -> MinimapCaptureGate {
     MinimapCaptureGate::Occluded(last_client_rect)
+}
+
+/// Finds the topmost visible, non-minimized game client window handle (`HWND` as `isize`).
+/// Uses standard window enumeration and title/geometry checks only (zero process handles).
+#[cfg(windows)]
+pub fn find_game_window_hwnd() -> Option<isize> {
+    use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindowTextW, IsIconic, IsWindowVisible,
+    };
+
+    struct FindGameHwndCtx {
+        found: Option<isize>,
+    }
+
+    unsafe extern "system" fn find_game_hwnd_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = &mut *(lparam as *mut FindGameHwndCtx);
+        if IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 || is_window_cloaked(hwnd) {
+            return 1;
+        }
+        let mut title_buf = [0u16; 256];
+        let tlen = GetWindowTextW(hwnd, title_buf.as_mut_ptr(), title_buf.len() as i32);
+        if tlen <= 0 {
+            return 1;
+        }
+        let title = String::from_utf16_lossy(&title_buf[..tlen as usize]);
+        if is_game_title(&title) {
+            if let Some(rc) = get_client_screen_rect(hwnd) {
+                if rc.x > -16000 && rc.y > -16000 {
+                    ctx.found = Some(hwnd as isize);
+                    return 0;
+                }
+            }
+        }
+        1
+    }
+
+    let mut ctx = FindGameHwndCtx { found: None };
+    unsafe {
+        EnumWindows(
+            Some(find_game_hwnd_proc),
+            &mut ctx as *mut FindGameHwndCtx as LPARAM,
+        );
+    }
+    ctx.found
+}
+
+#[cfg(not(windows))]
+pub fn find_game_window_hwnd() -> Option<isize> {
+    None
 }
 
 /// Locates the best full-screen / windowed game client capture rectangle (supporting windowed mode

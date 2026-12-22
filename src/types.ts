@@ -81,7 +81,9 @@ export interface PillWindowMetrics {
   logicalHeight: number;
   hasLayered: boolean;
   hasTransparentFlag: boolean;
+  hasNoactivate: boolean;
   clickThroughState: boolean;
+  ownProcessForeground: boolean;
 }
 
 export interface ProgressSnapshotMeta {
