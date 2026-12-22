@@ -18,7 +18,7 @@ pub const DEFAULT_HIDDEN_REFRESHABLE_ITEMS: &[&str] = &[
 pub const VALID_ELEVATION_LEVELS: &[&str] = &["air", "high", "indoor", "ground", "low", "unknown"];
 const MAX_HISTORY_SNAPSHOTS: usize = 5;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WindowRect {
     pub x: i32,

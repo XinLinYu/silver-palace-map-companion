@@ -21,7 +21,11 @@ import {
   getVisualSpec,
   packAssetUrl,
 } from './markerVisuals';
-import { buildMarkerStaticHaystack, markerMatchesSearchQuery } from './searchMatch';
+import {
+  buildMarkerSearchIndex,
+  queryMarkerSearchIndex,
+  type MarkerSearchIndexEntry,
+} from './searchMatch';
 import type {
   ActiveMapView,
   AppBootstrapPayload,
@@ -84,7 +88,9 @@ export class SilverPalaceApp {
   private selectedMarker: MarkerRecord | null = null;
   private selectedSiblings: MarkerRecord[] = [];
   private searchQuery = '';
+  private searchIndex: MarkerSearchIndexEntry[] = [];
   private searchMatches: MarkerRecord[] = [];
+  private searchMatchIdSet = new Set<string>();
   private activeSearchIndex = -1;
   private sidebarCollapsed = false;
   private visionReady = false;
@@ -147,11 +153,15 @@ export class SilverPalaceApp {
           <aside class="sidebar" id="sidebar"></aside>
           <main class="map-stage">
             <div id="mapCanvas"></div>
-            <div class="map-status-banner" id="statusBanner"></div>
-            <div class="floor-bar" id="floorBar" hidden></div>
+            <div class="top-hud-stack" id="topHudStack">
+              <div class="floor-bar" id="floorBar" hidden></div>
+              <div class="map-status-banner" id="statusBanner"></div>
+            </div>
             <div class="detail-popover" id="detailPopover" hidden></div>
-            <div class="box-select-bar" id="boxSelectBar" hidden></div>
-            <div class="undo-toast" id="undoToast" hidden></div>
+            <div class="bottom-hud-stack" id="bottomHudStack">
+              <div class="undo-toast" id="undoToast" hidden></div>
+              <div class="box-select-bar" id="boxSelectBar" hidden></div>
+            </div>
             <button type="button" class="recenter-fab" id="btnRecenterFab" hidden>
               ${iconHtml('locateFixed', 16)}
               <span>回到人物位置</span>
@@ -194,8 +204,8 @@ export class SilverPalaceApp {
       if (!this.windowAnimActive) {
         void this.refreshMaximizedState();
       }
-      // On narrow windows (<= 840px), auto-collapse sidebar if detail popover is open so they never overlap
-      if (window.innerWidth <= 840 && this.selectedMarker && !this.sidebarCollapsed) {
+      // On narrow windows (<= 960px), auto-collapse sidebar if detail popover is open so HUD bars & detail never overlap
+      if (window.innerWidth <= 960 && this.selectedMarker && !this.sidebarCollapsed) {
         this.setSidebarCollapsed(true);
       }
     });
@@ -246,7 +256,7 @@ export class SilverPalaceApp {
       onSelectMarker: (marker, siblings) => {
         this.selectedMarker = marker;
         this.selectedSiblings = siblings;
-        if (marker && window.innerWidth <= 840 && !this.sidebarCollapsed) {
+        if (marker && window.innerWidth <= 960 && !this.sidebarCollapsed) {
           this.setSidebarCollapsed(true);
         }
         this.renderDetail();
@@ -271,6 +281,9 @@ export class SilverPalaceApp {
         }
       },
       onFollowLockChange: (locked, hasPose) => {
+        if (this.followLocked === locked && this.hasPlayerPose === hasPose) {
+          return;
+        }
         this.followLocked = locked;
         this.hasPlayerPose = hasPose;
         this.updateRecenterFab();
@@ -282,7 +295,7 @@ export class SilverPalaceApp {
       onToggleSidebar: () => {
         const nextCollapsed = !this.sidebarCollapsed;
         this.setSidebarCollapsed(nextCollapsed);
-        if (!nextCollapsed && window.innerWidth <= 840 && this.selectedMarker) {
+        if (!nextCollapsed && window.innerWidth <= 960 && this.selectedMarker) {
           this.selectedMarker = null;
           this.selectedSiblings = [];
           this.syncMapState();
@@ -719,27 +732,31 @@ export class SilverPalaceApp {
     }, 160);
   }
 
+  private rebuildSearchIndex(): void {
+    this.searchIndex = this.pack ? buildMarkerSearchIndex(this.pack.markers) : [];
+  }
+
   private recomputeSearchMatches(): void {
-    const q = this.searchQuery.trim().toLowerCase();
+    const q = this.searchQuery.trim();
     if (!q || !this.pack) {
       this.searchMatches = [];
+      this.searchMatchIdSet = new Set();
       this.activeSearchIndex = -1;
       return;
     }
-    const matched = this.pack.markers.filter((m) => {
-      const elev = resolveMarkerElevation(m, this.progress.elevationOverrides);
-      const staticHay = buildMarkerStaticHaystack(m);
-      return markerMatchesSearchQuery(m, q, staticHay, elev, this.progress.notes[m.id]);
-    });
-    // Sort uncollected items before collected items for faster hunting
-    matched.sort((a, b) => {
-      const da = this.collectedSet.has(a.id) ? 1 : 0;
-      const db = this.collectedSet.has(b.id) ? 1 : 0;
-      if (da !== db) return da - db;
-      return a.id.localeCompare(b.id);
-    });
-    this.searchMatches = matched;
-    this.activeSearchIndex = matched.length > 0 ? 0 : -1;
+    if (this.searchIndex.length !== this.pack.markers.length) {
+      this.rebuildSearchIndex();
+    }
+    const res = queryMarkerSearchIndex(
+      this.searchIndex,
+      q,
+      this.collectedSet,
+      this.progress.notes,
+      (m) => resolveMarkerElevation(m, this.progress.elevationOverrides),
+    );
+    this.searchMatches = res.matches;
+    this.searchMatchIdSet = res.matchIdSet;
+    this.activeSearchIndex = res.matches.length > 0 ? 0 : -1;
   }
 
   private async bindBackendEvents(): Promise<void> {
@@ -849,6 +866,7 @@ export class SilverPalaceApp {
 
     if (data.pack) {
       this.pack = data.pack;
+      this.rebuildSearchIndex();
       this.mapCanvas.setPack(data.pack);
       this.modalVisible = false;
       this.startVisionReadyPoll();
@@ -1945,6 +1963,509 @@ export class SilverPalaceApp {
           detail: `oobRejected=${oobRejected}, degRejected=${degRejected}, recoveredMarkers=${recoveredMarkers}, icons=${recoveredIcons}, painted=${hasPaintedPixels}`,
         };
       }
+
+      const captureShot = async (name: string) => {
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r(undefined))));
+        await new Promise((r) => window.setTimeout(r, 220));
+        try {
+          await invoke<boolean>('capture_selftest_screenshot', { name });
+        } catch {
+          // ignore if shot dir not configured
+        }
+      };
+
+      const checkNoHudOverlapInCurrentViewport = (label: string) => {
+        const vw = window.innerWidth;
+        const vh = window.innerHeight;
+        const hudIds = [
+          'topToolbar',
+          'sidebar',
+          'floorBar',
+          'detailPopover',
+          'boxSelectBar',
+          'undoToast',
+          'statusBanner',
+          'btnRecenterFab',
+        ];
+        const boxes: Array<{ id: string; r: DOMRect }> = [];
+        const issues: string[] = [];
+
+        for (const id of hudIds) {
+          const el = document.getElementById(id);
+          if (!el || el.hidden) continue;
+          if (id === 'sidebar' && el.classList.contains('collapsed')) continue;
+          if (id === 'statusBanner' && !el.classList.contains('show')) continue;
+          const r = el.getBoundingClientRect();
+          if (r.width <= 1 || r.height <= 1) continue;
+          if (r.left < -1 || r.top < -1 || r.right > vw + 1 || r.bottom > vh + 1) {
+            issues.push(
+              `${id}:oob(${Math.round(r.left)},${Math.round(r.top)},${Math.round(r.right)},${Math.round(r.bottom)} in ${vw}x${vh})`,
+            );
+          }
+          boxes.push({ id, r });
+        }
+
+        for (let i = 0; i < boxes.length; i++) {
+          for (let j = i + 1; j < boxes.length; j++) {
+            const a = boxes[i];
+            const b = boxes[j];
+            const ix = Math.min(a.r.right, b.r.right) - Math.max(a.r.left, b.r.left);
+            const iy = Math.min(a.r.bottom, b.r.bottom) - Math.max(a.r.top, b.r.top);
+            if (ix > 2 && iy > 2) {
+              issues.push(`${a.id}<->${b.id}(${Math.round(ix)}x${Math.round(iy)}px)`);
+            }
+          }
+        }
+        return {
+          ok: issues.length === 0,
+          detail:
+            issues.length === 0
+              ? `${label}(${vw}x${vh}): ${boxes.length} HUDs clean`
+              : `${label}(${vw}x${vh}): ${issues.join('; ')}`,
+        };
+      };
+
+      const dismissTransientToastsForCleanShot = () => {
+        if (this.statusTimer) {
+          window.clearTimeout(this.statusTimer);
+          this.statusTimer = null;
+        }
+        this.statusBannerEl.classList.remove('show');
+        if (this.undoTimer) {
+          window.clearTimeout(this.undoTimer);
+          this.undoTimer = null;
+        }
+        if (this.undoCloseTimer !== null) {
+          window.clearTimeout(this.undoCloseTimer);
+          this.undoCloseTimer = null;
+        }
+        this.appShell.classList.remove('has-undo-toast');
+        this.undoToastEl.classList.remove('is-open', 'is-closing');
+        this.undoToastEl.hidden = true;
+      };
+
+      // Check 31: Minimalist flat UI verification (borderless flat buttons, zero gold borders)
+      {
+        const btnIds = [
+          'btnToggleSidebar',
+          'btnFollowPlayer',
+          'btnSyncNow',
+          'btnHideCollected',
+          'btnDisplayMenu',
+          'btnSettings',
+          'btnPill',
+        ];
+        const borderViolations: string[] = [];
+        for (const id of btnIds) {
+          const el = document.getElementById(id);
+          if (!el) {
+            borderViolations.push(`${id}:missing`);
+            continue;
+          }
+          const cs = getComputedStyle(el);
+          if (parseFloat(cs.borderTopWidth) > 0.1 || parseFloat(cs.borderLeftWidth) > 0.1) {
+            borderViolations.push(`${id}:border=${cs.borderTopWidth}`);
+          }
+        }
+        const goldChecks = ['topToolbar', 'sidebar', 'btnSyncNow', 'btnPill'];
+        for (const id of goldChecks) {
+          const el = document.getElementById(id);
+          if (!el) continue;
+          const bc = getComputedStyle(el).borderColor;
+          if (bc.includes('201, 168, 108') || bc.includes('227, 200, 145')) {
+            borderViolations.push(`${id}:goldBorder=${bc}`);
+          }
+        }
+        checks.minimalistFlatUiZeroGoldBorders = {
+          ok: borderViolations.length === 0,
+          detail:
+            borderViolations.length === 0
+              ? `7 flat borderless buttons + neutral panels verified`
+              : `violations: ${borderViolations.join(', ')}`,
+        };
+      }
+
+      // Check 32: Multi-token search, zero-rebuild keyboard nav, DetailPopover draft preservation & Modal Escape reset
+      if (this.pack) {
+        dismissTransientToastsForCleanShot();
+        const searchInp = document.getElementById('tbSearchInput') as HTMLInputElement | null;
+        this.toolbar.setSearchInputProgrammatically('中心 宝箱');
+        await new Promise((r) => requestAnimationFrame(() => r(undefined)));
+        const multiCount = this.searchMatches.length;
+        const firstRowBefore = document.querySelector<HTMLButtonElement>('#searchDropdown [data-search-idx="0"]');
+        searchInp?.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }));
+        const firstRowAfter = document.querySelector<HTMLButtonElement>('#searchDropdown [data-search-idx="0"]');
+        const secondRowAfter = document.querySelector<HTMLButtonElement>('#searchDropdown [data-search-idx="1"]');
+        const zeroRebuildKeyNav =
+          firstRowBefore !== null &&
+          firstRowBefore === firstRowAfter &&
+          Boolean(secondRowAfter?.classList.contains('highlighted'));
+
+        // Capture live screenshot of search dropdown
+        await captureShot('04_search_dropdown_open');
+        this.toolbar.setSearchInputProgrammatically('');
+
+        // DetailPopover unsaved note draft preservation during re-render of same marker
+        const sampleSafe =
+          this.pack.markers.find((m) => m.passwords.length > 0 && m.image) ??
+          this.pack.markers.find((m) => m.passwords.length > 0) ??
+          this.pack.markers[0];
+        this.mapCanvas.flyToMarker(sampleSafe);
+        await new Promise((r) => window.setTimeout(r, 260));
+        await captureShot('02_detail_safe_passcode');
+        const noteInput = document.getElementById('inpCustomNote') as HTMLInputElement | null;
+        if (noteInput) {
+          noteInput.focus();
+          noteInput.value = '未保存草稿测试_KEEP';
+        }
+        this.renderDetail();
+        const preservedDraftOk =
+          (document.getElementById('inpCustomNote') as HTMLInputElement | null)?.value ===
+          '未保存草稿测试_KEEP';
+
+        // DataSetupModal Escape closes & disarms confirmReset
+        this.modalVisible = true;
+        this.renderModal();
+        await new Promise((r) => window.setTimeout(r, 260));
+        await captureShot('06_settings_modal');
+        document.getElementById('btnResetProgress')?.click();
+        const armedText = document.getElementById('btnResetProgress')?.textContent?.includes('再点一次') ?? false;
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+        await new Promise((r) => requestAnimationFrame(() => r(undefined)));
+        this.modalVisible = true;
+        this.renderModal();
+        await new Promise((r) => requestAnimationFrame(() => r(undefined)));
+        const disarmedAfterEsc = !(
+          document.getElementById('btnResetProgress')?.textContent?.includes('再点一次') ?? true
+        );
+        this.modalVisible = false;
+        this.renderModal();
+
+        this.selectedMarker = null;
+        this.selectedSiblings = [];
+        this.syncMapState();
+        this.renderDetail();
+        dismissTransientToastsForCleanShot();
+
+        checks.multiTokenSearchDraftPreserveAndModalReset = {
+          ok: multiCount > 0 && zeroRebuildKeyNav && preservedDraftOk && armedText && disarmedAfterEsc,
+          detail: `multiToken=${multiCount}, zeroRebuildKeyNav=${zeroRebuildKeyNav}, draftPreserved=${preservedDraftOk}, modalConfirmResetCleared=${armedText && disarmedAfterEsc}`,
+        };
+      }
+
+      // Check 33: 2,500-point incremental trail accumulation & 16-bucket trail render benchmark (< 8ms/frame)
+      {
+        this.mapCanvas.setView({ kind: 'surface' }, true);
+        this.setSidebarCollapsed(false);
+        const nowTs = Date.now();
+        const basePts = Array.from({ length: 2400 }, (_, i) => {
+          const ang = i * 0.06;
+          return {
+            lat: 2100 + Math.sin(ang) * 90 + i * 0.08,
+            lng: 3000 + Math.cos(ang) * 110 + i * 0.14,
+            timestampMs: nowTs - (2500 - i) * 125,
+          };
+        });
+        const fullPose: PlayerPosePayload = {
+          matched: true,
+          trackingActive: true,
+          targetKind: 'surface',
+          sceneId: null,
+          floorId: null,
+          latLng: [basePts[basePts.length - 1].lat, basePts[basePts.length - 1].lng],
+          headingDeg: 65,
+          confidence: 0.93,
+          teleported: false,
+          updatedAtMs: nowTs - 100 * 125,
+          segments: [{ targetKind: 'surface', sceneId: null, floorId: null, points: basePts }],
+          trailIncremental: false,
+        };
+        this.mapCanvas.updatePlayerPose(fullPose, true);
+        for (let k = 0; k < 100; k++) {
+          const i = 2400 + k;
+          const ang = i * 0.06;
+          const lat = 2100 + Math.sin(ang) * 90 + i * 0.08;
+          const lng = 3000 + Math.cos(ang) * 110 + i * 0.14;
+          const ts = nowTs - (99 - k) * 125;
+          this.mapCanvas.updatePlayerPose(
+            {
+              matched: true,
+              trackingActive: true,
+              targetKind: 'surface',
+              sceneId: null,
+              floorId: null,
+              latLng: [lat, lng],
+              headingDeg: (65 + k * 2) % 360,
+              confidence: 0.92,
+              teleported: false,
+              updatedAtMs: ts,
+              segments: [
+                { targetKind: 'surface', sceneId: null, floorId: null, points: [{ lat, lng, timestampMs: ts }] },
+              ],
+              trailIncremental: true,
+            },
+            false,
+          );
+        }
+        let sumTrackMs = 0;
+        let maxTrackMs = 0;
+        for (let r = 0; r < 30; r++) {
+          const dt = this.mapCanvas.redrawTrackSyncForBenchmark();
+          sumTrackMs += dt;
+          if (dt > maxTrackMs) maxTrackMs = dt;
+        }
+        const avgTrackMs = sumTrackMs / 30;
+        await captureShot('01_maximized_surface_overview');
+        checks.incrementalTrail2500PtBenchmark = {
+          ok: avgTrackMs < 8.0 && this.mapCanvas.getTrailSegmentCount() === 1,
+          detail: `pts=2500(100 incremental), avg=${avgTrackMs.toFixed(2)}ms/frame, max=${maxTrackMs.toFixed(2)}ms`,
+        };
+      }
+
+      // Check 34: Search latency (100 queries) + 16-step wheel zoom sweep benchmark
+      if (this.pack) {
+        const queries = ['宝箱', '密码', '中心', '高处', '下水道', '保险箱', '书页', '白砂', '中心 宝箱', '0'];
+        const tSearch = performance.now();
+        for (let i = 0; i < 100; i++) {
+          this.searchQuery = queries[i % queries.length];
+          this.recomputeSearchMatches();
+        }
+        const avgSearchMs = (performance.now() - tSearch) / 100;
+        this.searchQuery = '';
+        this.recomputeSearchMatches();
+
+        const mapEl = document.getElementById('mapCanvas')!;
+        const mr = mapEl.getBoundingClientRect();
+        const zoomStart = this.mapCanvas.getMapZoom();
+        const tZoom = performance.now();
+        for (let i = 0; i < 8; i++) {
+          mapEl.dispatchEvent(
+            new WheelEvent('wheel', {
+              deltaY: -120,
+              clientX: mr.left + mr.width * 0.55,
+              clientY: mr.top + mr.height * 0.5,
+              bubbles: true,
+              cancelable: true,
+            }),
+          );
+          await new Promise((r) => requestAnimationFrame(() => r(undefined)));
+        }
+        const zoomPeak = this.mapCanvas.getMapZoom();
+        for (let i = 0; i < 8; i++) {
+          mapEl.dispatchEvent(
+            new WheelEvent('wheel', {
+              deltaY: 120,
+              clientX: mr.left + mr.width * 0.55,
+              clientY: mr.top + mr.height * 0.5,
+              bubbles: true,
+              cancelable: true,
+            }),
+          );
+          await new Promise((r) => requestAnimationFrame(() => r(undefined)));
+        }
+        const zoomEnd = this.mapCanvas.getMapZoom();
+        const zoomTotalMs = performance.now() - tZoom;
+        const lastMarkerMs = this.mapCanvas.getLastCanvasRenderMs();
+        checks.searchAndWheelZoomBenchmarks = {
+          ok:
+            avgSearchMs < 2.5 &&
+            zoomPeak > zoomStart + 0.5 &&
+            Math.abs(zoomEnd - zoomStart) < 0.25 &&
+            lastMarkerMs < 10.0,
+          detail: `searchAvg=${avgSearchMs.toFixed(3)}ms(100x), zoom=${zoomStart.toFixed(2)}->${zoomPeak.toFixed(2)}->${zoomEnd.toFixed(2)} (${zoomTotalMs.toFixed(0)}ms total, markerFrame=${lastMarkerMs.toFixed(2)}ms)`,
+        };
+      }
+
+      // Capture Display Popover & Districts Sidebar screenshots cleanly
+      {
+        const btnDisplay = document.getElementById('btnDisplayMenu') as HTMLButtonElement | null;
+        btnDisplay?.click();
+        await captureShot('05_display_popover_open');
+        this.toolbar.dismissOpenPopovers();
+
+        const distTabBtn = document.querySelector<HTMLButtonElement>('.sidebar-tab[data-tab="districts"]');
+        distTabBtn?.click();
+        await captureShot('09_districts_tab_sidebar');
+        const legendTabBtn = document.querySelector<HTMLButtonElement>('.sidebar-tab[data-tab="legend"]');
+        legendTabBtn?.click();
+      }
+
+      // Check 35: Seamless B1 -> B2 -> B3 -> B4 -> 11801 -> Surface live player switch & underground screenshot
+      {
+        const nowTs = Date.now();
+        const steps: Array<{ kind: string; sid: string | null; fid: string | null; pos: [number, number] }> = [
+          { kind: 'indoor', sid: 'current_indoor_116', fid: 'floor_11601', pos: [1520, 1480] },
+          { kind: 'indoor', sid: 'current_indoor_116', fid: 'floor_11602', pos: [1525, 1488] },
+          { kind: 'indoor', sid: 'current_indoor_116', fid: 'floor_11603', pos: [1530, 1495] },
+          { kind: 'indoor', sid: 'current_indoor_116', fid: 'floor_11604', pos: [1538, 1502] },
+          { kind: 'indoor', sid: 'current_indoor_118', fid: 'floor_11801', pos: [1550, 480] },
+          { kind: 'surface', sid: null, fid: null, pos: [2150, 3200] },
+        ];
+        let allMatched = true;
+        this.mapCanvas.setFollowLocked(true);
+        for (let idx = 0; idx < steps.length; idx++) {
+          const st = steps[idx];
+          this.mapCanvas.updatePlayerPose(
+            {
+              matched: true,
+              trackingActive: true,
+              targetKind: st.kind,
+              sceneId: st.sid,
+              floorId: st.fid,
+              latLng: st.pos,
+              headingDeg: 110 + idx * 25,
+              confidence: 0.91,
+              teleported: true,
+              updatedAtMs: nowTs + idx * 400,
+              segments: [
+                {
+                  targetKind: st.kind,
+                  sceneId: st.sid,
+                  floorId: st.fid,
+                  points: [
+                    { lat: st.pos[0] - 12, lng: st.pos[1] - 10, timestampMs: nowTs + idx * 400 - 2000 },
+                    { lat: st.pos[0], lng: st.pos[1], timestampMs: nowTs + idx * 400 },
+                  ],
+                },
+              ],
+            },
+            false,
+          );
+          const v = this.mapCanvas.getView();
+          const okStep =
+            st.kind === 'surface'
+              ? v.kind === 'surface'
+              : v.kind === 'indoor' && v.sceneId === st.sid && v.floorId === st.fid;
+          if (!okStep) allMatched = false;
+          if (idx === 0) {
+            dismissTransientToastsForCleanShot();
+            await captureShot('03_underground_sewer_floors');
+          }
+        }
+        checks.seamlessMultiFloorAndSurfaceSwitch = {
+          ok: allMatched,
+          detail: `6-hop B1->B2->B3->B4->11801->Surface live switch allMatched=${allMatched}`,
+        };
+      }
+
+      // Check 36: Strict Pairwise Zero-Overlap HUD Torture Matrix across 4 Real Window Sizes
+      if (this.pack) {
+        const tortureResults: Array<{ ok: boolean; detail: string }> = [];
+        const b1Marker =
+          this.pack.markers.find((m) => m.indoor?.s === 'current_indoor_116' && m.indoor?.f === 'floor_11601') ??
+          this.pack.markers[0];
+
+        const setupSimultaneousHudTorture = async (vpLabel: string, shotName?: string) => {
+          this.mapCanvas.setView({ kind: 'indoor', sceneId: 'current_indoor_116', floorId: 'floor_11601' }, true);
+          this.mapCanvas.updatePlayerPose(
+            {
+              matched: true,
+              trackingActive: true,
+              targetKind: 'indoor',
+              sceneId: 'current_indoor_116',
+              floorId: 'floor_11601',
+              latLng: [1520, 1480],
+              headingDeg: 90,
+              confidence: 0.9,
+              teleported: false,
+              updatedAtMs: Date.now(),
+              segments: [],
+            },
+            false,
+          );
+          this.mapCanvas.setFollowLocked(false); // shows recenterFab
+          this.selectedMarker = b1Marker;
+          this.selectedSiblings = [b1Marker];
+          if (window.innerWidth <= 960 && !this.sidebarCollapsed) {
+            this.setSidebarCollapsed(true);
+          }
+          this.renderDetail(); // shows detailPopover
+          this.mapCanvas.triggerBoxSelectForTest([b1Marker.id]); // shows boxSelectBar
+          this.showUndoToast('已标记测试点位', async () => {}); // shows undoToast
+          this.showStatusBanner('地下一层多浮层零重叠校验'); // shows statusBanner
+          // Wait for sidebar slide (300ms), HUD lane transitions (280ms), and detail/toast enter animations (240ms) to settle
+          await new Promise((r) => window.setTimeout(r, 380));
+          await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r(undefined))));
+          const res = checkNoHudOverlapInCurrentViewport(vpLabel);
+          tortureResults.push(res);
+          if (shotName) {
+            await captureShot(shotName);
+          }
+        };
+
+        // 1. Maximized (~1920x1032)
+        this.setSidebarCollapsed(false);
+        await setupSimultaneousHudTorture('max');
+
+        // 2. Windowed 1240x800
+        await invoke<boolean>('animate_toggle_maximize');
+        await win.setSize(new LogicalSize(1240, 800));
+        await new Promise((r) => window.setTimeout(r, 180));
+        this.setSidebarCollapsed(false);
+        await setupSimultaneousHudTorture('1240x800', '07_windowed_1240_hud_stress');
+
+        // 3. Medium-narrow 920x640 (auto-collapses sidebar when detail opens)
+        await win.setSize(new LogicalSize(920, 640));
+        await new Promise((r) => window.setTimeout(r, 180));
+        await setupSimultaneousHudTorture('920x640');
+
+        // 4. Minimum narrow 680x460 (detail mode)
+        await win.setSize(new LogicalSize(680, 460));
+        await new Promise((r) => window.setTimeout(r, 180));
+        await setupSimultaneousHudTorture('680x460-detail', '08_narrow_680_detail_hud');
+
+        // 5. Minimum narrow 680x460 (sidebar open, detail closed, all other HUDs active)
+        this.selectedMarker = null;
+        this.selectedSiblings = [];
+        this.renderDetail();
+        this.setSidebarCollapsed(false);
+        this.showUndoToast('已标记测试点位', async () => {});
+        this.showStatusBanner('窄窗侧栏模式零重叠校验');
+        await new Promise((r) => window.setTimeout(r, 380));
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r(undefined))));
+        tortureResults.push(checkNoHudOverlapInCurrentViewport('680x460-sidebar'));
+        await captureShot('10_narrow_680_sidebar_hud');
+
+        // Clean up torture HUDs & restore maximized
+        this.boxSelectedIds = [];
+        this.renderBoxSelectBar();
+        this.selectedMarker = null;
+        this.selectedSiblings = [];
+        this.renderDetail();
+        this.mapCanvas.setView({ kind: 'surface' }, true);
+        await invoke<boolean>('animate_toggle_maximize');
+        await new Promise((r) => window.setTimeout(r, 180));
+        this.setSidebarCollapsed(false);
+
+        checks.strictHudZeroOverlapAllViewports = {
+          ok: tortureResults.every((r) => r.ok),
+          detail: tortureResults.map((r) => r.detail).join(' | '),
+        };
+      }
+
+      // Check 37: 3x Rapid Floating Pill Collapse <-> Expand Round-Trip Latency & Recovery
+      {
+        const tPill = performance.now();
+        let allCyclesOk = true;
+        for (let c = 0; c < 3; c++) {
+          await invoke<boolean>('set_mini_pill_mode', { collapsed: true, syncOnExpand: false });
+          await new Promise((r) => window.setTimeout(r, 120));
+          const pm = await invoke<PillWindowMetrics>('get_pill_window_metrics');
+          await invoke<boolean>('set_mini_pill_mode', { collapsed: false, syncOnExpand: false });
+          await new Promise((r) => window.setTimeout(r, 120));
+          const vis = await win.isVisible();
+          if (pm.logicalWidth > 50 || pm.logicalHeight > 50 || !pm.hasLayered || !vis || this.miniPillMode) {
+            allCyclesOk = false;
+          }
+        }
+        const avgCycleMs = (performance.now() - tPill) / 3;
+        const markerLayer = this.mapCanvas.getMarkerCanvasLayerForTest();
+        const postPillFrameMs = markerLayer.redrawSyncForBenchmark();
+        checks.rapidPillRoundTrip3xBenchmark = {
+          ok: allCyclesOk && postPillFrameMs < 10.0 && this.mapCanvas.getVisibleMarkerCount() >= 500,
+          detail: `3 cycles ok=${allCyclesOk}, avgCycle=${avgCycleMs.toFixed(0)}ms, postPillRedraw=${postPillFrameMs.toFixed(2)}ms`,
+        };
+      }
     } catch (err) {
       checks.unexpectedException = { ok: false, detail: String(err) };
     }
@@ -1972,8 +2493,33 @@ export class SilverPalaceApp {
     this.config = await invoke<AppConfig>('update_config', { patch });
     this.hiddenItemSet = new Set(this.config.hiddenItemIds);
     document.documentElement.style.setProperty('--app-opacity', String(this.config.windowOpacity));
-    if (rerender) {
-      this.renderAll();
+    if (!rerender) return;
+
+    const affectsMarkers =
+      patch.hideCollected !== undefined ||
+      patch.hiddenItemIds !== undefined ||
+      patch.showElevationBadges !== undefined ||
+      patch.activePackDir !== undefined;
+    const affectsSidebar = patch.hiddenItemIds !== undefined || patch.activePackDir !== undefined;
+    const affectsTrail =
+      patch.showPlayerTrail !== undefined || patch.trailWindowMinutes !== undefined;
+
+    this.renderToolbar();
+    if (affectsTrail) {
+      this.mapCanvas.setTrailDisplayOptions(
+        this.config.showPlayerTrail,
+        this.config.trailWindowMinutes,
+      );
+    }
+    if (affectsSidebar) {
+      this.renderSidebar();
+    }
+    if (affectsMarkers) {
+      this.syncMapState();
+      this.renderDetail();
+    }
+    if (this.modalVisible) {
+      this.renderModal();
     }
   }
 
@@ -1996,6 +2542,7 @@ export class SilverPalaceApp {
     try {
       const pack = await invoke<PackData>('download_online_pack');
       this.pack = pack;
+      this.rebuildSearchIndex();
       this.visionReady = false;
       this.mapCanvas.setPack(pack);
       this.startVisionReadyPoll();
@@ -2015,6 +2562,7 @@ export class SilverPalaceApp {
     try {
       const pack = await invoke<PackData>('select_local_pack_dir', { path });
       this.pack = pack;
+      this.rebuildSearchIndex();
       this.visionReady = false;
       this.mapCanvas.setPack(pack);
       this.startVisionReadyPoll();
@@ -2210,6 +2758,7 @@ export class SilverPalaceApp {
       this.boxCloseTimer = null;
     }
     if (this.boxSelectedIds.length === 0) {
+      this.appShell.classList.remove('has-box-bar');
       if (this.boxBarEl.hidden) {
         this.boxBarEl.innerHTML = '';
         return;
@@ -2231,6 +2780,7 @@ export class SilverPalaceApp {
       return;
     }
     const count = this.boxSelectedIds.length;
+    this.appShell.classList.add('has-box-bar');
     const wasHidden = this.boxBarEl.hidden || this.boxBarEl.classList.contains('is-closing');
     this.boxBarEl.classList.remove('is-closing');
     this.boxBarEl.hidden = false;
@@ -2338,6 +2888,7 @@ export class SilverPalaceApp {
       showElevationBadges: this.config.showElevationBadges,
       elevationFilter: this.elevationFilter,
       searchQuery: this.searchQuery,
+      searchMatchIdSet: this.searchQuery.trim() ? this.searchMatchIdSet : null,
       selectedId: this.selectedMarker?.id ?? null,
     });
   }
@@ -2403,6 +2954,7 @@ export class SilverPalaceApp {
       downloadProgress: this.downloadProgress,
       errorMessage: this.modalError,
       hotkeyWarning: this.hotkeyWarning,
+      instant: this.selftestMode,
     });
   }
 

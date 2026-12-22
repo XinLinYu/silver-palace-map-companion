@@ -34,19 +34,32 @@ export class DataSetupModal {
     downloadProgress: DownloadProgress | null;
     errorMessage: string | null;
     hotkeyWarning: string | null;
+    instant?: boolean;
   }): void {
-    const { visible, config, pack, progress, downloading, downloadProgress, errorMessage, hotkeyWarning } = opts;
+    const {
+      visible,
+      config,
+      pack,
+      progress,
+      downloading,
+      downloadProgress,
+      errorMessage,
+      hotkeyWarning,
+      instant = false,
+    } = opts;
     if (!visible) {
-      if (!this.wasOpen || this.el.hidden) {
+      this.confirmReset = false;
+      if (this.closeTimer !== null) {
+        window.clearTimeout(this.closeTimer);
+        this.closeTimer = null;
+      }
+      if (!this.wasOpen || this.el.hidden || instant) {
         this.wasOpen = false;
         this.el.hidden = true;
         this.el.innerHTML = '';
         return;
       }
       this.wasOpen = false;
-      if (this.closeTimer !== null) {
-        window.clearTimeout(this.closeTimer);
-      }
       const backdrop = this.el.querySelector('.modal-backdrop');
       backdrop?.classList.remove('is-open');
       backdrop?.classList.add('is-closing');

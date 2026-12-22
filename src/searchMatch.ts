@@ -35,11 +35,125 @@ export function markerMatchesSearchQuery(
   customNote?: string,
 ): boolean {
   if (!qLower) return true;
-  if (staticHaystack.includes(qLower)) return true;
-  if (elev.shortLabel.toLowerCase().includes(qLower)) return true;
-  if (elev.detailTag.toLowerCase().includes(qLower)) return true;
-  if (customNote && customNote.toLowerCase().includes(qLower)) return true;
-  return false;
+  const noteLower = customNote ? customNote.toLowerCase() : '';
+  const elevShort = elev.shortLabel.toLowerCase();
+  const elevDetail = elev.detailTag.toLowerCase();
+  const matchSingleToken = (tok: string): boolean =>
+    staticHaystack.includes(tok) ||
+    elevShort.includes(tok) ||
+    elevDetail.includes(tok) ||
+    (noteLower.length > 0 && noteLower.includes(tok));
+
+  if (!qLower.includes(' ')) {
+    return matchSingleToken(qLower);
+  }
+  const tokens = qLower.split(/\s+/).filter(Boolean);
+  for (let i = 0; i < tokens.length; i++) {
+    if (!matchSingleToken(tokens[i])) return false;
+  }
+  return true;
+}
+
+export interface MarkerSearchIndexEntry {
+  marker: MarkerRecord;
+  staticHaystack: string;
+  idLower: string;
+  nameLower: string;
+  titleLower: string;
+  passcodes: string[];
+}
+
+export function buildMarkerSearchIndex(markers: readonly MarkerRecord[]): MarkerSearchIndexEntry[] {
+  const entries = new Array<MarkerSearchIndexEntry>(markers.length);
+  for (let i = 0; i < markers.length; i++) {
+    const m = markers[i];
+    entries[i] = {
+      marker: m,
+      staticHaystack: buildMarkerStaticHaystack(m),
+      idLower: m.id.toLowerCase(),
+      nameLower: m.name.toLowerCase(),
+      titleLower: (m.title ?? '').toLowerCase(),
+      passcodes: m.passwords,
+    };
+  }
+  return entries;
+}
+
+/**
+ * Fast pre-indexed search supporting multi-token space-separated queries and relevance ranking
+ * (exact ID/passcode > title/name hit > uncollected before collected).
+ */
+export function queryMarkerSearchIndex(
+  index: readonly MarkerSearchIndexEntry[],
+  rawQuery: string,
+  collectedIds: ReadonlySet<string>,
+  notes: Readonly<Record<string, string>>,
+  resolveElev: (m: MarkerRecord) => ResolvedElevation,
+): { matches: MarkerRecord[]; matchIdSet: Set<string> } {
+  const qLower = rawQuery.trim().toLowerCase();
+  const matchIdSet = new Set<string>();
+  if (!qLower || index.length === 0) {
+    return { matches: [], matchIdSet };
+  }
+
+  const tokens = qLower.includes(' ') ? qLower.split(/\s+/).filter(Boolean) : [qLower];
+  const scored: Array<{ marker: MarkerRecord; rank: number; done: number }> = [];
+
+  for (let i = 0; i < index.length; i++) {
+    const entry = index[i];
+    const m = entry.marker;
+    let allStaticHit = true;
+    for (let t = 0; t < tokens.length; t++) {
+      if (!entry.staticHaystack.includes(tokens[t])) {
+        allStaticHit = false;
+        break;
+      }
+    }
+
+    if (!allStaticHit) {
+      const elev = resolveElev(m);
+      const elevShort = elev.shortLabel.toLowerCase();
+      const elevDetail = elev.detailTag.toLowerCase();
+      const note = notes[m.id];
+      const noteLower = note ? note.toLowerCase() : '';
+      let ok = true;
+      for (let t = 0; t < tokens.length; t++) {
+        const tok = tokens[t];
+        if (
+          !entry.staticHaystack.includes(tok) &&
+          !elevShort.includes(tok) &&
+          !elevDetail.includes(tok) &&
+          !(noteLower.length > 0 && noteLower.includes(tok))
+        ) {
+          ok = false;
+          break;
+        }
+      }
+      if (!ok) continue;
+    }
+
+    let rank = 3;
+    if (entry.idLower === qLower || entry.passcodes.includes(qLower)) {
+      rank = 0;
+    } else if (entry.nameLower.startsWith(qLower) || entry.titleLower.startsWith(qLower)) {
+      rank = 1;
+    } else if (entry.nameLower.includes(qLower) || entry.titleLower.includes(qLower)) {
+      rank = 2;
+    }
+    scored.push({ marker: m, rank, done: collectedIds.has(m.id) ? 1 : 0 });
+    matchIdSet.add(m.id);
+  }
+
+  scored.sort((a, b) => {
+    if (a.rank !== b.rank) return a.rank - b.rank;
+    if (a.done !== b.done) return a.done - b.done;
+    return a.marker.id.localeCompare(b.marker.id);
+  });
+
+  return {
+    matches: scored.map((s) => s.marker),
+    matchIdSet,
+  };
 }
 
 export interface SpatialCluster<T> {

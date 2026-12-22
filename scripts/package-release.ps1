@@ -13,29 +13,23 @@ New-Item -ItemType Directory -Force -Path $distDir | Out-Null
 
 $readmeText = @"
 ============================================================
-《白银之城 · 寻迹图鉴》全收集地图悬浮助手 v0.4.0
+《白银之城 · 寻迹图鉴》全收集地图悬浮助手 v1.0.0
 ============================================================
 
-【v0.4.0 核心升级亮点】
-1. 双层混合语义纵轴高度标记系统（相对当前地图层，支持全图 1,629 处点位）：
-   - 离线融合 1,035 张 3D 实机截图与 6144×4096 俯视底图切片多模态分类，内置完整 1,629 点位纵轴高度语义库，精细区分 6 档状态：「空中悬空（气球/悬吊）」「高处露天（屋顶/脚手架/高台）」「建筑室内（需进门房间）」「本层平地（留白无干扰）」「低处下沉（桥洞/河岸下层/下层水渠）」以及「高度存疑（? 标记）」；
-   - 严格遵循“切到哪层仅看哪层、高度相对当前层基准面”原则：进入下水道 B1~B4 地图时，该层平地宝箱绝不误标地下，仅标出该层内部的高架栈道或下层水渠落差；
-   - 方案 A 维多利亚金属圆徽角标：12 点钟双层/单层香槟金尖冠（空中/高处）、6 点钟冷青铜下指尖坠（遇保险箱 4 位密码胶囊自动避让至左下 7:30 位）、10:30 暗釉银框拱门微章（建筑室内）与琥珀金「?」微章（存疑或未来新增未覆盖标点自动兜底）；
-   - 重叠点（×2/×3）自动按从高到低排座次；「轨迹与显示」内新增一键纵轴高度筛选（飞索扫房顶专用）与角标开关；详情弹窗支持 1 键手动校准高度并随进度 JSON 同步备份。
-2. 高精度亚像素小地图定位 & 平滑绕圈轨迹（低占零卡顿）：
-   - 独立低优先级后台线程精准识别左上角小地图，同时兼容「固定北朝上」与「随镜头视角旋转」双模式；
-   - 采用向心 Catmull-Rom 样条曲线记录最近 10 分钟路线（支持 5/8/10/15 分钟切换与一键清空），原地绕圈、小巷折返顺滑还原；
-   - 内置窗口遮挡检测与小地图圆环门控：打开游戏大地图、菜单或助手遮挡左上角时自动休眠暂停采样，绝不乱跳；传送或跨层恢复自动断开分段，不拉穿墙直线；
-   - 在游戏内按 M 打开大地图并触发「对齐大地图」(Alt+S) 时，同步识别画面中的黄色人物箭头一键校准位置；
-   - 浮球或隐藏后台跑图期间静默内存记点、零前端唤醒，确保游戏帧率零掉帧。
-2. 44px 英伦罗盘边缘小浮球 + 智能鼠标穿透防误触：
-   - 正常 3D 跑图/战斗隐藏指针期间，浮球 100% 鼠标点击穿透、不抢焦点，左键攻击直接穿透进游戏；
-   - 按住 Alt 呼出指针，或打开菜单/切回桌面出现系统指针时，浮球自动亮起香槟金环供点击展开或拖拽停靠。
-3. 维多利亚黑金无边框界面 + 全套 39 枚暗釉金属圆徽收集物图标：
-   - 全套 39 枚维多利亚暗釉金属斜边圆徽内置于程序本体，单 Canvas 满帧渲染，覆盖 1,629 处收集点位与 7 层地下下水道自动识别；
-   - 开局默认隐藏 4 种可刷新采集物，支持多结果搜索联想（搜保险箱 / 4 位密码 / 区域直达）。
-4. 免科学上网国内高速镜像：
-   - 开箱即用完整版已附带离线核心底图与全部标点数据，点击点位查看实机攻略截图时自动择优国内 CDN 镜像按需缓存。
+【v1.0.0 核心亮点】
+1. 简约扁平化深色无边框 UI 与全分辨率零重叠布局：
+   - 全面采用清爽克制的简约扁平化设计，去除冗余金色边框，视觉层次清晰不遮眼；
+   - 顶部工具栏、侧栏清单、地下楼层栏、详情弹窗、框选栏与提示条采用弹性轨道排布，从最大化到 680×460 窄窗均零重叠、零错位。
+2. 地面 ↔ 地下 7 层丝滑无缝定位与抗干扰轨迹跟踪：
+   - 独立低优先级后台线程 4 线程并行匹配左上角小地图，兼容「固定朝北」与「随镜头旋转」双模式，12 处下水道地面出口与 7 层地下底图毫秒级丝滑切层、零黑闪零断点；
+   - 增量轨迹推送与 16 桶合批 Catmull-Rom 曲线绘制，2,500 点轨迹流畅满帧；切换暂停菜单、背包、剧情、抽卡或大地图页面自动暂停不乱跳，返回游戏即刻恢复。
+3. 双层混合语义纵轴高度标记系统（覆盖全图 1,629 处收集点）：
+   - 精细区分「空中」「高处」「室内」「平地」「低处」「存疑（?）」6 档相对高度，支持一键筛选、角标开关与 1 键手动校准并随进度备份。
+4. 44px 透明小浮球 + 全套 39 枚内置收集物圆徽 + 极致流畅性能：
+   - 跑图战斗隐藏指针时 100% 鼠标点击穿透防误触，按住 Alt 或打开菜单出现指针即可点击展开并自动居中；
+   - 预建多词搜索索引（支持空格多关键词组合搜宝箱/密码/城区）、单 Canvas 双档 LOD 精灵缓存与 rAF 合并定点缩放，切窗、浮球往返与缩放全程丝滑跟手。
+5. 免代理国内直连镜像与自动历史备份：
+   - 开箱即用完整版内置离线核心底图与全量点位数据，攻略实机截图按需择优国内镜像缓存；进度与 Gucia Library 互通，重要操作自动留存最近 5 份备份。
 
 【安全防封说明】
 本工具纯外部画面识别运行：零 DLL 注入、零内存读取、零游戏进程句柄、零低级键盘钩子，默认普通权限运行，无需管理员权限。
@@ -58,7 +52,7 @@ $exeName = "白银之城全收集地图助手.exe"
 # 1. Build Full Offline-Ready Portable ZIP (includes pack-data)
 $stageFull = Join-Path $distDir "_stage_full"
 if (Test-Path $stageFull) { Remove-Item $stageFull -Recurse -Force }
-$fullRoot = Join-Path $stageFull "白银之城全收集地图助手_v0.4.0_开箱即用完整版"
+$fullRoot = Join-Path $stageFull "白银之城全收集地图助手_v1.0.0_开箱即用完整版"
 New-Item -ItemType Directory -Force -Path "$fullRoot\pack-data\assets\floors" | Out-Null
 
 Copy-Item $releaseExe (Join-Path $fullRoot $exeName) -Force
@@ -74,12 +68,12 @@ foreach ($f in @("data.js", "indoor-data.js", "LICENSE", "README.md")) {
 Copy-Item (Join-Path $cacheDir "assets\map.webp") (Join-Path $fullRoot "pack-data\assets\map.webp") -Force
 Copy-Item (Join-Path $cacheDir "assets\floors\*") (Join-Path $fullRoot "pack-data\assets\floors\") -Force
 
-$zipFull = Join-Path $distDir "白银之城全收集地图助手_v0.4.0_开箱即用完整版.zip"
+$zipFull = Join-Path $distDir "白银之城全收集地图助手_v1.0.0_开箱即用完整版.zip"
 if (Test-Path $zipFull) { Remove-Item $zipFull -Force }
 Compress-Archive -Path $fullRoot -DestinationPath $zipFull -CompressionLevel Optimal
 
 # Keep unpacked full portable folder synced for direct launching
-$unpackedFull = Join-Path $distDir "白银之城全收集地图助手_v0.4.0_开箱即用完整版"
+$unpackedFull = Join-Path $distDir "白银之城全收集地图助手_v1.0.0_开箱即用完整版"
 if (Test-Path $unpackedFull) { Remove-Item $unpackedFull -Recurse -Force }
 New-Item -ItemType Directory -Force -Path "$unpackedFull\pack-data\assets\floors" | Out-Null
 Copy-Item $releaseExe (Join-Path $unpackedFull $exeName) -Force
@@ -94,25 +88,26 @@ Copy-Item (Join-Path $cacheDir "assets\floors\*") (Join-Path $unpackedFull "pack
 # 2. Build Lightweight Online-Download Single-EXE Portable ZIP
 $stageLite = Join-Path $distDir "_stage_lite"
 if (Test-Path $stageLite) { Remove-Item $stageLite -Recurse -Force }
-$liteRoot = Join-Path $stageLite "白银之城全收集地图助手_v0.4.0_轻量单文件版"
+$liteRoot = Join-Path $stageLite "白银之城全收集地图助手_v1.0.0_轻量单文件版"
 New-Item -ItemType Directory -Force -Path $liteRoot | Out-Null
 
 Copy-Item $releaseExe (Join-Path $liteRoot $exeName) -Force
 Set-Content -Path (Join-Path $liteRoot "使用说明.txt") -Value $readmeText -Encoding UTF8
 
-$zipLite = Join-Path $distDir "白银之城全收集地图助手_v0.4.0_轻量单文件版.zip"
+$zipLite = Join-Path $distDir "白银之城全收集地图助手_v1.0.0_轻量单文件版.zip"
 if (Test-Path $zipLite) { Remove-Item $zipLite -Force }
 Compress-Archive -Path $liteRoot -DestinationPath $zipLite -CompressionLevel Optimal
 
-# Cleanup staging folders and any stale v0.1.0 / v0.2.0 / v0.3.0 artifacts so release-dist stays clean
+# Cleanup staging folders and any stale v0.1.0 / v0.2.0 / v0.3.0 / v0.4.0 artifacts so release-dist stays clean
 Remove-Item $stageFull -Recurse -Force
 Remove-Item $stageLite -Recurse -Force
 Get-ChildItem $distDir -Filter "*v0.1.0*" -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force
 Get-ChildItem $distDir -Filter "*v0.2.0*" -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force
 Get-ChildItem $distDir -Filter "*v0.3.0*" -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force
+Get-ChildItem $distDir -Filter "*v0.4.0*" -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force
 
-Write-Output "=== Packaged v0.4.0 Release Archives ==="
-Get-ChildItem $distDir -Filter "*v0.4.0*.zip" | ForEach-Object {
+Write-Output "=== Packaged v1.0.0 Release Archives ==="
+Get-ChildItem $distDir -Filter "*v1.0.0*.zip" | ForEach-Object {
     $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash
     Write-Output ("{0} : {1:N2} MB | SHA256={2}" -f $_.Name, ($_.Length / 1MB), $hash)
 }

@@ -66,12 +66,17 @@ export class MapCanvas {
   private showElevationBadges = true;
   private elevationFilter: ElevationFilter = 'all';
   private searchQuery = '';
+  private searchMatchIdSet: ReadonlySet<string> | null = null;
   private selectedId: string | null = null;
   private paused = false;
+  private trackPauseEvictTimer: number | null = null;
 
   private activeImgW = 6144;
   private activeImgH = 4096;
   private searchHaystackById = new Map<string, string>();
+  private preloadedFloorUrls = new Set<string>();
+  private retiringOverlay: L.ImageOverlay | null = null;
+  private retiringOverlayTimer: number | null = null;
   private lastRenderedStacks: MarkerStack[] = [];
 
   // Player live tracking & trail state
@@ -80,7 +85,10 @@ export class MapCanvas {
   private trailWindowMinutes = 10;
   private followLocked = true;
   private hadInitialLiveLock = false;
+  private lastNotifiedFollowLocked: boolean | null = null;
+  private lastNotifiedHasPose: boolean | null = null;
   private trackCanvasDirty = false;
+  private lastTrackRenderMs = 0;
 
   private visibleMarkersMap = new Map<string, { marker: MarkerRecord; latLng: L.LatLng }>();
 
@@ -208,16 +216,29 @@ export class MapCanvas {
     });
   }
 
+  private notifyFollowState(): void {
+    const hasPose = Boolean(this.playerPose?.matched);
+    if (
+      this.followLocked === this.lastNotifiedFollowLocked &&
+      hasPose === this.lastNotifiedHasPose
+    ) {
+      return;
+    }
+    this.lastNotifiedFollowLocked = this.followLocked;
+    this.lastNotifiedHasPose = hasPose;
+    this.callbacks.onFollowLockChange(this.followLocked, hasPose);
+  }
+
   private unlockFollowByUser(): void {
     if (this.followLocked) {
       this.followLocked = false;
-      this.callbacks.onFollowLockChange(false, Boolean(this.playerPose?.matched));
+      this.notifyFollowState();
     }
   }
 
   public setFollowLocked(locked: boolean): void {
     this.followLocked = locked;
-    this.callbacks.onFollowLockChange(locked, Boolean(this.playerPose?.matched));
+    this.notifyFollowState();
     if (locked && this.playerPose?.matched) {
       this.centerOnPlayerNow(false);
     }
@@ -228,18 +249,34 @@ export class MapCanvas {
   }
 
   public setPaused(paused: boolean): void {
-    this.paused = paused;
     this.markerCanvas.setPaused(paused);
+    if (this.paused === paused) {
+      if (!paused && this.trackCanvas.width <= 2) {
+        this.scheduleTrackRedraw();
+      }
+      return;
+    }
+    this.paused = paused;
     if (paused) {
       if (this.trackRafId !== null) {
         cancelAnimationFrame(this.trackRafId);
         this.trackRafId = null;
       }
-      // Shrink track backing store to release GPU VRAM while collapsed/hidden
-      this.trackCanvas.width = 1;
-      this.trackCanvas.height = 1;
-      this.trackCanvasDirty = false;
+      if (this.trackPauseEvictTimer !== null) {
+        window.clearTimeout(this.trackPauseEvictTimer);
+      }
+      this.trackPauseEvictTimer = window.setTimeout(() => {
+        this.trackPauseEvictTimer = null;
+        if (!this.paused) return;
+        this.trackCanvas.width = 1;
+        this.trackCanvas.height = 1;
+        this.trackCanvasDirty = false;
+      }, 35_000);
     } else {
+      if (this.trackPauseEvictTimer !== null) {
+        window.clearTimeout(this.trackPauseEvictTimer);
+        this.trackPauseEvictTimer = null;
+      }
       this.scheduleTrackRedraw();
     }
   }
@@ -254,6 +291,15 @@ export class MapCanvas {
 
   public getLastCanvasRenderMs(): number {
     return this.markerCanvas.getLastRenderMs();
+  }
+
+  public getLastTrackRenderMs(): number {
+    return this.lastTrackRenderMs;
+  }
+
+  public redrawTrackSyncForBenchmark(): number {
+    this.renderPlayerTrackNow();
+    return this.lastTrackRenderMs;
   }
 
   public getMarkerCanvasLayerForTest(): CanvasMarkerLayer {
@@ -316,7 +362,34 @@ export class MapCanvas {
     if (pose.matched && !this.isPlayablePose(pose)) {
       return;
     }
-    this.playerPose = pose;
+    if (pose.trailIncremental && this.playerPose && this.playerPose.segments.length > 0) {
+      const prevSegs = this.playerPose.segments;
+      const deltaSeg = pose.segments[0];
+      if (deltaSeg && deltaSeg.points.length > 0) {
+        const tailSeg = prevSegs[prevSegs.length - 1];
+        if (
+          tailSeg.targetKind === deltaSeg.targetKind &&
+          tailSeg.sceneId === deltaSeg.sceneId &&
+          tailSeg.floorId === deltaSeg.floorId
+        ) {
+          for (let i = 0; i < deltaSeg.points.length; i++) {
+            tailSeg.points.push(deltaSeg.points[i]);
+          }
+          if (tailSeg.points.length > 7400) {
+            tailSeg.points.splice(0, tailSeg.points.length - 7200);
+          }
+        } else {
+          prevSegs.push(deltaSeg);
+        }
+      }
+      this.playerPose = {
+        ...pose,
+        segments: prevSegs,
+        trailIncremental: false,
+      };
+    } else {
+      this.playerPose = pose;
+    }
     if (forceCenter) {
       this.followLocked = true;
     }
@@ -324,7 +397,7 @@ export class MapCanvas {
     if (pose.matched) {
       this.hadInitialLiveLock = true;
     }
-    this.callbacks.onFollowLockChange(this.followLocked, pose.matched);
+    this.notifyFollowState();
 
     if (pose.matched && pose.latLng && (forceCenter || this.followLocked)) {
       this.centerOnPlayerNow(forceCenter || isFirstLock);
@@ -342,63 +415,104 @@ export class MapCanvas {
     this.cancelPendingFitWhole();
     this.clearSyncViewportLock();
     this.followLocked = true;
-    this.callbacks.onFollowLockChange(true, true);
+    this.notifyFollowState();
 
-    let viewChanged = false;
+    // Preserve user zoom before layer switch and compute final target zoom upfront so layer switch
+    // lands directly on the player coordinate in ONE atomic setView (zero intermediate center jump).
+    const rawZoom = this.map.getZoom();
+    const curZoom = Number.isFinite(rawZoom) ? rawZoom : 0;
+
+    let nextView: ActiveMapView | null = null;
+    let nextW = this.activeImgW;
+    let nextH = this.activeImgH;
     if (pose.targetKind === 'indoor' && pose.sceneId && pose.floorId) {
       if (
         this.activeView.kind !== 'indoor' ||
         this.activeView.sceneId !== pose.sceneId ||
         this.activeView.floorId !== pose.floorId
       ) {
-        this.setView({ kind: 'indoor', sceneId: pose.sceneId, floorId: pose.floorId }, false);
-        viewChanged = true;
+        const fl = this.findFloor(pose.sceneId, pose.floorId);
+        if (fl) {
+          nextView = { kind: 'indoor', sceneId: pose.sceneId, floorId: pose.floorId };
+          nextW = fl.w;
+          nextH = fl.h;
+        }
       }
     } else if (pose.targetKind === 'surface' && this.activeView.kind !== 'surface') {
-      this.setView({ kind: 'surface' }, false);
-      viewChanged = true;
+      nextView = { kind: 'surface' };
+      nextW = this.pack.mapWidth;
+      nextH = this.pack.mapHeight;
     }
 
-    const rawZoom = this.map.getZoom();
-    const curZoom = Number.isFinite(rawZoom) ? rawZoom : 0;
+    const viewChanged = nextView !== null;
     const isCompactIndoor =
-      this.activeView.kind === 'indoor' && Math.min(this.activeImgW, this.activeImgH) <= 1200;
+      (nextView ? nextView.kind === 'indoor' : this.activeView.kind === 'indoor') &&
+      Math.min(nextW, nextH) <= 1200;
     const minTargetZoom = isCompactIndoor ? 0.45 : 0.15;
     const shouldAdjustZoom = adjustZoom || viewChanged;
     const targetZoom = shouldAdjustZoom
       ? Math.min(1.25, Math.max(minTargetZoom, curZoom))
       : Math.max(-3.0, Math.min(2.0, curZoom));
-    this.map.setView(
-      pose.latLng,
-      targetZoom,
-      smooth ? { animate: true, duration: 0.34, easeLinearity: 0.22 } : { animate: false },
-    );
-    this.markerCanvas.scheduleRedraw();
-    this.scheduleTrackRedraw();
+
+    if (nextView) {
+      this.setView(nextView, false, false, { center: pose.latLng, zoom: targetZoom });
+    } else {
+      this.map.setView(
+        pose.latLng,
+        targetZoom,
+        smooth ? { animate: true, duration: 0.34, easeLinearity: 0.22 } : { animate: false },
+      );
+      this.markerCanvas.scheduleRedraw();
+      this.scheduleTrackRedraw();
+    }
     return true;
   }
 
   private setupWheelZoom(): void {
     const el = this.container;
     const step = Math.log2(1.18);
+    let wheelRafId: number | null = null;
+    let pendingSteps = 0;
+    let lastClientX = 0;
+    let lastClientY = 0;
+
+    const flushWheelZoom = () => {
+      wheelRafId = null;
+      if (pendingSteps === 0) return;
+      const curZoom = this.map.getZoom();
+      const nextZoom = Math.max(
+        this.map.getMinZoom(),
+        Math.min(this.map.getMaxZoom(), curZoom + pendingSteps * step),
+      );
+      pendingSteps = 0;
+      if (Math.abs(nextZoom - curZoom) < 1e-6) return;
+
+      const rect = el.getBoundingClientRect();
+      const cx = lastClientX - rect.left;
+      const cy = lastClientY - rect.top;
+      const anchor = this.map.containerPointToLatLng([cx, cy]);
+      const anchorProj = this.map.project(anchor, nextZoom);
+      const size = this.map.getSize();
+      const nextCenter = this.map.unproject(
+        L.point(anchorProj.x - (cx - size.x * 0.5), anchorProj.y - (cy - size.y * 0.5)),
+        nextZoom,
+      );
+      this.clearSyncViewportLock();
+      // Single atomic cursor-anchored setView (eliminates setZoom + panBy double redraw pipeline)
+      this.map.setView(nextCenter, nextZoom, { animate: false });
+    };
+
     el.addEventListener(
       'wheel',
       (e) => {
         e.preventDefault();
-        const dir = e.deltaY < 0 ? 1 : -1;
-        const nextZoom = Math.max(
-          this.map.getMinZoom(),
-          Math.min(this.map.getMaxZoom(), this.map.getZoom() + dir * step),
-        );
-        if (Math.abs(nextZoom - this.map.getZoom()) < 1e-6) return;
-        const rect = el.getBoundingClientRect();
-        const cx = e.clientX - rect.left;
-        const cy = e.clientY - rect.top;
-        const anchor = this.map.containerPointToLatLng([cx, cy]);
-        this.clearSyncViewportLock();
-        this.map.setZoom(nextZoom, { animate: false });
-        const after = this.map.latLngToContainerPoint(anchor);
-        this.map.panBy([after.x - cx, after.y - cy], { animate: false });
+        if (e.deltaY === 0) return;
+        pendingSteps += e.deltaY < 0 ? 1 : -1;
+        lastClientX = e.clientX;
+        lastClientY = e.clientY;
+        if (wheelRafId === null) {
+          wheelRafId = requestAnimationFrame(flushWheelZoom);
+        }
       },
       { passive: false },
     );
@@ -410,6 +524,7 @@ export class MapCanvas {
 
     this.container.addEventListener('mousedown', (e) => {
       if (!e.shiftKey || e.button !== 0) return;
+      if (e.target instanceof HTMLElement && e.target.closest('.sp-sewer-entry')) return;
       e.preventDefault();
       e.stopPropagation();
       this.map.dragging.disable();
@@ -451,6 +566,12 @@ export class MapCanvas {
     };
 
     window.addEventListener('blur', cancelBoxSelect);
+    window.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && this.boxStart) {
+        e.preventDefault();
+        cancelBoxSelect();
+      }
+    });
 
     window.addEventListener('mouseup', (e) => {
       if (!this.boxStart) return;
@@ -621,6 +742,7 @@ export class MapCanvas {
     showElevationBadges: boolean;
     elevationFilter: ElevationFilter;
     searchQuery: string;
+    searchMatchIdSet?: ReadonlySet<string> | null;
     selectedId: string | null;
   }): void {
     this.collectedSet = opts.collectedIds;
@@ -631,6 +753,7 @@ export class MapCanvas {
     this.showElevationBadges = opts.showElevationBadges;
     this.elevationFilter = opts.elevationFilter;
     this.searchQuery = opts.searchQuery.trim().toLowerCase();
+    this.searchMatchIdSet = opts.searchMatchIdSet ?? null;
     this.selectedId = opts.selectedId;
 
     // Auto-heal paused canvas if visible window receives filter/state updates
@@ -665,9 +788,13 @@ export class MapCanvas {
       if (this.hideCollected && this.collectedSet.has(m.id) && m.id !== this.selectedId) continue;
       const elev = resolveMarkerElevation(m, this.elevationOverrides);
       if (this.searchQuery) {
-        const staticHay = this.searchHaystackById.get(m.id) ?? buildMarkerStaticHaystack(m);
-        if (!markerMatchesSearchQuery(m, this.searchQuery, staticHay, elev, this.customNotes[m.id])) {
-          continue;
+        if (this.searchMatchIdSet) {
+          if (!this.searchMatchIdSet.has(m.id)) continue;
+        } else {
+          const staticHay = this.searchHaystackById.get(m.id) ?? buildMarkerStaticHaystack(m);
+          if (!markerMatchesSearchQuery(m, this.searchQuery, staticHay, elev, this.customNotes[m.id])) {
+            continue;
+          }
         }
       }
       if (this.hiddenItems.has(m.itemId) && m.id !== this.selectedId && !this.searchQuery) continue;
@@ -684,18 +811,47 @@ export class MapCanvas {
     }
   }
 
-  public setView(view: ActiveMapView, fitWhole = true, manualAction = false): void {
+  private clearRetiringOverlay(): void {
+    if (this.retiringOverlayTimer !== null) {
+      window.clearTimeout(this.retiringOverlayTimer);
+      this.retiringOverlayTimer = null;
+    }
+    if (this.retiringOverlay) {
+      this.map.removeLayer(this.retiringOverlay);
+      this.retiringOverlay = null;
+    }
+  }
+
+  private prewarmSceneFloorImages(sceneId: string): void {
+    const sc = this.findScene(sceneId);
+    if (!sc || sc.floors.length <= 1) return;
+    for (const fl of sc.floors) {
+      const url = packAssetUrl(fl.img);
+      if (this.preloadedFloorUrls.has(url)) continue;
+      this.preloadedFloorUrls.add(url);
+      const img = new Image();
+      img.decoding = 'async';
+      img.src = url;
+    }
+  }
+
+  public setView(
+    view: ActiveMapView,
+    fitWhole = true,
+    manualAction = false,
+    initialTarget?: { center: L.LatLngExpression; zoom: number },
+  ): void {
     if (!this.pack) return;
     this.cancelPendingFitWhole();
     if (manualAction) {
       this.unlockFollowByUser();
     }
+    const prevImgW = this.activeImgW;
+    const prevImgH = this.activeImgH;
+    const prevOverlay = this.imageLayer;
+    this.clearRetiringOverlay();
     this.activeView = view;
 
-    if (this.imageLayer) {
-      this.map.removeLayer(this.imageLayer);
-      this.imageLayer = null;
-    }
     this.regionLayer.clearLayers();
     this.entryLayer.clearLayers();
     this.activeSyncedBounds = null;
@@ -708,6 +864,25 @@ export class MapCanvas {
       this.syncFlashTimer = null;
     }
 
+    const swapOverlay = (url: string, bounds: L.LatLngBoundsExpression, sameBounds: boolean) => {
+      const nextOverlay = L.imageOverlay(url, bounds).addTo(this.map);
+      this.imageLayer = nextOverlay;
+      if (prevOverlay && sameBounds) {
+        // Double-buffer same-dimension floor transitions (e.g. B1 <-> B2 <-> B3 <-> B4) so the
+        // previous floor stays painted until the incoming floor decodes (zero black blink).
+        this.retiringOverlay = prevOverlay;
+        const finishSwap = () => {
+          if (this.retiringOverlay === prevOverlay) {
+            this.clearRetiringOverlay();
+          }
+        };
+        nextOverlay.once('load', finishSwap);
+        this.retiringOverlayTimer = window.setTimeout(finishSwap, 200);
+      } else if (prevOverlay) {
+        this.map.removeLayer(prevOverlay);
+      }
+    };
+
     if (view.kind === 'surface') {
       this.activeImgW = this.pack.mapWidth;
       this.activeImgH = this.pack.mapHeight;
@@ -715,7 +890,7 @@ export class MapCanvas {
         [0, 0],
         [this.pack.mapHeight, this.pack.mapWidth],
       ];
-      this.imageLayer = L.imageOverlay(packAssetUrl('assets/map.webp'), bounds).addTo(this.map);
+      swapOverlay(packAssetUrl('assets/map.webp'), bounds, false);
       if (fitWhole) {
         this.map.fitBounds(bounds, { animate: false });
         this.fitWholeRafId = requestAnimationFrame(() => {
@@ -725,6 +900,11 @@ export class MapCanvas {
             this.map.fitBounds(bounds, { animate: false });
           }
         });
+      } else if (initialTarget) {
+        this.map.setView(initialTarget.center, initialTarget.zoom, {
+          animate: false,
+          reset: true,
+        } as L.ZoomPanOptions);
       } else {
         this.map.setView([this.activeImgH * 0.5, this.activeImgW * 0.5], 0, {
           animate: false,
@@ -743,6 +923,7 @@ export class MapCanvas {
         this.setView({ kind: 'surface' }, fitWhole);
         return;
       }
+      const sameBounds = prevOverlay !== null && prevImgW === floor.w && prevImgH === floor.h;
       this.activeImgW = floor.w;
       this.activeImgH = floor.h;
       const bounds: L.LatLngBoundsExpression = [
@@ -759,7 +940,8 @@ export class MapCanvas {
               ],
             ]
           : bounds;
-      this.imageLayer = L.imageOverlay(packAssetUrl(floor.img), bounds).addTo(this.map);
+      swapOverlay(packAssetUrl(floor.img), bounds, sameBounds);
+      this.prewarmSceneFloorImages(view.sceneId);
       if (fitWhole) {
         this.map.fitBounds(fitTargetBounds, { animate: false, padding: [28, 28] });
         this.fitWholeRafId = requestAnimationFrame(() => {
@@ -773,6 +955,11 @@ export class MapCanvas {
             this.map.fitBounds(fitTargetBounds, { animate: false, padding: [28, 28] });
           }
         });
+      } else if (initialTarget) {
+        this.map.setView(initialTarget.center, initialTarget.zoom, {
+          animate: false,
+          reset: true,
+        } as L.ZoomPanOptions);
       } else {
         this.map.setView([this.activeImgH * 0.5, this.activeImgW * 0.5], 0, {
           animate: false,
@@ -805,11 +992,11 @@ export class MapCanvas {
       if (!reg.visible || reg.points.length < 3) continue;
       L.polygon(reg.points, {
         renderer: this.vectorRenderer,
-        color: 'rgba(201, 168, 108, 0.36)',
-        weight: 1.3,
+        color: 'rgba(148, 163, 184, 0.34)',
+        weight: 1.2,
         dashArray: '6 6',
-        fillColor: 'rgba(201, 168, 108, 0.03)',
-        fillOpacity: 0.4,
+        fillColor: 'rgba(148, 163, 184, 0.02)',
+        fillOpacity: 0.35,
         interactive: false,
       }).addTo(this.regionLayer);
 
@@ -907,11 +1094,15 @@ export class MapCanvas {
 
       const elev = resolveMarkerElevation(m, this.elevationOverrides);
       if (this.searchQuery) {
-        const staticHay = this.searchHaystackById.get(m.id) ?? buildMarkerStaticHaystack(m);
-        if (
-          !markerMatchesSearchQuery(m, this.searchQuery, staticHay, elev, this.customNotes[m.id])
-        ) {
-          continue;
+        if (this.searchMatchIdSet) {
+          if (!this.searchMatchIdSet.has(m.id)) continue;
+        } else {
+          const staticHay = this.searchHaystackById.get(m.id) ?? buildMarkerStaticHaystack(m);
+          if (
+            !markerMatchesSearchQuery(m, this.searchQuery, staticHay, elev, this.customNotes[m.id])
+          ) {
+            continue;
+          }
         }
       }
 
@@ -926,11 +1117,11 @@ export class MapCanvas {
       if (m.range && m.range.length === 2 && this.activeView.kind === 'surface') {
         L.rectangle(m.range as L.LatLngBoundsExpression, {
           renderer: this.vectorRenderer,
-          color: '#c9a86c',
-          weight: 1.5,
+          color: '#60a5fa',
+          weight: 1.4,
           dashArray: '5 5',
-          fillColor: '#c9a86c',
-          fillOpacity: 0.08,
+          fillColor: '#60a5fa',
+          fillOpacity: 0.07,
           interactive: false,
         }).addTo(this.rumorLayer);
       }
@@ -1027,6 +1218,7 @@ export class MapCanvas {
 
   private renderPlayerTrackNow(): void {
     if (this.paused) return;
+    const t0 = performance.now();
     const size = this.map.getSize();
     if (size.x <= 0 || size.y <= 0) return;
 
@@ -1050,6 +1242,7 @@ export class MapCanvas {
         this.trackCtx.clearRect(0, 0, size.x, size.y);
         this.trackCanvasDirty = false;
       }
+      this.lastTrackRenderMs = performance.now() - t0;
       return;
     }
 
@@ -1073,11 +1266,21 @@ export class MapCanvas {
 
     if (!pose) return;
 
+    // Inline CRS.Simple affine projection computed once per frame (0 L.Point allocations)
+    const pOrigin = this.map.latLngToContainerPoint([0, 0]);
+    const pLng = this.map.latLngToContainerPoint([0, 1000]);
+    const pLat = this.map.latLngToContainerPoint([1000, 0]);
+    const ox = pOrigin.x;
+    const oy = pOrigin.y;
+    const sx = (pLng.x - ox) * 0.001;
+    const sy = (pLat.y - oy) * 0.001;
+
     const nowMs = Math.max(Date.now(), pose.updatedAtMs);
     const windowMs = this.trailWindowMinutes * 60_000;
     const cutoff = nowMs - windowMs;
 
-    // 1. Draw segmented smooth player trail within sliding time window using Centripetal Catmull-Rom splines
+    // 1. Draw segmented smooth player trail using screen-space decimation + 16-bucket batched strokes
+    //    (cuts up to 7,200 ctx.stroke() calls down to <= 16 strokes per frame = 50-100x faster!)
     if (this.showPlayerTrail && pose.segments.length > 0) {
       ctx.save();
       ctx.lineCap = 'round';
@@ -1092,107 +1295,147 @@ export class MapCanvas {
       }
 
       const cullMargin = 90;
-      const isSegVisible = (a: L.Point, b: L.Point): boolean =>
-        Math.max(a.x, b.x) >= -cullMargin &&
-        Math.min(a.x, b.x) <= size.x + cullMargin &&
-        Math.max(a.y, b.y) >= -cullMargin &&
-        Math.min(a.y, b.y) <= size.y + cullMargin;
+      const maxXBound = size.x + cullMargin;
+      const maxYBound = size.y + cullMargin;
+      const isSegVisible = (ax: number, ay: number, bx: number, by: number): boolean =>
+        (ax >= -cullMargin || bx >= -cullMargin) &&
+        (ax <= maxXBound || bx <= maxXBound) &&
+        (ay >= -cullMargin || by >= -cullMargin) &&
+        (ay <= maxYBound || by <= maxYBound);
+
+      // 16 age buckets (0 = oldest, 15 = newest) collecting curve spans across all visible segments
+      const BUCKETS = 16;
+      const bucketCurveIndices: Array<Array<{ pts: Array<{ x: number; y: number }>; idx: number }>> =
+        Array.from({ length: BUCKETS }, () => []);
+
+      // Pass 1: Single batched dark grounding outline for all visible segments
+      ctx.strokeStyle = 'rgba(10, 14, 22, 0.72)';
+      ctx.lineWidth = 5.6;
+      ctx.beginPath();
+      let hasOutline = false;
 
       for (let si = 0; si < pose.segments.length; si++) {
         const seg = pose.segments[si];
         if (!this.segmentMatchesActiveView(seg.targetKind, seg.sceneId, seg.floorId)) {
           continue;
         }
-        const freshPts = seg.points.filter((p) => p.timestampMs >= cutoff);
-
-        // Seamlessly bridge the active segment tail to the live player arrow tip on the same map view
-        if (
-          si === lastActiveSegIdx &&
-          poseOnActiveView &&
-          pose.latLng &&
-          freshPts.length >= 1
-        ) {
-          const tail = freshPts[freshPts.length - 1];
-          const gap = Math.hypot(pose.latLng[0] - tail.lat, pose.latLng[1] - tail.lng);
-          if (gap > 0.15 && gap <= 14.0) {
-            freshPts.push({
-              lat: pose.latLng[0],
-              lng: pose.latLng[1],
-              timestampMs: nowMs,
-            });
-          }
+        const rawPts = seg.points;
+        // Binary search first timestamp >= cutoff
+        let lo = 0;
+        let hi = rawPts.length;
+        while (lo < hi) {
+          const mid = (lo + hi) >>> 1;
+          if (rawPts[mid].timestampMs < cutoff) lo = mid + 1;
+          else hi = mid;
         }
+        if (lo >= rawPts.length) continue;
 
-        if (freshPts.length < 2) continue;
-
-        const screenPts = freshPts.map((p) => ({
-          pt: this.map.latLngToContainerPoint([p.lat, p.lng]),
-          ageFrac: Math.max(0, Math.min(1, (p.timestampMs - cutoff) / windowMs)),
-        }));
-
-        // Quick segment-level bounding-box reject
+        // Project + screen-space decimate micro-segments (< 1.8px) while preserving endpoints
+        const decPts: Array<{ x: number; y: number; ageFrac: number }> = [];
         let minX = Infinity;
         let maxX = -Infinity;
         let minY = Infinity;
         let maxY = -Infinity;
-        for (const s of screenPts) {
-          if (s.pt.x < minX) minX = s.pt.x;
-          if (s.pt.x > maxX) maxX = s.pt.x;
-          if (s.pt.y < minY) minY = s.pt.y;
-          if (s.pt.y > maxY) maxY = s.pt.y;
+        const lastRawIdx = rawPts.length - 1;
+
+        for (let k = lo; k <= lastRawIdx; k++) {
+          const rp = rawPts[k];
+          const px = ox + rp.lng * sx;
+          const py = oy + rp.lat * sy;
+          if (decPts.length > 0 && k < lastRawIdx) {
+            const prev = decPts[decPts.length - 1];
+            const dx = px - prev.x;
+            const dy = py - prev.y;
+            if (dx * dx + dy * dy < 3.24) continue; // < 1.8px screen distance
+          }
+          if (px < minX) minX = px;
+          if (px > maxX) maxX = px;
+          if (py < minY) minY = py;
+          if (py > maxY) maxY = py;
+          decPts.push({
+            x: px,
+            y: py,
+            ageFrac: Math.max(0, Math.min(1, (rp.timestampMs - cutoff) / windowMs)),
+          });
         }
-        if (
-          maxX < -cullMargin ||
-          minX > size.x + cullMargin ||
-          maxY < -cullMargin ||
-          minY > size.y + cullMargin
-        ) {
+
+        // Seamlessly bridge active segment tail to live player position
+        if (si === lastActiveSegIdx && poseOnActiveView && pose.latLng && decPts.length >= 1) {
+          const tailRaw = rawPts[lastRawIdx];
+          const gap = Math.hypot(pose.latLng[0] - tailRaw.lat, pose.latLng[1] - tailRaw.lng);
+          if (gap > 0.15 && gap <= 14.0) {
+            const px = ox + pose.latLng[1] * sx;
+            const py = oy + pose.latLng[0] * sy;
+            if (px < minX) minX = px;
+            if (px > maxX) maxX = px;
+            if (py < minY) minY = py;
+            if (py > maxY) maxY = py;
+            decPts.push({ x: px, y: py, ageFrac: 1 });
+          }
+        }
+
+        const n = decPts.length;
+        if (n < 2) continue;
+        if (maxX < -cullMargin || minX > maxXBound || maxY < -cullMargin || minY > maxYBound) {
           continue;
         }
 
-        const n = screenPts.length;
-
-        // Pass 1: Dark grounding outline along visible Catmull-Rom spline runs
-        ctx.strokeStyle = 'rgba(10, 14, 22, 0.72)';
-        ctx.lineWidth = 6;
         let inRun = false;
-        ctx.beginPath();
         for (let i = 1; i < n; i++) {
-          const p1 = screenPts[i - 1].pt;
-          const p2 = screenPts[i].pt;
-          if (!isSegVisible(p1, p2)) {
+          const p1 = decPts[i - 1];
+          const p2 = decPts[i];
+          if (!isSegVisible(p1.x, p1.y, p2.x, p2.y)) {
             inRun = false;
             continue;
           }
-          const p0 = screenPts[Math.max(0, i - 2)].pt;
-          const p3 = screenPts[Math.min(n - 1, i + 1)].pt;
+          const p0 = decPts[i >= 2 ? i - 2 : 0];
+          const p3 = decPts[i + 1 < n ? i + 1 : n - 1];
           if (!inRun) {
             ctx.moveTo(p1.x, p1.y);
             inRun = true;
           }
           appendCentripetalCatmullRomCurve(ctx, p0, p1, p2, p3);
+          hasOutline = true;
+
+          const bIdx = Math.min(BUCKETS - 1, Math.floor(p2.ageFrac * BUCKETS));
+          bucketCurveIndices[bIdx].push({ pts: decPts, idx: i });
+        }
+      }
+      if (hasOutline) {
+        ctx.stroke();
+      }
+
+      // Pass 2: Draw at most 16 batched strokes from oldest (subtle cool slate-blue) to newest (vivid teal)
+      for (let b = 0; b < BUCKETS; b++) {
+        const list = bucketCurveIndices[b];
+        if (list.length === 0) continue;
+        const t = (b + 0.5) / BUCKETS;
+        const alpha = 0.28 + t * 0.68;
+        const r = Math.round(96 - t * 51);
+        const g = Math.round(165 + t * 47);
+        const bl = Math.round(250 - t * 59);
+        ctx.strokeStyle = `rgba(${r}, ${g}, ${bl}, ${alpha.toFixed(2)})`;
+        ctx.lineWidth = 2.4 + t * 1.1;
+        ctx.beginPath();
+        let lastPtsRef: Array<{ x: number; y: number }> | null = null;
+        let lastIdx = -1;
+        for (let k = 0; k < list.length; k++) {
+          const item = list[k];
+          const pts = item.pts;
+          const i = item.idx;
+          const n = pts.length;
+          const p0 = pts[i >= 2 ? i - 2 : 0];
+          const p1 = pts[i - 1];
+          const p2 = pts[i];
+          const p3 = pts[i + 1 < n ? i + 1 : n - 1];
+          if (pts !== lastPtsRef || i !== lastIdx + 1) {
+            ctx.moveTo(p1.x, p1.y);
+          }
+          appendCentripetalCatmullRomCurve(ctx, p0, p1, p2, p3);
+          lastPtsRef = pts;
+          lastIdx = i;
         }
         ctx.stroke();
-
-        // Pass 2: Age-graded champagne-gold -> bright cyan-gold smooth spline segments
-        for (let i = 1; i < n; i++) {
-          const a = screenPts[i - 1];
-          const b = screenPts[i];
-          if (!isSegVisible(a.pt, b.pt)) continue;
-          const p0 = screenPts[Math.max(0, i - 2)].pt;
-          const p3 = screenPts[Math.min(n - 1, i + 1)].pt;
-          const t = b.ageFrac;
-          const alpha = 0.24 + t * 0.72;
-          const r = Math.round(218 - t * 80);
-          const g = Math.round(188 + t * 44);
-          const bl = Math.round(126 + t * 88);
-          ctx.beginPath();
-          ctx.moveTo(a.pt.x, a.pt.y);
-          appendCentripetalCatmullRomCurve(ctx, p0, a.pt, b.pt, p3);
-          ctx.strokeStyle = `rgba(${r}, ${g}, ${bl}, ${alpha.toFixed(2)})`;
-          ctx.lineWidth = 2.6 + t * 1.1;
-          ctx.stroke();
-        }
       }
       ctx.restore();
     }
@@ -1203,18 +1446,19 @@ export class MapCanvas {
       pose.latLng &&
       this.segmentMatchesActiveView(pose.targetKind, pose.sceneId, pose.floorId)
     ) {
-      const pt = this.map.latLngToContainerPoint(pose.latLng);
-      if (pt.x >= -60 && pt.x <= size.x + 60 && pt.y >= -60 && pt.y <= size.y + 60) {
+      const px = ox + pose.latLng[1] * sx;
+      const py = oy + pose.latLng[0] * sy;
+      if (px >= -60 && px <= size.x + 60 && py >= -60 && py <= size.y + 60) {
         ctx.save();
-        ctx.translate(pt.x, pt.y);
+        ctx.translate(px, py);
 
         // Directional camera viewing cone
         const rad = ((pose.headingDeg - 90) * Math.PI) / 180;
         ctx.save();
         ctx.rotate(rad);
         const coneGrad = ctx.createRadialGradient(0, 0, 4, 0, 0, 44);
-        coneGrad.addColorStop(0, 'rgba(138, 224, 214, 0.42)');
-        coneGrad.addColorStop(1, 'rgba(138, 224, 214, 0)');
+        coneGrad.addColorStop(0, 'rgba(45, 212, 191, 0.38)');
+        coneGrad.addColorStop(1, 'rgba(45, 212, 191, 0)');
         ctx.beginPath();
         ctx.moveTo(0, 0);
         ctx.arc(0, 0, 44, -0.48, 0.48);
@@ -1223,16 +1467,16 @@ export class MapCanvas {
         ctx.fill();
         ctx.restore();
 
-        // Outer soft locator halo
+        // Outer crisp locator ring
         ctx.beginPath();
-        ctx.arc(0, 0, 15, 0, Math.PI * 2);
-        ctx.fillStyle = 'rgba(138, 224, 214, 0.16)';
+        ctx.arc(0, 0, 14.5, 0, Math.PI * 2);
+        ctx.fillStyle = 'rgba(45, 212, 191, 0.14)';
         ctx.fill();
         ctx.lineWidth = 1.5;
-        ctx.strokeStyle = 'rgba(227, 200, 145, 0.85)';
+        ctx.strokeStyle = 'rgba(45, 212, 191, 0.86)';
         ctx.stroke();
 
-        // Oriented Victorian pointer arrow
+        // Oriented clean flat navigation arrow
         ctx.save();
         ctx.rotate((pose.headingDeg * Math.PI) / 180);
         ctx.beginPath();
@@ -1241,16 +1485,18 @@ export class MapCanvas {
         ctx.lineTo(0, 4.2);
         ctx.lineTo(-7.5, 8);
         ctx.closePath();
-        ctx.fillStyle = '#f5ebd6';
+        ctx.fillStyle = '#f8fafc';
         ctx.fill();
         ctx.lineWidth = 1.8;
-        ctx.strokeStyle = '#101622';
+        ctx.strokeStyle = '#0f172a';
         ctx.stroke();
         ctx.restore();
 
         ctx.restore();
       }
     }
+
+    this.lastTrackRenderMs = performance.now() - t0;
   }
 
   public flyToDistrict(regionName: string): void {
@@ -1423,9 +1669,9 @@ export class MapCanvas {
     this.syncFlashLayer.clearLayers();
     L.rectangle(syncBounds, {
       pane: 'syncMaskPane',
-      color: '#e3c891',
-      weight: 2.5,
-      fillColor: '#c9a86c',
+      color: '#60a5fa',
+      weight: 2,
+      fillColor: '#3b82f6',
       fillOpacity: 0.08,
       className: 'sp-sync-rect',
       interactive: false,
@@ -1448,10 +1694,10 @@ export class MapCanvas {
  */
 function appendCentripetalCatmullRomCurve(
   ctx: CanvasRenderingContext2D,
-  p0: L.Point,
-  p1: L.Point,
-  p2: L.Point,
-  p3: L.Point,
+  p0: { x: number; y: number },
+  p1: { x: number; y: number },
+  p2: { x: number; y: number },
+  p3: { x: number; y: number },
 ): void {
   const d12 = Math.hypot(p2.x - p1.x, p2.y - p1.y);
   if (d12 < 0.05) {

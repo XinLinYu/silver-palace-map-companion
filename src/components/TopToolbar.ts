@@ -73,6 +73,12 @@ export class TopToolbar {
   private displayCloseTimer: number | null = null;
   private searchCloseTimer: number | null = null;
   private opacityDebounceTimer: number | null = null;
+  private lastBtnFollowKey = '';
+  private lastBtnSyncKey = '';
+  private lastBtnHideKey = '';
+  private lastBtnMaxKey = '';
+  private lastDropdownRenderKey = '';
+  private renderedDropdownItems: MarkerRecord[] = [];
 
   constructor(container: HTMLElement, callbacks: TopToolbarCallbacks) {
     this.el = container;
@@ -274,18 +280,28 @@ export class TopToolbar {
       if (e.key === 'ArrowDown') {
         e.preventDefault();
         if (matches.length > 0) {
+          const wasOpen = this.dropdownOpen;
           this.dropdownOpen = true;
           const cap = Math.min(matches.length, 40);
           this.highlightedIdx = (this.highlightedIdx + 1) % cap;
-          this.renderSearchDropdown();
+          if (wasOpen && this.renderedDropdownItems.length === cap) {
+            this.updateSearchHighlightInPlace();
+          } else {
+            this.renderSearchDropdown();
+          }
         }
       } else if (e.key === 'ArrowUp') {
         e.preventDefault();
         if (matches.length > 0) {
+          const wasOpen = this.dropdownOpen;
           this.dropdownOpen = true;
           const cap = Math.min(matches.length, 40);
           this.highlightedIdx = (this.highlightedIdx - 1 + cap) % cap;
-          this.renderSearchDropdown();
+          if (wasOpen && this.renderedDropdownItems.length === cap) {
+            this.updateSearchHighlightInPlace();
+          } else {
+            this.renderSearchDropdown();
+          }
         }
       } else if (e.key === 'Enter') {
         e.preventDefault();
@@ -299,6 +315,24 @@ export class TopToolbar {
         }
       } else if (e.key === 'Escape') {
         this.closeSearchDropdown();
+      }
+    });
+
+    // Single delegated listener on search dropdown (zero per-row closures on every keystroke)
+    this.searchDropdownEl?.addEventListener('mousedown', (e) => {
+      if ((e.target as HTMLElement | null)?.closest('[data-search-idx]')) {
+        e.preventDefault();
+      }
+    });
+    this.searchDropdownEl?.addEventListener('click', (e) => {
+      const btn = (e.target as HTMLElement | null)?.closest<HTMLButtonElement>('[data-search-idx]');
+      if (!btn) return;
+      const idx = Number(btn.dataset.searchIdx);
+      const picked = this.renderedDropdownItems[idx];
+      if (picked) {
+        this.highlightedIdx = idx;
+        this.closeSearchDropdown();
+        this.callbacks.onPickSearchMarker(picked);
       }
     });
 
@@ -568,36 +602,48 @@ export class TopToolbar {
     this.renderSearchNav();
     this.renderSearchDropdown();
 
-    // 4. Action buttons
+    // 4. Action buttons (diffed by state key so unchanged SVGs & DOM nodes are never rebuilt)
     const btnFollow = this.el.querySelector('#btnFollowPlayer') as HTMLButtonElement | null;
     if (btnFollow) {
       const activeFollow = config.liveTrackPlayer && followLocked;
-      btnFollow.className = `tb-btn ${activeFollow ? 'active is-tracking-live' : hasPlayerPose ? 'primary' : ''}`;
-      const followLabel = !config.liveTrackPlayer
-        ? '人物定位已关'
-        : activeFollow
-          ? hasPlayerPose
-            ? '跟随人物'
-            : '等待定位'
-          : hasPlayerPose
-            ? '回到人物'
-            : '开启跟随';
-      btnFollow.innerHTML = `${iconHtml('locateFixed', 15)}<span>${followLabel}</span>`;
+      const followKey = `${config.liveTrackPlayer ? 1 : 0}:${activeFollow ? 1 : 0}:${hasPlayerPose ? 1 : 0}`;
+      if (followKey !== this.lastBtnFollowKey) {
+        this.lastBtnFollowKey = followKey;
+        btnFollow.className = `tb-btn ${activeFollow ? 'active is-tracking-live' : hasPlayerPose ? 'primary' : ''}`;
+        const followLabel = !config.liveTrackPlayer
+          ? '人物定位已关'
+          : activeFollow
+            ? hasPlayerPose
+              ? '跟随人物'
+              : '等待定位'
+            : hasPlayerPose
+              ? '回到人物'
+              : '开启跟随';
+        btnFollow.innerHTML = `${iconHtml('locateFixed', 15)}<span>${followLabel}</span>`;
+      }
     }
 
     const btnSync = this.el.querySelector('#btnSyncNow') as HTMLButtonElement | null;
     if (btnSync) {
-      btnSync.disabled = syncing;
-      btnSync.className = `tb-btn primary ${syncing ? 'is-syncing' : ''}`;
-      btnSync.innerHTML = `${iconHtml('crosshair', 15)}<span>${syncing ? '匹配中...' : '对齐大地图'}</span>`;
+      const syncKey = syncing ? '1' : '0';
+      if (syncKey !== this.lastBtnSyncKey) {
+        this.lastBtnSyncKey = syncKey;
+        btnSync.disabled = syncing;
+        btnSync.className = `tb-btn primary ${syncing ? 'is-syncing' : ''}`;
+        btnSync.innerHTML = `${iconHtml('crosshair', 15)}<span>${syncing ? '匹配中...' : '对齐大地图'}</span>`;
+      }
     }
 
     const btnHide = this.el.querySelector('#btnHideCollected') as HTMLButtonElement | null;
     if (btnHide) {
-      btnHide.className = `tb-btn ${config.hideCollected ? 'active' : ''}`;
-      btnHide.innerHTML = `${iconHtml(config.hideCollected ? 'eyeOff' : 'eye', 15)}<span>${
-        config.hideCollected ? '已隐藏收集' : '显示已收集'
-      }</span>`;
+      const hideKey = config.hideCollected ? '1' : '0';
+      if (hideKey !== this.lastBtnHideKey) {
+        this.lastBtnHideKey = hideKey;
+        btnHide.className = `tb-btn ${config.hideCollected ? 'active' : ''}`;
+        btnHide.innerHTML = `${iconHtml(config.hideCollected ? 'eyeOff' : 'eye', 15)}<span>${
+          config.hideCollected ? '已隐藏收集' : '显示已收集'
+        }</span>`;
+      }
     }
 
     const isUnderground = activeView.kind === 'indoor';
@@ -606,18 +652,23 @@ export class TopToolbar {
       const hasElevFilter = opts.elevationFilter !== 'all';
       btnDisplay.classList.toggle('active', this.displayPopoverOpen || hasElevFilter);
       const span = btnDisplay.querySelector('span');
-      if (span) {
-        span.textContent = hasElevFilter
-          ? formatElevationFilterBtnLabel(opts.elevationFilter, isUnderground)
-          : '轨迹与显示';
+      const nextText = hasElevFilter
+        ? formatElevationFilterBtnLabel(opts.elevationFilter, isUnderground)
+        : '轨迹与显示';
+      if (span && span.textContent !== nextText) {
+        span.textContent = nextText;
       }
     }
 
     // 5. Maximize/Restore icon
     const btnMax = this.el.querySelector('#btnWinMax') as HTMLButtonElement | null;
     if (btnMax) {
-      btnMax.title = isMaximized ? '向下还原（窗口化）' : '最大化';
-      btnMax.innerHTML = isMaximized ? windowRestoreSvg(14) : iconHtml('square', 13);
+      const maxKey = isMaximized ? '1' : '0';
+      if (maxKey !== this.lastBtnMaxKey) {
+        this.lastBtnMaxKey = maxKey;
+        btnMax.title = isMaximized ? '向下还原（窗口化）' : '最大化';
+        btnMax.innerHTML = isMaximized ? windowRestoreSvg(14) : iconHtml('square', 13);
+      }
     }
 
     if (this.displayPopoverOpen) {
@@ -647,6 +698,18 @@ export class TopToolbar {
     }
     if (prevBtn) prevBtn.disabled = total <= 1;
     if (nextBtn) nextBtn.disabled = total <= 1;
+  }
+
+  private updateSearchHighlightInPlace(): void {
+    if (!this.searchDropdownEl) return;
+    const items = this.searchDropdownEl.querySelectorAll<HTMLButtonElement>('[data-search-idx]');
+    items.forEach((btn, idx) => {
+      const active = idx === this.highlightedIdx;
+      btn.classList.toggle('highlighted', active);
+      if (active) {
+        btn.scrollIntoView({ block: 'nearest' });
+      }
+    });
   }
 
   private renderSearchDropdown(): void {
@@ -683,7 +746,12 @@ export class TopToolbar {
 
     const matches = opts.searchMatches;
     if (matches.length === 0) {
-      this.searchDropdownEl.innerHTML = `<div class="search-empty">未找到与“${escapeHtml(q)}”相关的点位</div>`;
+      const emptyKey = `empty:${q}`;
+      if (emptyKey !== this.lastDropdownRenderKey) {
+        this.lastDropdownRenderKey = emptyKey;
+        this.renderedDropdownItems = [];
+        this.searchDropdownEl.innerHTML = `<div class="search-empty">未找到与“${escapeHtml(q)}”相关的点位</div>`;
+      }
       this.clampFloatingPopover(this.searchDropdownEl, 390);
       return;
     }
@@ -692,6 +760,21 @@ export class TopToolbar {
     if (this.highlightedIdx >= shown.length) {
       this.highlightedIdx = 0;
     }
+
+    const sigParts: string[] = [String(matches.length)];
+    for (let i = 0; i < shown.length; i++) {
+      const m = shown[i];
+      sigParts.push(
+        `${m.id}:${opts.collectedIds.has(m.id) ? 1 : 0}:${opts.elevationOverrides[m.id] ?? ''}`,
+      );
+    }
+    const renderKey = sigParts.join('|');
+    if (renderKey === this.lastDropdownRenderKey && !wasHiddenOrClosing) {
+      this.updateSearchHighlightInPlace();
+      return;
+    }
+    this.lastDropdownRenderKey = renderKey;
+    this.renderedDropdownItems = shown;
 
     const rows = shown
       .map((m, idx) => {
@@ -732,21 +815,6 @@ export class TopToolbar {
     `;
 
     this.clampFloatingPopover(this.searchDropdownEl, 390);
-
-    this.searchDropdownEl.querySelectorAll<HTMLButtonElement>('[data-search-idx]').forEach((btn) => {
-      btn.addEventListener('mousedown', (e) => {
-        e.preventDefault();
-      });
-      btn.addEventListener('click', () => {
-        const idx = Number(btn.dataset.searchIdx);
-        const picked = shown[idx];
-        if (picked) {
-          this.highlightedIdx = idx;
-          this.closeSearchDropdown();
-          this.callbacks.onPickSearchMarker(picked);
-        }
-      });
-    });
   }
 
   private renderDisplayPopover(

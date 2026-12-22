@@ -37,7 +37,9 @@ type SpriteElevationBadge = 'none' | 'air' | 'high' | 'indoor' | 'low' | 'low_bl
 
 const GRID_CELL = 64;
 const MAX_CANVAS_DPR = 2.0;
-const MAX_SPRITE_CACHE_ENTRIES = 192;
+const MAX_SPRITE_CACHE_ENTRIES = 320;
+const PAUSE_VRAM_EVICT_MS = 35_000;
+const SPRITE_PAD = 16;
 
 /**
  * Single-canvas hardware-accelerated marker renderer with pre-baked DPR sprite atlas
@@ -62,6 +64,9 @@ export class CanvasMarkerLayer {
   private spriteLoadPromise: Promise<void>;
 
   private grid = new Map<number, ScreenEntry[]>();
+  private screenEntries: ScreenEntry[] = [];
+  private gridDirty = true;
+  private pauseEvictTimer: number | null = null;
   private rafId: number | null = null;
   private lastRenderMs = 0;
   private suppressClickUntil = 0;
@@ -171,7 +176,7 @@ export class CanvasMarkerLayer {
     drawSize: number,
     badgeKey: SpriteElevationBadge,
   ): HTMLCanvasElement {
-    return this.getOrBakeSprite(itemId, state, drawSize, badgeKey);
+    return this.getOrBakeSprite(itemId, state, drawSize, badgeKey).canvas;
   }
 
   public redrawSyncForBenchmark(): number {
@@ -184,6 +189,12 @@ export class CanvasMarkerLayer {
   }
 
   public setPaused(paused: boolean): void {
+    if (this.paused === paused) {
+      if (!paused && this.canvas.width <= 2) {
+        this.scheduleRedraw();
+      }
+      return;
+    }
     this.paused = paused;
     if (paused) {
       if (this.rafId !== null) {
@@ -191,12 +202,23 @@ export class CanvasMarkerLayer {
         this.rafId = null;
       }
       this.hideTooltip();
-      // Release GPU backing stores while hidden so VRAM returns to the game and silent
-      // GPU context resets while collapsed can never leave stale blank sprites on expand.
-      this.clearSpriteCache();
-      this.canvas.width = 1;
-      this.canvas.height = 1;
+      // Keep hot baked sprites alive across quick Alt+M / pill peeks (< 35s) for 0ms reopen,
+      // then evict GPU backing stores on prolonged idle so VRAM returns to the 3D game.
+      if (this.pauseEvictTimer !== null) {
+        window.clearTimeout(this.pauseEvictTimer);
+      }
+      this.pauseEvictTimer = window.setTimeout(() => {
+        this.pauseEvictTimer = null;
+        if (!this.paused) return;
+        this.clearSpriteCache();
+        this.canvas.width = 1;
+        this.canvas.height = 1;
+      }, PAUSE_VRAM_EVICT_MS);
     } else {
+      if (this.pauseEvictTimer !== null) {
+        window.clearTimeout(this.pauseEvictTimer);
+        this.pauseEvictTimer = null;
+      }
       this.ensureNativeIconsHealthy();
       this.scheduleRedraw();
     }
@@ -248,21 +270,34 @@ export class CanvasMarkerLayer {
     state: SpriteState,
     drawSize: number,
     badgeKey: SpriteElevationBadge,
-  ): HTMLCanvasElement {
-    const quantized = Math.max(18, Math.round(drawSize / 2) * 2);
+  ): { canvas: HTMLCanvasElement; lodSize: number; logicalTotal: number } {
+    // 2 fixed LOD tiers (32px / 44px) prevent mid-zoom sprite cache thrashing & re-bake stalls
+    // across the entire zoom range while remaining razor-sharp at up to 2x DPR.
+    const lodSize = drawSize <= 33 ? 32 : 44;
     const dpr = Math.min(window.devicePixelRatio || 1, MAX_CANVAS_DPR);
-    const key = `${itemId}:${state}:${badgeKey}:${quantized}:${dpr.toFixed(1)}`;
+    const total = lodSize + SPRITE_PAD * 2;
+    const key = `${itemId}:${state}:${badgeKey}:${lodSize}:${dpr.toFixed(1)}`;
     const existing = this.spriteCache.get(key);
-    if (existing && existing.width > 0 && existing.height > 0) return existing;
+    if (existing && existing.width > 0 && existing.height > 0) {
+      // O(1) LRU touch
+      this.spriteCache.delete(key);
+      this.spriteCache.set(key, existing);
+      return { canvas: existing, lodSize, logicalTotal: total };
+    }
 
-    // Prevent unbounded GPU backing-store growth across extreme zoom sweeps
+    // True LRU eviction (evict oldest 48 entries instead of nuking the entire cache mid-zoom)
     if (this.spriteCache.size >= MAX_SPRITE_CACHE_ENTRIES) {
-      this.clearSpriteCache();
+      let evicted = 0;
+      for (const [oldKey, oldCanvas] of this.spriteCache) {
+        oldCanvas.width = 0;
+        oldCanvas.height = 0;
+        this.spriteCache.delete(oldKey);
+        evicted += 1;
+        if (evicted >= 48) break;
+      }
     }
 
     const vis = getVisualSpec(itemId);
-    const pad = 15;
-    const total = quantized + pad * 2;
     const off = document.createElement('canvas');
     off.width = Math.ceil(total * dpr);
     off.height = Math.ceil(total * dpr);
@@ -273,8 +308,11 @@ export class CanvasMarkerLayer {
 
     const cx = total / 2;
     const cy = total / 2;
-    const r = quantized / 2 - 1.2;
-    const rimWidth = state === 'selected' ? Math.max(2.3, quantized * 0.06) : Math.max(1.75, Math.min(2.6, quantized * 0.05));
+    const r = lodSize / 2 - 1.2;
+    const rimWidth =
+      state === 'selected'
+        ? Math.max(2.3, lodSize * 0.06)
+        : Math.max(1.75, Math.min(2.6, lodSize * 0.05));
     const innerR = Math.max(4, r - rimWidth * 0.72);
 
     c.save();
@@ -282,37 +320,37 @@ export class CanvasMarkerLayer {
       c.globalAlpha = 0.44;
     }
 
-    // 1. Grounding drop shadow or luminous Victorian selection/hover aura
+    // 1. Grounding drop shadow or crisp selection/hover halo
     c.save();
     if (state === 'selected') {
-      c.shadowColor = 'rgba(246, 224, 166, 0.88)';
-      c.shadowBlur = 11;
+      c.shadowColor = 'rgba(96, 165, 250, 0.85)';
+      c.shadowBlur = 10;
     } else if (state === 'hover') {
       c.shadowColor = vis.glowColor;
-      c.shadowBlur = 8;
+      c.shadowBlur = 7;
     } else if (badgeKey === 'air') {
-      c.shadowColor = 'rgba(2, 5, 11, 0.88)';
-      c.shadowBlur = 7.0;
-      c.shadowOffsetY = 3.2;
+      c.shadowColor = 'rgba(2, 5, 11, 0.85)';
+      c.shadowBlur = 6.5;
+      c.shadowOffsetY = 3.0;
     } else {
-      c.shadowColor = 'rgba(2, 5, 11, 0.84)';
-      c.shadowBlur = 5.5;
-      c.shadowOffsetY = 2;
+      c.shadowColor = 'rgba(2, 5, 11, 0.80)';
+      c.shadowBlur = 5.0;
+      c.shadowOffsetY = 1.8;
     }
     c.beginPath();
     c.arc(cx, cy, r, 0, Math.PI * 2);
-    c.fillStyle = '#0c111d';
+    c.fillStyle = '#0e1118';
     c.fill();
     c.restore();
 
-    // 2. Crisp dark outer metallic collar so overlapping map pins separate cleanly
+    // 2. Crisp dark outer collar so overlapping map pins separate cleanly
     c.beginPath();
     c.arc(cx, cy, r + 0.65, 0, Math.PI * 2);
     c.lineWidth = 1.3;
     c.strokeStyle = 'rgba(5, 8, 15, 0.94)';
     c.stroke();
 
-    // 3. Full-bleed circular-clipped painted collectible enamel artwork
+    // 3. Full-bleed circular-clipped painted collectible artwork
     const img = this.loadedImages.get(vis.iconUrl);
     c.save();
     c.beginPath();
@@ -322,9 +360,16 @@ export class CanvasMarkerLayer {
     if (img && img.naturalWidth > 0) {
       c.drawImage(img, cx - innerR, cy - innerR, innerR * 2, innerR * 2);
     } else {
-      const fallbackBg = c.createRadialGradient(cx - innerR * 0.25, cy - innerR * 0.25, innerR * 0.1, cx, cy, innerR);
-      fallbackBg.addColorStop(0, '#222c40');
-      fallbackBg.addColorStop(1, '#0d1320');
+      const fallbackBg = c.createRadialGradient(
+        cx - innerR * 0.25,
+        cy - innerR * 0.25,
+        innerR * 0.1,
+        cx,
+        cy,
+        innerR,
+      );
+      fallbackBg.addColorStop(0, '#222836');
+      fallbackBg.addColorStop(1, '#10131a');
       c.fillStyle = fallbackBg;
       c.fillRect(cx - innerR, cy - innerR, innerR * 2, innerR * 2);
       c.beginPath();
@@ -333,69 +378,46 @@ export class CanvasMarkerLayer {
       c.fill();
     }
 
-    // 4. Recessed dark inner groove vignette seating the illustration physically inside the bezel
-    const groove = c.createRadialGradient(cx, cy, innerR * 0.72, cx, cy, innerR);
+    // 4. Subtle inner groove vignette
+    const groove = c.createRadialGradient(cx, cy, innerR * 0.74, cx, cy, innerR);
     groove.addColorStop(0, 'rgba(0, 0, 0, 0)');
-    groove.addColorStop(0.75, 'rgba(5, 9, 18, 0.14)');
-    groove.addColorStop(1, 'rgba(3, 6, 12, 0.72)');
+    groove.addColorStop(0.76, 'rgba(5, 9, 18, 0.14)');
+    groove.addColorStop(1, 'rgba(3, 6, 12, 0.68)');
     c.fillStyle = groove;
     c.fillRect(cx - innerR, cy - innerR, innerR * 2, innerR * 2);
-
-    // 5. Subtle convex glass-cabochon top-left specular crescent sheen
-    const sheen = c.createLinearGradient(
-      cx - innerR * 0.7,
-      cy - innerR * 0.9,
-      cx + innerR * 0.2,
-      cy + innerR * 0.15,
-    );
-    sheen.addColorStop(0, state === 'selected' ? 'rgba(255, 250, 236, 0.28)' : 'rgba(255, 250, 236, 0.18)');
-    sheen.addColorStop(0.45, 'rgba(255, 250, 236, 0.04)');
-    sheen.addColorStop(1, 'rgba(255, 250, 236, 0)');
-    c.beginPath();
-    c.ellipse(cx - innerR * 0.12, cy - innerR * 0.42, innerR * 0.72, innerR * 0.42, -0.25, 0, Math.PI * 2);
-    c.fillStyle = sheen;
-    c.fill();
     c.restore();
 
-    // 6. Multi-stop Victorian brushed-metallic beveled rim
-    const rimStops = getMedallionMetallicStops(state === 'selected' ? '#f2d99d' : vis.ringColor);
+    // 5. Clean rim (cool blue highlight when selected, semantic category rim otherwise)
+    const rimStops = getMedallionMetallicStops(state === 'selected' ? '#93c5fd' : vis.ringColor);
     const rimGrad = c.createLinearGradient(cx - r, cy - r, cx + r, cy + r);
     rimGrad.addColorStop(0, rimStops.hi);
-    rimGrad.addColorStop(0.38, rimStops.mid);
-    rimGrad.addColorStop(0.78, rimStops.lo);
-    rimGrad.addColorStop(1, rimStops.sheen);
+    rimGrad.addColorStop(0.45, rimStops.mid);
+    rimGrad.addColorStop(1, rimStops.lo);
     c.beginPath();
     c.arc(cx, cy, r - 0.55, 0, Math.PI * 2);
     c.lineWidth = rimWidth;
     c.strokeStyle = rimGrad;
     c.stroke();
 
-    // 7. Delicate inner champagne specular hairline
-    c.beginPath();
-    c.arc(cx, cy, Math.max(2, innerR - 0.25), 0, Math.PI * 2);
-    c.lineWidth = 0.7;
-    c.strokeStyle = state === 'selected' ? 'rgba(255, 248, 224, 0.48)' : 'rgba(255, 246, 220, 0.26)';
-    c.stroke();
-
-    // 7.5 Scheme A Victorian Metallic Rim Elevation Ornament (12:00 crown, 6:00/7:30 pendant, 10:30 arch/question seal)
+    // 6. Elevation indicator ornament (12:00 crown, 6:00/7:30 pendant, 10:30 arch/question seal)
     if (badgeKey !== 'none') {
       c.save();
       c.globalAlpha = state === 'collected' ? 0.65 : 1.0;
-      drawSchemeAElevationOrnament(c, cx, cy, r, quantized, badgeKey);
+      drawSchemeAElevationOrnament(c, cx, cy, r, lodSize, badgeKey);
       c.restore();
     }
 
-    // 8. Checkmark seal for collected items
+    // 7. Checkmark seal for collected items
     if (state === 'collected') {
       c.globalAlpha = 0.94;
       const bx = cx + r * 0.58;
       const by = cy + r * 0.58;
       c.beginPath();
       c.arc(bx, by, 5.4, 0, Math.PI * 2);
-      c.fillStyle = '#152a22';
+      c.fillStyle = '#122920';
       c.fill();
       c.lineWidth = 1.2;
-      c.strokeStyle = '#78c28e';
+      c.strokeStyle = '#34d399';
       c.stroke();
 
       c.beginPath();
@@ -405,13 +427,13 @@ export class CanvasMarkerLayer {
       c.lineWidth = 1.5;
       c.lineCap = 'round';
       c.lineJoin = 'round';
-      c.strokeStyle = '#d7f7e0';
+      c.strokeStyle = '#d1fae5';
       c.stroke();
     }
 
     c.restore();
     this.spriteCache.set(key, off);
-    return off;
+    return { canvas: off, lodSize, logicalTotal: total };
   }
 
   public renderNow(): void {
@@ -437,29 +459,46 @@ export class CanvasMarkerLayer {
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, size.x, size.y);
 
-    this.grid.clear();
+    this.screenEntries.length = 0;
+    this.gridDirty = true;
     const zScale = this.getZoomScale();
     const margin = 56;
     let deferredHover: { entry: ScreenEntry; drawSize: number } | null = null;
     let deferredSelected: { entry: ScreenEntry; drawSize: number } | null = null;
 
+    // Inline CRS.Simple affine projection computed ONCE per frame (zero per-marker L.Point allocations)
+    const p0 = this.map.latLngToContainerPoint([0, 0]);
+    const pLng = this.map.latLngToContainerPoint([0, 1000]);
+    const pLat = this.map.latLngToContainerPoint([1000, 0]);
+    const ox = p0.x;
+    const oy = p0.y;
+    const sx = (pLng.x - ox) * 0.001;
+    const sy = (pLat.y - oy) * 0.001;
+    const minX = -margin;
+    const maxX = size.x + margin;
+    const minY = -margin;
+    const maxY = size.y + margin;
+
     for (let i = 0; i < this.stacks.length; i++) {
       const st = this.stacks[i];
-      const pt = this.map.latLngToContainerPoint(st.latLng);
-      if (pt.x < -margin || pt.x > size.x + margin || pt.y < -margin || pt.y > size.y + margin) {
+      const px = ox + st.latLng.lng * sx;
+      const py = oy + st.latLng.lat * sy;
+      if (px < minX || px > maxX || py < minY || py > maxY) {
         continue;
       }
 
       const vis = getVisualSpec(st.rep.itemId);
-      const isSelected = st.rep.id === this.selectedId || st.items.some((x) => x.id === this.selectedId);
-      const isHovered = st.key === this.hoveredKey;
+      const isSelected =
+        this.selectedId !== null &&
+        (st.rep.id === this.selectedId || st.items.some((x) => x.id === this.selectedId));
+      const isHovered = this.hoveredKey !== null && st.key === this.hoveredKey;
       const hoverEase = isHovered
         ? easeOutBezier(Math.min(1, (t0 - this.hoverAnimStart) / 145))
         : 0;
       const drawSize =
         vis.baseSize * zScale * (isSelected ? 1.15 : isHovered ? 1.0 + 0.12 * hoverEase : 1.0);
-      const entry: ScreenEntry = { stack: st, x: pt.x, y: pt.y, radius: Math.max(14, drawSize * 0.54) };
-      this.insertGrid(entry);
+      const entry: ScreenEntry = { stack: st, x: px, y: py, radius: Math.max(14, drawSize * 0.54) };
+      this.screenEntries.push(entry);
 
       if (isSelected) {
         deferredSelected = { entry, drawSize };
@@ -499,43 +538,47 @@ export class CanvasMarkerLayer {
       badgeKey =
         st.repElevation.level === 'low' && st.firstPassword ? 'low_bl' : st.repElevation.level;
     }
-    const sprite = this.getOrBakeSprite(st.rep.itemId, state, drawSize, badgeKey);
-    const dpr = Math.min(window.devicePixelRatio || 1, MAX_CANVAS_DPR);
-    const logicalTotal = sprite.width / dpr;
+    const { canvas: sprite, lodSize, logicalTotal } = this.getOrBakeSprite(
+      st.rep.itemId,
+      state,
+      drawSize,
+      badgeKey,
+    );
+    const scaledTotal = logicalTotal * (drawSize / lodSize);
     ctx.drawImage(
       sprite,
-      entry.x - logicalTotal / 2,
-      entry.y - logicalTotal / 2,
-      logicalTotal,
-      logicalTotal,
+      entry.x - scaledTotal / 2,
+      entry.y - scaledTotal / 2,
+      scaledTotal,
+      scaledTotal,
     );
 
     const half = drawSize / 2;
 
-    // Co-located stack count badge (×N)
+    // Co-located stack count badge (×N) — flat clean dark pill
     if (st.items.length > 1) {
       const label = `×${st.items.length}`;
       const bx = entry.x + half * 0.70;
       const by = entry.y - half * 0.70;
       const pw = label.length > 2 ? 22 : 18;
       const ph = 14.5;
-      drawRoundedPill(ctx, bx - pw / 2, by - ph / 2, pw, ph, '#111622', '#e3c891', 1.2);
+      drawRoundedPill(ctx, bx - pw / 2, by - ph / 2, pw, ph, '#141821', 'rgba(226, 232, 240, 0.34)', 1.1);
       ctx.font = '700 9.5px "Segoe UI", "Microsoft YaHei", sans-serif';
-      ctx.fillStyle = '#f5e4be';
+      ctx.fillStyle = '#f1f5f9';
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
       ctx.fillText(label, bx, by + 0.5);
     }
 
-    // 4-digit passcode capsule under safes / locked puzzles
+    // 4-digit passcode capsule under safes / locked puzzles — clean high-contrast flat badge
     if (st.firstPassword) {
       const pw = 36;
       const ph = 15;
       const px = entry.x - pw / 2;
       const py = entry.y + half + 1;
-      drawRoundedPill(ctx, px, py, pw, ph, 'rgba(115, 29, 29, 0.95)', '#e3c891', 1.15);
+      drawRoundedPill(ctx, px, py, pw, ph, '#991b1b', 'rgba(254, 226, 226, 0.32)', 1.0);
       ctx.font = '700 10px ui-monospace, "Cascadia Code", Consolas, monospace';
-      ctx.fillStyle = '#fef3c7';
+      ctx.fillStyle = '#fef2f2';
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
       ctx.fillText(st.firstPassword, entry.x, py + ph / 2 + 0.5);
@@ -554,7 +597,17 @@ export class CanvasMarkerLayer {
     }
   }
 
+  private ensureHitGrid(): void {
+    if (!this.gridDirty) return;
+    this.grid.clear();
+    for (let i = 0; i < this.screenEntries.length; i++) {
+      this.insertGrid(this.screenEntries[i]);
+    }
+    this.gridDirty = false;
+  }
+
   private hitTest(clientX: number, clientY: number): ScreenEntry | null {
+    this.ensureHitGrid();
     const rect = this.map.getContainer().getBoundingClientRect();
     const x = clientX - rect.left;
     const y = clientY - rect.top;

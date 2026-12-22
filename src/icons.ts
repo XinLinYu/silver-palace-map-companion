@@ -75,28 +75,16 @@ export function iconHtml(name: UiIconName, size = 15): string {
   return el.outerHTML;
 }
 
-/** Bespoke Silver Palace Victorian 8-point brass compass rose emblem SVG */
+/** Minimalist flat geometric compass emblem SVG */
 export function brandEmblemSvg(size = 24): string {
   return `<svg xmlns="http://www.w3.org/2000/svg" width="${size}" height="${size}" viewBox="0 0 64 64" fill="none" class="brand-emblem-svg">
-    <defs>
-      <radialGradient id="spEmbBg" cx="38%" cy="32%" r="68%">
-        <stop offset="0%" stop-color="#232c3f"/>
-        <stop offset="100%" stop-color="#0d111a"/>
-      </radialGradient>
-      <linearGradient id="spEmbGold" x1="8" y1="8" x2="56" y2="56" gradientUnits="userSpaceOnUse">
-        <stop offset="0%" stop-color="#f2dfb6"/>
-        <stop offset="52%" stop-color="#c9a86c"/>
-        <stop offset="100%" stop-color="#8a6c3b"/>
-      </linearGradient>
-    </defs>
-    <circle cx="32" cy="32" r="29.5" fill="url(#spEmbBg)" stroke="url(#spEmbGold)" stroke-width="2.4"/>
-    <circle cx="32" cy="32" r="24" stroke="#c9a86c" stroke-opacity="0.42" stroke-width="1" stroke-dasharray="2 3"/>
-    <path d="M32 13L36 28L51 32L36 36L32 51L28 36L13 32L28 28Z" fill="url(#spEmbGold)"/>
-    <path d="M32 13L36 28L32 32Z" fill="#f7eedb"/>
-    <path d="M21 21L29 29L32 32L29 35L21 43L27 32Z" fill="#c9a86c" fill-opacity="0.45"/>
-    <path d="M43 21L35 29L32 32L35 35L43 43L37 32Z" fill="#c9a86c" fill-opacity="0.45"/>
-    <circle cx="32" cy="32" r="4.5" fill="#111622" stroke="#e3c891" stroke-width="1.6"/>
-    <circle cx="32" cy="32" r="2" fill="#8ad8d6"/>
+    <circle cx="32" cy="32" r="29" fill="#1b2130" stroke="rgba(241,245,249,0.18)" stroke-width="2"/>
+    <circle cx="32" cy="32" r="21" stroke="rgba(148,163,184,0.22)" stroke-width="1.2"/>
+    <path d="M32 13L37.5 32L32 51L26.5 32Z" fill="#3b82f6"/>
+    <path d="M32 13L37.5 32L32 32Z" fill="#93c5fd"/>
+    <path d="M15 32L32 27.5L49 32L32 36.5Z" fill="#e2e8f0" fill-opacity="0.22"/>
+    <circle cx="32" cy="32" r="4.2" fill="#141821" stroke="#f8fafc" stroke-width="1.6"/>
+    <circle cx="32" cy="32" r="1.8" fill="#2dd4bf"/>
   </svg>`;
 }
 

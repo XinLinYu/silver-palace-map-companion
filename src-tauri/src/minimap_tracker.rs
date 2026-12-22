@@ -44,6 +44,8 @@ pub struct PlayerPosePayload {
     pub teleported: bool,
     pub updated_at_ms: u64,
     pub segments: Vec<TrailSegment>,
+    #[serde(default)]
+    pub trail_incremental: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -89,6 +91,9 @@ pub struct MinimapTrackerCore {
     last_emitted_pos: Option<[f64; 2]>,
     last_emitted_heading: f32,
     last_emitted_seg_count: usize,
+    emitted_seg_len: usize,
+    emitted_last_seg_pts: usize,
+    needs_full_sync: bool,
 }
 
 impl Default for MinimapTrackerCore {
@@ -118,12 +123,18 @@ impl MinimapTrackerCore {
             last_emitted_pos: None,
             last_emitted_heading: 0.0,
             last_emitted_seg_count: 0,
+            emitted_seg_len: 0,
+            emitted_last_seg_pts: 0,
+            needs_full_sync: true,
         }
     }
 
     pub fn clear_trail(&mut self) {
         self.segments.clear();
         self.last_emitted_seg_count = 0;
+        self.emitted_seg_len = 0;
+        self.emitted_last_seg_pts = 0;
+        self.needs_full_sync = true;
         if let Some(f) = &self.filter {
             let lat = f.img_h - f.map_y;
             let lng = f.map_x;
@@ -404,10 +415,7 @@ impl MinimapTrackerCore {
                 timestamp_ms,
             };
             let coherent = self.cold_start_pending.last().map(|last| {
-                last.target_kind == pj.target_kind
-                    && last.scene_id == pj.scene_id
-                    && last.floor_id == pj.floor_id
-                    && (last.map_x - pj.map_x).hypot(last.map_y - pj.map_y) <= 28.0
+                pending_jumps_coherent(last, &pj, 28.0)
             });
             match coherent {
                 Some(true) => self.cold_start_pending.push(pj),
@@ -435,18 +443,18 @@ impl MinimapTrackerCore {
                     last_ts_ms: confirmed.timestamp_ms,
                 });
                 self.start_new_segment(
-                    &first_pt.target_kind,
-                    first_pt.scene_id,
-                    first_pt.floor_id,
+                    &confirmed.target_kind,
+                    confirmed.scene_id.clone(),
+                    confirmed.floor_id.clone(),
                     first_pt.lat,
                     first_pt.lng,
                     first_pt.timestamp_ms,
                 );
                 for mid in pending.into_iter().skip(1) {
                     self.append_point_if_moved(
-                        &mid.target_kind,
-                        mid.scene_id,
-                        mid.floor_id,
+                        &confirmed.target_kind,
+                        confirmed.scene_id.clone(),
+                        confirmed.floor_id.clone(),
                         mid.lat,
                         mid.lng,
                         mid.timestamp_ms,
@@ -555,7 +563,21 @@ impl MinimapTrackerCore {
             return true;
         }
 
-        // Potential teleport, floor transition, or single-frame outlier spike: require 3 coherent frames
+        // Same-scene underground sibling-floor switch (e.g. walking down stairs B1 -> B2):
+        // confirm in 2 coherent frames (~80ms via pending fast path) so floor transitions feel
+        // instantaneous while still blocking single-frame flicker.
+        let same_indoor_scene_floor_change = prev.target_kind == "indoor"
+            && obs.target_kind == "indoor"
+            && prev.scene_id == obs.scene_id
+            && prev.floor_id != obs.floor_id
+            && raw_dist <= max_continuous_step;
+        let required_confirm = if same_indoor_scene_floor_change {
+            OCCLUSION_RESUME_CONFIRM_FRAMES
+        } else {
+            TELEPORT_CONFIRM_FRAMES
+        };
+
+        // Potential teleport, floor transition, or single-frame outlier spike
         self.queue_segment_jump(
             obs,
             obs_mx,
@@ -565,7 +587,7 @@ impl MinimapTrackerCore {
             obs_scale,
             obs_rot,
             timestamp_ms,
-            TELEPORT_CONFIRM_FRAMES,
+            required_confirm,
             35.0,
         )
     }
@@ -630,7 +652,10 @@ impl MinimapTrackerCore {
             } else {
                 CANONICAL_MAP_PX_PER_HUD_PX
             };
-            let obs_scale = obs.scale_map_per_screen.unwrap_or(default_obs_scale);
+            let obs_scale = obs
+                .scale_map_per_screen
+                .filter(|v| v.is_finite() && *v > 0.05)
+                .unwrap_or(default_obs_scale);
             let obs_rot = obs.map_rot_deg.rem_euclid(360.0);
 
             let can_continue = self
@@ -721,10 +746,7 @@ impl MinimapTrackerCore {
         };
 
         let coherent_with_pending = self.pending_jumps.last().map(|last| {
-            last.target_kind == pj.target_kind
-                && last.scene_id == pj.scene_id
-                && last.floor_id == pj.floor_id
-                && (last.map_x - pj.map_x).hypot(last.map_y - pj.map_y) <= coherence_px
+            pending_jumps_coherent(last, &pj, coherence_px)
         });
 
         match coherent_with_pending {
@@ -756,18 +778,18 @@ impl MinimapTrackerCore {
                 last_ts_ms: confirmed.timestamp_ms,
             });
             self.start_new_segment(
-                &first_pt.target_kind,
-                first_pt.scene_id,
-                first_pt.floor_id,
+                &confirmed.target_kind,
+                confirmed.scene_id.clone(),
+                confirmed.floor_id.clone(),
                 first_pt.lat,
                 first_pt.lng,
                 first_pt.timestamp_ms,
             );
             for mid in pending.into_iter().skip(1) {
                 self.append_point_if_moved(
-                    &mid.target_kind,
-                    mid.scene_id,
-                    mid.floor_id,
+                    &confirmed.target_kind,
+                    confirmed.scene_id.clone(),
+                    confirmed.floor_id.clone(),
                     mid.lat,
                     mid.lng,
                     mid.timestamp_ms,
@@ -808,6 +830,7 @@ impl MinimapTrackerCore {
                 timestamp_ms,
             }],
         });
+        self.needs_full_sync = true;
         self.enforce_point_cap();
     }
 
@@ -871,16 +894,106 @@ impl MinimapTrackerCore {
             }
         }
         self.segments.retain(|s| !s.points.is_empty());
+        self.needs_full_sync = true;
         total = self.segments.iter().map(|s| s.points.len()).sum();
         debug_assert!(total <= MAX_POINTS_TOTAL);
     }
 
     pub fn prune_old_points(&mut self, now_ms: u64, window_ms: u64) {
         let cutoff = now_ms.saturating_sub(window_ms);
-        for seg in &mut self.segments {
-            seg.points.retain(|p| p.timestamp_ms >= cutoff);
+        // O(segments) fast-path: timestamps inside each segment are monotonic, so skip full scan
+        // when every segment's oldest point is still within the retention window.
+        let needs_prune = self
+            .segments
+            .iter()
+            .any(|seg| seg.points.first().map(|p| p.timestamp_ms < cutoff).unwrap_or(false));
+        if !needs_prune {
+            return;
         }
-        self.segments.retain(|seg| !seg.points.is_empty());
+        let mut dropped_any = false;
+        for seg in &mut self.segments {
+            let cut_idx = seg.points.partition_point(|p| p.timestamp_ms < cutoff);
+            if cut_idx > 0 {
+                seg.points.drain(0..cut_idx);
+                dropped_any = true;
+            }
+        }
+        if dropped_any {
+            self.segments.retain(|seg| !seg.points.is_empty());
+            self.needs_full_sync = true;
+        }
+    }
+
+    pub fn mark_full_snapshot_sent(&mut self) {
+        self.needs_full_sync = false;
+        self.emitted_seg_len = self.segments.len();
+        self.emitted_last_seg_pts = self.segments.last().map(|s| s.points.len()).unwrap_or(0);
+    }
+
+    /// Builds an incremental delta payload (~150 bytes) during continuous walking on the same
+    /// trail segment, automatically falling back to a full snapshot on segment split, teleport,
+    /// pruning, or explicit `force_full`.
+    pub fn build_live_payload(
+        &mut self,
+        tracking_active: bool,
+        window_minutes: u32,
+        now_ms: u64,
+        force_full: bool,
+    ) -> PlayerPosePayload {
+        let can_incremental = !force_full
+            && !self.needs_full_sync
+            && !self.last_teleported
+            && !self.segments.is_empty()
+            && self.segments.len() == self.emitted_seg_len
+            && self
+                .segments
+                .last()
+                .map(|s| s.points.len() >= self.emitted_last_seg_pts)
+                .unwrap_or(false);
+
+        if !can_incremental {
+            let full = self.build_payload(tracking_active, window_minutes, now_ms);
+            self.mark_full_snapshot_sent();
+            return full;
+        }
+
+        let delta_segments = if let Some(last_seg) = self.segments.last() {
+            let start = self.emitted_last_seg_pts;
+            self.emitted_last_seg_pts = last_seg.points.len();
+            if start < last_seg.points.len() {
+                vec![TrailSegment {
+                    target_kind: last_seg.target_kind.clone(),
+                    scene_id: last_seg.scene_id.clone(),
+                    floor_id: last_seg.floor_id.clone(),
+                    points: last_seg.points[start..].to_vec(),
+                }]
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+
+        if let Some(f) = &self.filter {
+            PlayerPosePayload {
+                matched: true,
+                tracking_active,
+                target_kind: f.target_kind.clone(),
+                scene_id: f.scene_id.clone(),
+                floor_id: f.floor_id.clone(),
+                lat_lng: Some([f.img_h - f.map_y, f.map_x]),
+                heading_deg: f.heading_deg,
+                confidence: f.confidence,
+                teleported: false,
+                updated_at_ms: f.last_ts_ms,
+                segments: delta_segments,
+                trail_incremental: true,
+            }
+        } else {
+            let full = self.build_payload(tracking_active, window_minutes, now_ms);
+            self.mark_full_snapshot_sent();
+            full
+        }
     }
 
     pub fn build_payload(
@@ -894,20 +1007,15 @@ impl MinimapTrackerCore {
             .segments
             .iter()
             .filter_map(|seg| {
-                let pts: Vec<TrailPoint> = seg
-                    .points
-                    .iter()
-                    .filter(|p| p.timestamp_ms >= cutoff)
-                    .cloned()
-                    .collect();
-                if pts.is_empty() {
+                let start_idx = seg.points.partition_point(|p| p.timestamp_ms < cutoff);
+                if start_idx >= seg.points.len() {
                     None
                 } else {
                     Some(TrailSegment {
                         target_kind: seg.target_kind.clone(),
                         scene_id: seg.scene_id.clone(),
                         floor_id: seg.floor_id.clone(),
-                        points: pts,
+                        points: seg.points[start_idx..].to_vec(),
                     })
                 }
             })
@@ -926,6 +1034,7 @@ impl MinimapTrackerCore {
                 teleported: self.last_teleported,
                 updated_at_ms: f.last_ts_ms,
                 segments: filtered_segments,
+                trail_incremental: false,
             }
         } else {
             PlayerPosePayload {
@@ -940,9 +1049,23 @@ impl MinimapTrackerCore {
                 teleported: false,
                 updated_at_ms: now_ms,
                 segments: filtered_segments,
+                trail_incremental: false,
             }
         }
     }
+}
+
+/// Checks whether two consecutive pending jump observations refer to the same continuous
+/// candidate destination. For multi-floor underground scenes (e.g. Central Toroid B1..B4
+/// sharing identical stairwells/outer rings), frame 1 may briefly match a sibling floor before
+/// frame 2 disambiguates to the exact floor as the player steps out — treating same `scene_id`
+/// + continuous `(map_x, map_y)` as coherent prevents dropping valid floor transitions.
+#[inline]
+fn pending_jumps_coherent(last: &PendingJump, cur: &PendingJump, max_dist: f64) -> bool {
+    last.target_kind == cur.target_kind
+        && last.scene_id == cur.scene_id
+        && (last.target_kind == "indoor" || last.floor_id == cur.floor_id)
+        && (last.map_x - cur.map_x).hypot(last.map_y - cur.map_y) <= max_dist
 }
 
 #[inline]

@@ -688,7 +688,7 @@ async fn animate_main_window_alpha(
                 break;
             }
             frame += 1;
-            let next_target = start + std::time::Duration::from_millis(frame * 8);
+            let next_target = start + std::time::Duration::from_millis(frame * 5);
             let now = std::time::Instant::now();
             if next_target > now {
                 std::thread::sleep(next_target - now);
@@ -957,25 +957,40 @@ fn save_current_expanded_rect(window: &tauri::WebviewWindow, state: &AppState) {
         return;
     }
     let is_max = window.is_maximized().unwrap_or(false);
+    let next_bounds = if !is_max {
+        if let (Ok(pos), Ok(size)) = (window.outer_position(), window.outer_size()) {
+            if pos.x > -20000 && pos.y > -20000 && size.width >= 300 && size.height >= 260 {
+                Some(WindowRect {
+                    x: pos.x,
+                    y: pos.y,
+                    width: size.width,
+                    height: size.height,
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     if let Ok(mut cfg) = state.config.lock() {
-        cfg.was_maximized = is_max;
-        if !is_max {
-            if let (Ok(pos), Ok(size)) = (window.outer_position(), window.outer_size()) {
-                if pos.x > -20000
-                    && pos.y > -20000
-                    && size.width >= 300
-                    && size.height >= 260
-                {
-                    cfg.expanded_bounds = Some(WindowRect {
-                        x: pos.x,
-                        y: pos.y,
-                        width: size.width,
-                        height: size.height,
-                    });
-                }
+        let mut dirty = false;
+        if cfg.was_maximized != is_max {
+            cfg.was_maximized = is_max;
+            dirty = true;
+        }
+        if let Some(rect) = next_bounds {
+            if cfg.expanded_bounds.as_ref() != Some(&rect) {
+                cfg.expanded_bounds = Some(rect);
+                dirty = true;
             }
         }
-        let _ = save_config(&state.data_dir, &cfg);
+        if dirty {
+            let _ = save_config(&state.data_dir, &cfg);
+        }
     }
 }
 
@@ -984,12 +999,15 @@ fn save_current_pill_position(window: &tauri::WebviewWindow, state: &AppState) {
         if pos.x <= -20000 || pos.y <= -20000 {
             return;
         }
+        let next_pos = Some([pos.x, pos.y]);
         if let Ok(mut cfg) = state.config.lock() {
-            cfg.pill_position = Some([pos.x, pos.y]);
-            let _ = save_config(&state.data_dir, &cfg);
-            state
-                .last_pill_pos_save_ms
-                .store(now_epoch_ms(), Ordering::Relaxed);
+            if cfg.pill_position != next_pos {
+                cfg.pill_position = next_pos;
+                let _ = save_config(&state.data_dir, &cfg);
+                state
+                    .last_pill_pos_save_ms
+                    .store(now_epoch_ms(), Ordering::Relaxed);
+            }
         }
     }
 }
@@ -1141,6 +1159,7 @@ fn emit_player_pose_snapshot(app: &AppHandle) {
     let now = now_epoch_ms();
     let payload_opt = if let Ok(mut tr) = state.tracker.lock() {
         let payload = tr.build_payload(active, win_min, now);
+        tr.mark_full_snapshot_sent();
         let _ = tr.should_emit_live_update();
         Some(payload)
     } else {
@@ -1178,7 +1197,9 @@ fn apply_viewport_player_calibration(app: &AppHandle, vp: &ViewportMatchResult) 
             now,
         );
         let _ = tr.should_emit_live_update();
-        Some(tr.build_payload(active, win_min, now))
+        let payload = tr.build_payload(active, win_min, now);
+        tr.mark_full_snapshot_sent();
+        Some(payload)
     } else {
         None
     };
@@ -1295,7 +1316,9 @@ fn start_minimap_tracker_loop(app: AppHandle) {
 
             let mut last_prune_emit_ms = 0u64;
             let mut local_miss_streak = 0u32;
+            let mut pending_miss_streak = 0u32;
             let mut consecutive_global_misses = 0u32;
+            let mut static_skip_count = 0u32;
             let mut last_unmatched_sig: Option<[u8; 64]> = None;
 
             loop {
@@ -1341,6 +1364,8 @@ fn start_minimap_tracker_loop(app: AppHandle) {
                                 tr.mark_occluded_gap();
                             }
                             local_miss_streak = 0;
+                            pending_miss_streak = 0;
+                            static_skip_count = 0;
                             last_unmatched_sig = None;
                             return 320;
                         }
@@ -1368,6 +1393,8 @@ fn start_minimap_tracker_loop(app: AppHandle) {
                                 tr.mark_occluded_gap();
                             }
                             local_miss_streak = 0;
+                            pending_miss_streak = 0;
+                            static_skip_count = 0;
                             last_unmatched_sig = None;
                             return 260;
                         }
@@ -1390,21 +1417,27 @@ fn start_minimap_tracker_loop(app: AppHandle) {
                         })
                         .unwrap_or((None, None, false, false));
 
-                    let next_sleep_ms: u64;
+                    let mut next_sleep_ms: u64;
                     let match_res_opt = if let Some(ref p_hint) = pending_hint {
-                        // Instant local confirmation for pending teleport / layer-switch / cold-start frames 2..3 (< 0.5 ms)
+                        // Fast 80ms local confirmation for pending teleport / layer-switch / cold-start frames 2..3 (< 0.5 ms)
                         let res = idx.match_hud_minimap(&patch, Some(p_hint), north_up_confirmed);
                         if res.matched {
                             local_miss_streak = 0;
+                            pending_miss_streak = 0;
                             consecutive_global_misses = 0;
+                            static_skip_count = 0;
                             last_unmatched_sig = None;
-                            next_sleep_ms = 125;
+                            next_sleep_ms = 80;
                             Some(res)
                         } else {
-                            if let Ok(mut tr) = state.tracker.lock() {
-                                tr.clear_pending_jumps();
+                            pending_miss_streak = pending_miss_streak.saturating_add(1);
+                            if pending_miss_streak >= 2 {
+                                pending_miss_streak = 0;
+                                if let Ok(mut tr) = state.tracker.lock() {
+                                    tr.clear_pending_jumps();
+                                }
                             }
-                            if has_recent_lock && hint.is_some() && local_miss_streak < 3 {
+                            if has_recent_lock && hint.is_some() && local_miss_streak < 2 {
                                 let fallback = idx.match_hud_minimap(
                                     &patch,
                                     hint.as_ref(),
@@ -1412,50 +1445,63 @@ fn start_minimap_tracker_loop(app: AppHandle) {
                                 );
                                 if fallback.matched {
                                     local_miss_streak = 0;
+                                    pending_miss_streak = 0;
                                     consecutive_global_misses = 0;
+                                    static_skip_count = 0;
                                     last_unmatched_sig = None;
                                     next_sleep_ms = 125;
                                 } else {
                                     local_miss_streak += 1;
-                                    next_sleep_ms = 140;
+                                    next_sleep_ms = 120;
                                 }
                                 Some(fallback)
                             } else {
                                 local_miss_streak += 1;
-                                next_sleep_ms = 180;
+                                next_sleep_ms = 120;
                                 Some(res)
                             }
                         }
-                    } else if has_recent_lock && hint.is_some() && local_miss_streak < 3 {
+                    } else if has_recent_lock && hint.is_some() && local_miss_streak < 2 {
                         // Gear 1 (Locked 8 Hz): fast local dense ZNCC (< 0.35ms), never skip on smooth plazas
                         let res = idx.match_hud_minimap(&patch, hint.as_ref(), north_up_confirmed);
                         if res.matched {
                             local_miss_streak = 0;
+                            pending_miss_streak = 0;
                             consecutive_global_misses = 0;
+                            static_skip_count = 0;
                             last_unmatched_sig = None;
                             next_sleep_ms = 125;
                         } else {
                             local_miss_streak += 1;
-                            next_sleep_ms = 140;
+                            next_sleep_ms = 120;
                         }
                         Some(res)
                     } else {
-                        // Gear 2 (Unlocked / Cold Backoff): throttled global search with static-room short-circuit
+                        // Gear 2 (Unlocked / Cold Backoff): throttled global search with bounded static-room skip
+                        // (capped to max 3 consecutive skips so fade-in transitions never latch permanently).
                         let static_unmapped = consecutive_global_misses >= 2
+                            && static_skip_count < 3
                             && last_unmatched_sig
                                 .as_ref()
-                                .map(|prev_sig| patch.signature_l1_diff(prev_sig) < 2.2)
+                                .map(|prev_sig| patch.signature_l1_diff(prev_sig) < 1.8)
                                 .unwrap_or(false);
 
                         if static_unmapped {
-                            next_sleep_ms = 1200;
+                            static_skip_count = static_skip_count.saturating_add(1);
+                            next_sleep_ms = 900;
                             None
                         } else {
-                            // If we have an older hint (e.g. just exited an occlusion gap nearby), try local first (< 0.35ms)
-                            let local_try = if let Some(h) = hint.as_ref() {
-                                let r =
-                                    idx.match_hud_minimap(&patch, Some(h), north_up_confirmed);
-                                if r.matched { Some(r) } else { None }
+                            static_skip_count = 0;
+                            // Only try local before global when resuming after an occlusion gap (`local_miss_streak == 0`),
+                            // avoiding a redundant failed local search right after Gear 1 already missed twice.
+                            let local_try = if local_miss_streak == 0 {
+                                if let Some(h) = hint.as_ref() {
+                                    let r =
+                                        idx.match_hud_minimap(&patch, Some(h), north_up_confirmed);
+                                    if r.matched { Some(r) } else { None }
+                                } else {
+                                    None
+                                }
                             } else {
                                 None
                             };
@@ -1467,17 +1513,19 @@ fn start_minimap_tracker_loop(app: AppHandle) {
 
                             if res.matched {
                                 local_miss_streak = 0;
+                                pending_miss_streak = 0;
                                 consecutive_global_misses = 0;
+                                static_skip_count = 0;
                                 last_unmatched_sig = None;
-                                next_sleep_ms = 125;
+                                next_sleep_ms = 80;
                             } else {
                                 consecutive_global_misses =
                                     consecutive_global_misses.saturating_add(1);
                                 last_unmatched_sig = Some(patch.signature_64);
                                 next_sleep_ms = if consecutive_global_misses >= 3 {
-                                    1800
+                                    1400
                                 } else {
-                                    950
+                                    750
                                 };
                             }
                             Some(res)
@@ -1489,12 +1537,22 @@ fn start_minimap_tracker_loop(app: AppHandle) {
                         let ui_awake = main_visible && !is_pill;
                         let payload_opt = if let Ok(mut tr) = state.tracker.lock() {
                             let changed = tr.ingest_observation(&match_res, now);
+                            if tr.pending_hint().is_none() && next_sleep_ms == 80 {
+                                next_sleep_ms = 125;
+                            }
+                            let periodic_full = now.saturating_sub(last_prune_emit_ms) >= 10_000;
                             if ui_awake
-                                && ((changed && tr.should_emit_live_update())
-                                    || now.saturating_sub(last_prune_emit_ms) >= 5000)
+                                && ((changed && tr.should_emit_live_update()) || periodic_full)
                             {
-                                last_prune_emit_ms = now;
-                                Some(tr.build_payload(true, window_minutes, now))
+                                if periodic_full {
+                                    last_prune_emit_ms = now;
+                                }
+                                Some(tr.build_live_payload(
+                                    true,
+                                    window_minutes,
+                                    now,
+                                    periodic_full,
+                                ))
                             } else {
                                 None
                             }
@@ -1551,12 +1609,13 @@ fn spawn_deferred_expand_vision_job(app: AppHandle, job: DeferredExpandVisionJob
                     let pose_opt = if let Ok(mut tr) = state.tracker.lock() {
                         tr.ingest_expand_snapshot_observation(&mm_res, now);
                         let _ = tr.should_emit_live_update();
-                        Some(tr.build_payload(true, window_minutes, now))
+                        let payload = tr.build_payload(true, window_minutes, now);
+                        tr.mark_full_snapshot_sent();
+                        Some(payload)
                     } else {
                         None
                     };
                     if let Some(p) = pose_opt {
-                        let _ = app.emit("player-pose-updated", p.clone());
                         let _ = app.emit("center-on-player", p);
                     }
                 }
@@ -1759,8 +1818,8 @@ async fn collapse_main_to_pill_inner(app: AppHandle) -> Result<bool, String> {
     .await?;
 
     if was_vis {
-        emit_window_anim(&app, "to-pill", was_max, 140);
-        animate_main_window_alpha(&app, base_opacity, 0.0, 140, BEZIER_EXIT, false).await;
+        emit_window_anim(&app, "to-pill", was_max, 95);
+        animate_main_window_alpha(&app, base_opacity, 0.0, 95, BEZIER_EXIT, false).await;
     }
 
     let app_c = app.clone();
@@ -1811,7 +1870,21 @@ async fn expand_main_window_smoothly(
         .lock()
         .map(|g| (g.auto_sync_viewport, g.live_track_player, g.trail_window_minutes))
         .unwrap_or((true, true, 10));
-    let need_capture = sync_on_expand && (auto_sync || live_track);
+    let has_fresh_live_pose = live_track
+        && state
+            .tracker
+            .lock()
+            .ok()
+            .map(|t| {
+                let now = now_epoch_ms();
+                t.has_recent_pose(now, 320)
+                    && !t.has_occlusion_gap()
+                    && t.pending_hint().is_none()
+            })
+            .unwrap_or(false);
+    // Skip redundant pre-expand desktop capture when M-map auto-sync is off and the 8 Hz
+    // live tracker already delivered a fresh (< 320ms) unoccluded pose!
+    let need_capture = sync_on_expand && (auto_sync || (live_track && !has_fresh_live_pose));
 
     let app_p = app.clone();
     let pill_rect_opt: Option<ScreenRect> = on_main_thread(&app, move || {
@@ -1977,31 +2050,33 @@ async fn expand_main_window_smoothly(
         .await??;
 
     // Wake WebView2, unpause marker canvas, and center on player while `LWA_ALPHA == 0`
-    // so the very first visible frame is already laid out and centered with zero twitch.
+    // in a single deduplicated IPC snapshot so there is ZERO double serialization or twitch.
     let _ = app.emit("pill-mode-changed", false);
-    emit_player_pose_snapshot(&app);
-    if sync_on_expand && live_track {
+    let expand_pose_opt = if let Ok(mut tr) = state.tracker.lock() {
         let now = now_epoch_ms();
-        let pose_opt = state
-            .tracker
-            .lock()
-            .ok()
-            .map(|tr| tr.build_payload(true, window_minutes, now));
-        if let Some(p) = pose_opt {
-            if p.matched {
-                let _ = app.emit("center-on-player", p);
-            }
+        let payload = tr.build_payload(live_track, window_minutes, now);
+        tr.mark_full_snapshot_sent();
+        let _ = tr.should_emit_live_update();
+        Some(payload)
+    } else {
+        None
+    };
+    if let Some(p) = expand_pose_opt {
+        if sync_on_expand && live_track && p.matched {
+            let _ = app.emit("center-on-player", p);
+        } else {
+            let _ = app.emit("player-pose-updated", p);
         }
     }
     emit_window_anim(
         &app,
         if was_pill { "from-pill" } else { "restoring" },
         is_max_now,
-        150,
+        105,
     );
-    tokio::time::sleep(std::time::Duration::from_millis(22)).await;
+    tokio::time::sleep(std::time::Duration::from_millis(16)).await;
 
-    animate_main_window_alpha(&app, 0.0, target_opacity, 150, BEZIER_STANDARD, false).await;
+    animate_main_window_alpha(&app, 0.0, target_opacity, 105, BEZIER_STANDARD, false).await;
     emit_window_anim(&app, "idle", is_max_now, 0);
 
     if let Some(job) = deferred_job {
@@ -2064,8 +2139,8 @@ fn handle_hotkey_toggle_and_sync(app: &AppHandle) {
             // Preserve the floating pill when closing via Alt+M so users never lose the pill
             let _ = collapse_main_to_pill_inner(app_clone.clone()).await;
         } else {
-            emit_window_anim(&app_clone, "hiding", is_max, 140);
-            animate_main_window_alpha(&app_clone, base_opacity, 0.0, 140, BEZIER_EXIT, false).await;
+            emit_window_anim(&app_clone, "hiding", is_max, 95);
+            animate_main_window_alpha(&app_clone, base_opacity, 0.0, 95, BEZIER_EXIT, false).await;
             let app_h = app_clone.clone();
             let _ = on_main_thread(&app_clone, move || {
                 let st = app_h.state::<AppState>();
@@ -2124,6 +2199,7 @@ fn get_initial_state(state: State<'_, AppState>) -> AppBootstrapPayload {
             teleported: false,
             updated_at_ms: now_epoch_ms(),
             segments: Vec::new(),
+            trail_incremental: false,
         });
 
     AppBootstrapPayload {
@@ -2170,6 +2246,7 @@ fn get_player_tracking_state(state: State<'_, AppState>) -> PlayerPosePayload {
             teleported: false,
             updated_at_ms: now_epoch_ms(),
             segments: Vec::new(),
+            trail_incremental: false,
         })
 }
 
@@ -2807,6 +2884,58 @@ async fn hide_to_tray(app: AppHandle) {
 }
 
 #[tauri::command]
+async fn capture_selftest_screenshot(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    name: String,
+) -> Result<bool, String> {
+    if !state.selftest_mode {
+        return Ok(false);
+    }
+    let Ok(shot_dir_raw) = std::env::var("SP_SELFTEST_SHOT_DIR") else {
+        return Ok(false);
+    };
+    let clean_name: String = name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .collect();
+    if clean_name.is_empty() {
+        return Ok(false);
+    }
+
+    let app_q = app.clone();
+    let rect_opt = on_main_thread(&app, move || {
+        let win = app_q.get_webview_window("main")?;
+        if !win.is_visible().unwrap_or(false) {
+            return None;
+        }
+        get_window_rect_and_work_area(&win).map(|(cur, _)| ScreenRect {
+            x: cur.x,
+            y: cur.y,
+            w: cur.width.max(1),
+            h: cur.height.max(1),
+        })
+    })
+    .await?;
+
+    let Some(rect) = rect_opt else {
+        return Ok(false);
+    };
+
+    let out_dir = PathBuf::from(shot_dir_raw);
+    let out_path = out_dir.join(format!("{}.png", clean_name));
+    tokio::task::spawn_blocking(move || -> Result<bool, String> {
+        let _ = std::fs::create_dir_all(&out_dir);
+        let rgba = capture_rect_rgba(rect)?;
+        rgba.save(&out_path)
+            .map_err(|e| format!("保存自检截图失败: {}", e))?;
+        Ok(true)
+    })
+    .await
+    .map_err(|e| format!("截图线程异常: {}", e))?
+}
+
+#[tauri::command]
 fn finish_selftest(app: AppHandle, state: State<'_, AppState>, passed: bool, report_json: String) {
     let _ = std::fs::write(state.data_dir.join("selftest_report.json"), report_json);
     app.exit(if passed { 0 } else { 2 });
@@ -3095,7 +3224,7 @@ pub fn run() {
                         .store(hwnd.0 as isize, Ordering::SeqCst);
                 }
                 disable_dwm_transitions(&win);
-                let _ = win.set_background_color(Some(tauri::window::Color(11, 14, 20, 255)));
+                let _ = win.set_background_color(Some(tauri::window::Color(14, 16, 21, 255)));
                 let _ = win.set_always_on_top(always_on_top);
                 let _ = win.maximize();
                 apply_native_window_opacity(&win, init_opacity);
@@ -3205,6 +3334,7 @@ pub fn run() {
             animate_toggle_maximize,
             animate_minimize,
             hide_to_tray,
+            capture_selftest_screenshot,
             finish_selftest,
         ])
         .run(tauri::generate_context!())

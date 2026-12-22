@@ -73,6 +73,7 @@ export interface PlayerPosePayload {
   teleported: boolean;
   updatedAtMs: number;
   segments: TrailSegment[];
+  trailIncremental?: boolean;
 }
 
 export interface PillWindowMetrics {

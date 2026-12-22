@@ -85,6 +85,22 @@ export class DetailPopover {
 
     const wasHidden = this.el.hidden || this.el.classList.contains('is-closing');
     const markerChanged = this.currentMarkerId !== marker.id;
+    // Preserve unsaved note draft & caret position if re-rendered for the same marker while editing
+    let preservedDraft: string | null = null;
+    let preservedFocused = false;
+    let preservedSelStart: number | null = null;
+    let preservedSelEnd: number | null = null;
+    if (!markerChanged && !wasHidden) {
+      const prevInput = this.el.querySelector<HTMLInputElement>('#inpCustomNote');
+      if (prevInput) {
+        preservedFocused = document.activeElement === prevInput;
+        if (preservedFocused || prevInput.value !== (customNote ?? '')) {
+          preservedDraft = prevInput.value;
+          preservedSelStart = prevInput.selectionStart;
+          preservedSelEnd = prevInput.selectionEnd;
+        }
+      }
+    }
     this.currentMarkerId = marker.id;
 
     const collected = collectedSet.has(marker.id);
@@ -222,7 +238,7 @@ export class DetailPopover {
       ${rewardsHtml}
       ${elevEditorHtml}
       <div class="note-editor-row">
-        <input class="tb-input" id="inpCustomNote" type="text" placeholder="写点个人备忘..." value="${escapeHtml(customNote ?? '')}" />
+        <input class="tb-input" id="inpCustomNote" type="text" placeholder="写点个人备忘..." value="${escapeHtml(preservedDraft ?? customNote ?? '')}" />
         <button type="button" class="tb-btn" id="btnSaveNote">保存</button>
       </div>
       <div class="detail-footer">
@@ -267,9 +283,20 @@ export class DetailPopover {
       this.callbacks.onSaveNote(marker.id, val);
     };
     this.el.querySelector('#btnSaveNote')?.addEventListener('click', saveNoteAction);
-    this.el.querySelector('#inpCustomNote')?.addEventListener('keydown', (e) => {
+    const noteInputEl = this.el.querySelector('#inpCustomNote') as HTMLInputElement | null;
+    noteInputEl?.addEventListener('keydown', (e) => {
       if ((e as KeyboardEvent).key === 'Enter') saveNoteAction();
     });
+    if (preservedFocused && noteInputEl) {
+      noteInputEl.focus();
+      if (preservedSelStart !== null && preservedSelEnd !== null) {
+        try {
+          noteInputEl.setSelectionRange(preservedSelStart, preservedSelEnd);
+        } catch {
+          // ignore
+        }
+      }
+    }
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-copy-pwd]').forEach((btn) => {
       btn.addEventListener('click', async () => {

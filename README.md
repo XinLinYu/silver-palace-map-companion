@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/%E5%BD%93%E5%89%8D%E7%89%88%E6%9C%AC-v0.4.0-d4b26f?style=flat-square" alt="当前版本 v0.4.0" />
+  <img src="https://img.shields.io/badge/%E5%BD%93%E5%89%8D%E7%89%88%E6%9C%AC-v1.0.0-3b82f6?style=flat-square" alt="当前版本 v1.0.0" />
   <img src="https://img.shields.io/badge/%E6%94%AF%E6%8C%81%E7%B3%BB%E7%BB%9F-Windows%2010%2F11-00a6ee?style=flat-square" alt="支持系统 Windows 10/11" />
   <img src="https://img.shields.io/badge/%E7%95%8C%E9%9D%A2%E8%AF%AD%E8%A8%80-%E7%AE%80%E4%BD%93%E4%B8%AD%E6%96%87-2dd496?style=flat-square" alt="简体中文" />
   <a href="LICENSE">
