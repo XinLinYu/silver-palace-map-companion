@@ -1,0 +1,62 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "SilverPalaceMapCompanion",
+  "version": "0.4.0",
+  "identifier": "com.silverpalace.mapcompanion",
+  "build": {
+    "beforeDevCommand": "npm run dev",
+    "devUrl": "http://localhost:1420",
+    "beforeBuildCommand": "npm run build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "url": "index.html",
+        "title": "白银之城 · 寻迹图鉴",
+        "width": 1240,
+        "height": 800,
+        "minWidth": 680,
+        "minHeight": 460,
+        "maximized": true,
+        "resizable": true,
+        "decorations": false,
+        "transparent": false,
+        "alwaysOnTop": true,
+        "shadow": true
+      },
+      {
+        "label": "pill",
+        "url": "index.html?pill=1",
+        "title": "白银之城寻迹浮球",
+        "width": 44,
+        "height": 44,
+        "minWidth": 40,
+        "minHeight": 40,
+        "maximized": false,
+        "resizable": false,
+        "maximizable": false,
+        "minimizable": false,
+        "decorations": false,
+        "transparent": true,
+        "alwaysOnTop": true,
+        "skipTaskbar": true,
+        "visible": false,
+        "focus": false,
+        "shadow": false
+      }
+    ],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": "all",
+    "icon": [
+      "icons/icon.png",
+      "icons/icon.ico"
+    ]
+  }
+}

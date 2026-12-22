@@ -1,0 +1,709 @@
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+static STORAGE_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+pub const POINT_ID_SCHEME: &str = "region-blocks-v1";
+pub const CURRENT_CONFIG_VERSION: u32 = 2;
+pub const DEFAULT_HIDDEN_REFRESHABLE_ITEMS: &[&str] = &[
+    "gather_whitesand",
+    "gather_snail",
+    "gather_electrocore",
+    "gather_mistletoe",
+];
+pub const VALID_ELEVATION_LEVELS: &[&str] = &["air", "high", "indoor", "ground", "low", "unknown"];
+const MAX_HISTORY_SNAPSHOTS: usize = 5;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowRect {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+fn default_true_bool() -> bool {
+    true
+}
+
+fn default_config_version() -> u32 {
+    // Missing field in v0.1.0 config.json deserializes as 1 so migration runs once.
+    1
+}
+
+fn default_trail_window_minutes() -> u32 {
+    10
+}
+
+fn default_hidden_items() -> Vec<String> {
+    DEFAULT_HIDDEN_REFRESHABLE_ITEMS
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppConfig {
+    #[serde(default = "default_config_version")]
+    pub config_version: u32,
+    pub hotkey_toggle: String,
+    pub hotkey_sync: String,
+    pub auto_sync_viewport: bool,
+    #[serde(default = "default_true_bool")]
+    pub live_track_player: bool,
+    #[serde(default = "default_true_bool")]
+    pub follow_player_center: bool,
+    #[serde(default = "default_true_bool")]
+    pub show_player_trail: bool,
+    #[serde(default = "default_trail_window_minutes")]
+    pub trail_window_minutes: u32,
+    pub hide_collected: bool,
+    #[serde(default = "default_true_bool")]
+    pub show_elevation_badges: bool,
+    pub always_on_top: bool,
+    pub window_opacity: f32,
+    pub active_pack_dir: Option<String>,
+    pub online_cache_mode: bool,
+    #[serde(default = "default_hidden_items")]
+    pub hidden_item_ids: Vec<String>,
+    pub expanded_bounds: Option<WindowRect>,
+    #[serde(default)]
+    pub pill_position: Option<[i32; 2]>,
+    #[serde(default = "default_true_bool")]
+    pub was_maximized: bool,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            config_version: CURRENT_CONFIG_VERSION,
+            hotkey_toggle: "Alt+M".to_string(),
+            hotkey_sync: "Alt+S".to_string(),
+            auto_sync_viewport: true,
+            live_track_player: true,
+            follow_player_center: true,
+            show_player_trail: true,
+            trail_window_minutes: 10,
+            hide_collected: true,
+            show_elevation_badges: true,
+            always_on_top: true,
+            window_opacity: 0.96,
+            active_pack_dir: None,
+            online_cache_mode: true,
+            hidden_item_ids: default_hidden_items(),
+            expanded_bounds: None,
+            pill_position: None,
+            was_maximized: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConfigPatch {
+    pub hotkey_toggle: Option<String>,
+    pub hotkey_sync: Option<String>,
+    pub auto_sync_viewport: Option<bool>,
+    pub live_track_player: Option<bool>,
+    pub follow_player_center: Option<bool>,
+    pub show_player_trail: Option<bool>,
+    pub trail_window_minutes: Option<u32>,
+    pub hide_collected: Option<bool>,
+    pub show_elevation_badges: Option<bool>,
+    pub always_on_top: Option<bool>,
+    pub window_opacity: Option<f32>,
+    pub active_pack_dir: Option<Option<String>>,
+    pub online_cache_mode: Option<bool>,
+    pub hidden_item_ids: Option<Vec<String>>,
+    pub expanded_bounds: Option<Option<WindowRect>>,
+    pub pill_position: Option<Option<[i32; 2]>>,
+}
+
+impl AppConfig {
+    pub fn apply_patch(&mut self, patch: ConfigPatch) {
+        if let Some(v) = patch.hotkey_toggle {
+            self.hotkey_toggle = v;
+        }
+        if let Some(v) = patch.hotkey_sync {
+            self.hotkey_sync = v;
+        }
+        if let Some(v) = patch.auto_sync_viewport {
+            self.auto_sync_viewport = v;
+        }
+        if let Some(v) = patch.live_track_player {
+            self.live_track_player = v;
+        }
+        if let Some(v) = patch.follow_player_center {
+            self.follow_player_center = v;
+        }
+        if let Some(v) = patch.show_player_trail {
+            self.show_player_trail = v;
+        }
+        if let Some(v) = patch.trail_window_minutes {
+            self.trail_window_minutes = v.clamp(3, 30);
+        }
+        if let Some(v) = patch.hide_collected {
+            self.hide_collected = v;
+        }
+        if let Some(v) = patch.show_elevation_badges {
+            self.show_elevation_badges = v;
+        }
+        if let Some(v) = patch.always_on_top {
+            self.always_on_top = v;
+        }
+        if let Some(v) = patch.window_opacity {
+            self.window_opacity = v.clamp(0.35, 1.0);
+        }
+        if let Some(v) = patch.active_pack_dir {
+            self.active_pack_dir = v;
+        }
+        if let Some(v) = patch.online_cache_mode {
+            self.online_cache_mode = v;
+        }
+        if let Some(v) = patch.hidden_item_ids {
+            self.hidden_item_ids = v;
+        }
+        if let Some(v) = patch.expanded_bounds {
+            self.expanded_bounds = v;
+        }
+        if let Some(v) = patch.pill_position {
+            self.pill_position = v;
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProgressSnapshot {
+    pub reason: String,
+    pub timestamp_ms: u64,
+    pub ids: Vec<String>,
+    pub notes: BTreeMap<String, String>,
+    #[serde(default)]
+    pub elevation_overrides: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProgressStore {
+    pub collected_ids: BTreeSet<String>,
+    pub notes: BTreeMap<String, String>,
+    #[serde(default)]
+    pub elevation_overrides: BTreeMap<String, String>,
+    pub history: Vec<ProgressSnapshot>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProgressSummary {
+    pub collected_ids: Vec<String>,
+    pub notes: BTreeMap<String, String>,
+    #[serde(default)]
+    pub elevation_overrides: BTreeMap<String, String>,
+    pub history: Vec<ProgressSnapshotMeta>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProgressSnapshotMeta {
+    pub index: usize,
+    pub reason: String,
+    pub timestamp_ms: u64,
+    pub count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportSummary {
+    pub imported_collected: usize,
+    pub imported_notes: usize,
+    pub summary: ProgressSummary,
+}
+
+pub fn migrate_point_id(id: &str) -> String {
+    match id {
+        "RR0103" => "RR0102".to_string(),
+        "NT1201" => "PP1202".to_string(),
+        "NT1202" => "PP1203".to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+impl ProgressStore {
+    pub fn to_summary(&self) -> ProgressSummary {
+        let history = self
+            .history
+            .iter()
+            .enumerate()
+            .map(|(index, snap)| ProgressSnapshotMeta {
+                index,
+                reason: snap.reason.clone(),
+                timestamp_ms: snap.timestamp_ms,
+                count: snap.ids.len(),
+            })
+            .collect();
+        ProgressSummary {
+            collected_ids: self.collected_ids.iter().cloned().collect(),
+            notes: self.notes.clone(),
+            elevation_overrides: self.elevation_overrides.clone(),
+            history,
+        }
+    }
+
+    pub fn push_snapshot(&mut self, reason: &str) {
+        let snap = ProgressSnapshot {
+            reason: reason.to_string(),
+            timestamp_ms: now_ms(),
+            ids: self.collected_ids.iter().cloned().collect(),
+            notes: self.notes.clone(),
+            elevation_overrides: self.elevation_overrides.clone(),
+        };
+        self.history.insert(0, snap);
+        if self.history.len() > MAX_HISTORY_SNAPSHOTS {
+            self.history.truncate(MAX_HISTORY_SNAPSHOTS);
+        }
+    }
+
+    pub fn set_collected(&mut self, ids: &[String], collected: bool, snapshot_reason: Option<&str>) {
+        if let Some(reason) = snapshot_reason {
+            self.push_snapshot(reason);
+        }
+        for id in ids {
+            let norm = migrate_point_id(id);
+            if collected {
+                self.collected_ids.insert(norm);
+            } else {
+                self.collected_ids.remove(&norm);
+            }
+        }
+    }
+
+    pub fn set_note(&mut self, id: &str, note: String) {
+        let norm = migrate_point_id(id);
+        if note.trim().is_empty() {
+            self.notes.remove(&norm);
+        } else {
+            self.notes.insert(norm, note);
+        }
+    }
+
+    pub fn set_elevation_override(&mut self, id: &str, level: Option<&str>) -> Result<(), String> {
+        let norm = migrate_point_id(id);
+        match level.map(str::trim) {
+            None | Some("") | Some("reset") => {
+                self.elevation_overrides.remove(&norm);
+                Ok(())
+            }
+            Some(lvl) if VALID_ELEVATION_LEVELS.contains(&lvl) => {
+                self.elevation_overrides.insert(norm, lvl.to_string());
+                Ok(())
+            }
+            Some(other) => Err(format!("无效的高度类型: {}", other)),
+        }
+    }
+
+    pub fn restore_snapshot(&mut self, index: usize) -> Result<(), String> {
+        let target = self
+            .history
+            .get(index)
+            .cloned()
+            .ok_or_else(|| format!("备份索引 {} 不存在", index))?;
+        self.push_snapshot("restore");
+        self.collected_ids = target.ids.into_iter().map(|s| migrate_point_id(&s)).collect();
+        self.notes = target
+            .notes
+            .into_iter()
+            .map(|(k, v)| (migrate_point_id(&k), v))
+            .collect();
+        self.elevation_overrides = target
+            .elevation_overrides
+            .into_iter()
+            .filter(|(_, v)| VALID_ELEVATION_LEVELS.contains(&v.as_str()))
+            .map(|(k, v)| (migrate_point_id(&k), v))
+            .collect();
+        Ok(())
+    }
+
+    pub fn reset_all(&mut self) {
+        self.push_snapshot("reset");
+        self.collected_ids.clear();
+    }
+
+    pub fn export_gucia_json(&self, all_marker_ids: &[String]) -> String {
+        let mut root = serde_json::Map::new();
+        root.insert(
+            "__idScheme".to_string(),
+            serde_json::Value::String(POINT_ID_SCHEME.to_string()),
+        );
+        for id in all_marker_ids {
+            root.insert(
+                id.clone(),
+                serde_json::Value::Bool(self.collected_ids.contains(id)),
+            );
+        }
+        for id in &self.collected_ids {
+            if !root.contains_key(id) {
+                root.insert(id.clone(), serde_json::Value::Bool(true));
+            }
+        }
+        if !self.notes.is_empty() {
+            let mut notes_map = serde_json::Map::new();
+            for (k, v) in &self.notes {
+                notes_map.insert(k.clone(), serde_json::Value::String(v.clone()));
+            }
+            root.insert("__notes".to_string(), serde_json::Value::Object(notes_map));
+        }
+        if !self.elevation_overrides.is_empty() {
+            let mut elev_map = serde_json::Map::new();
+            for (k, v) in &self.elevation_overrides {
+                elev_map.insert(k.clone(), serde_json::Value::String(v.clone()));
+            }
+            root.insert(
+                "__elevations".to_string(),
+                serde_json::Value::Object(elev_map),
+            );
+        }
+        serde_json::to_string_pretty(&serde_json::Value::Object(root))
+            .unwrap_or_else(|_| "{}".to_string())
+    }
+
+    pub fn import_gucia_json(&mut self, raw_json: &str) -> Result<ImportSummary, String> {
+        let cleaned = raw_json.trim_start_matches('\u{feff}').trim();
+        let val: serde_json::Value =
+            serde_json::from_str(cleaned).map_err(|e| format!("JSON 格式解析失败: {}", e))?;
+
+        let mut next_collected: BTreeSet<String> = self.collected_ids.clone();
+        let mut next_notes: BTreeMap<String, String> = self.notes.clone();
+        let mut next_elevations: BTreeMap<String, String> = self.elevation_overrides.clone();
+        let mut imported_collected = 0usize;
+        let mut imported_notes = 0usize;
+
+        match val {
+            serde_json::Value::Array(arr) => {
+                next_collected.clear();
+                for item in arr {
+                    let id = item
+                        .as_str()
+                        .ok_or_else(|| "数组格式进度包含非字符串点位 ID".to_string())?;
+                    next_collected.insert(migrate_point_id(id));
+                    imported_collected += 1;
+                }
+            }
+            serde_json::Value::Object(map) => {
+                if let Some(scheme) = map.get("__idScheme").and_then(|v| v.as_str()) {
+                    if scheme != POINT_ID_SCHEME {
+                        return Err(format!(
+                            "不兼容的点位编号方案: {} (期望 {})",
+                            scheme, POINT_ID_SCHEME
+                        ));
+                    }
+                }
+                for (k, v) in &map {
+                    if k == "__idScheme" {
+                        continue;
+                    }
+                    if k == "__notes" {
+                        if let Some(notes_obj) = v.as_object() {
+                            for (nk, nv) in notes_obj {
+                                if let Some(s) = nv.as_str() {
+                                    next_notes.insert(migrate_point_id(nk), s.to_string());
+                                    imported_notes += 1;
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    if k == "__elevations" {
+                        if let Some(elev_obj) = v.as_object() {
+                            for (ek, ev) in elev_obj {
+                                if let Some(s) = ev.as_str() {
+                                    let lvl = s.trim();
+                                    if VALID_ELEVATION_LEVELS.contains(&lvl) {
+                                        next_elevations
+                                            .insert(migrate_point_id(ek), lvl.to_string());
+                                    }
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    if let Some(flag) = v.as_bool() {
+                        let norm = migrate_point_id(k);
+                        if flag {
+                            next_collected.insert(norm);
+                            imported_collected += 1;
+                        } else {
+                            next_collected.remove(&norm);
+                        }
+                    }
+                }
+            }
+            _ => return Err("进度文件根节点必须为 JSON 对象或数组".to_string()),
+        }
+
+        self.push_snapshot("import");
+        self.collected_ids = next_collected;
+        self.notes = next_notes;
+        self.elevation_overrides = next_elevations;
+
+        Ok(ImportSummary {
+            imported_collected,
+            imported_notes,
+            summary: self.to_summary(),
+        })
+    }
+}
+
+pub fn config_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("config.json")
+}
+
+pub fn progress_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("progress.json")
+}
+
+pub fn load_config(data_dir: &Path) -> AppConfig {
+    let p = config_path(data_dir);
+    let parsed = fs::read_to_string(&p)
+        .ok()
+        .and_then(|s| serde_json::from_str::<AppConfig>(&s).ok());
+
+    let Some(mut cfg) = parsed else {
+        return AppConfig::default();
+    };
+
+    if cfg.config_version < CURRENT_CONFIG_VERSION {
+        cfg.config_version = CURRENT_CONFIG_VERSION;
+        for &item in DEFAULT_HIDDEN_REFRESHABLE_ITEMS {
+            if !cfg.hidden_item_ids.iter().any(|s| s == item) {
+                cfg.hidden_item_ids.push(item.to_string());
+            }
+        }
+        cfg.trail_window_minutes = cfg.trail_window_minutes.clamp(3, 30);
+        let _ = save_config(data_dir, &cfg);
+    }
+
+    cfg
+}
+
+fn atomic_write_json(target: &Path, json: &str, label: &str) -> Result<(), String> {
+    let seq = STORAGE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let base_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("state.json");
+    let tmp = target.with_file_name(format!("{}.tmp.{}.{}", base_name, std::process::id(), seq));
+    fs::write(&tmp, json).map_err(|e| format!("写入{}失败: {}", label, e))?;
+
+    for attempt in 0..4 {
+        match fs::rename(&tmp, target) {
+            Ok(()) => return Ok(()),
+            Err(_) if attempt < 3 => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => break,
+        }
+    }
+
+    // Fallback for transient Windows Defender / indexer rename locks on the target path
+    let direct_res = fs::write(target, json).map_err(|e| format!("保存{}失败: {}", label, e));
+    let _ = fs::remove_file(&tmp);
+    direct_res
+}
+
+pub fn save_config(data_dir: &Path, cfg: &AppConfig) -> Result<(), String> {
+    fs::create_dir_all(data_dir).map_err(|e| format!("创建配置目录失败: {}", e))?;
+    let p = config_path(data_dir);
+    let json = serde_json::to_string_pretty(cfg).map_err(|e| e.to_string())?;
+    atomic_write_json(&p, &json, "配置")
+}
+
+pub fn load_progress(data_dir: &Path) -> ProgressStore {
+    let p = progress_path(data_dir);
+    fs::read_to_string(&p)
+        .ok()
+        .and_then(|s| serde_json::from_str::<ProgressStore>(&s).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_progress(data_dir: &Path, store: &ProgressStore) -> Result<(), String> {
+    fs::create_dir_all(data_dir).map_err(|e| format!("创建存档目录失败: {}", e))?;
+    let p = progress_path(data_dir);
+    let json = serde_json::to_string_pretty(store).map_err(|e| e.to_string())?;
+    atomic_write_json(&p, &json, "进度存档")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gucia_progress_round_trip_and_alias_migration() {
+        let mut store = ProgressStore::default();
+        store.set_collected(&["SF0208".to_string(), "RR0103".to_string()], true, None);
+        store.set_note("SF0208", "密码 3842".to_string());
+
+        assert!(store.collected_ids.contains("SF0208"));
+        assert!(store.collected_ids.contains("RR0102"));
+        assert!(!store.collected_ids.contains("RR0103"));
+
+        let exported = store.export_gucia_json(&[
+            "SF0208".to_string(),
+            "RR0102".to_string(),
+            "CR1301".to_string(),
+        ]);
+        let parsed: serde_json::Value = serde_json::from_str(&exported).unwrap();
+        assert_eq!(parsed["__idScheme"], POINT_ID_SCHEME);
+        assert_eq!(parsed["SF0208"], true);
+        assert_eq!(parsed["RR0102"], true);
+        assert_eq!(parsed["CR1301"], false);
+        assert_eq!(parsed["__notes"]["SF0208"], "密码 3842");
+
+        let mut target = ProgressStore::default();
+        let legacy_json = "\u{feff}{\"__idScheme\":\"region-blocks-v1\",\"NT1201\":true,\"SF0208\":true,\"CR1301\":false,\"__notes\":{\"NT1202\":\"备注\"}}";
+        let res = target.import_gucia_json(legacy_json).unwrap();
+        assert_eq!(res.imported_collected, 2);
+        assert!(target.collected_ids.contains("PP1202"));
+        assert!(target.collected_ids.contains("SF0208"));
+        assert_eq!(target.notes.get("PP1203").map(String::as_str), Some("备注"));
+    }
+
+    #[test]
+    fn history_keeps_at_most_five_snapshots() {
+        let mut store = ProgressStore::default();
+        for i in 0..8 {
+            store.set_collected(&[format!("BC000{}", i)], true, Some("batch"));
+        }
+        assert_eq!(store.history.len(), 5);
+        store.restore_snapshot(2).unwrap();
+        assert_eq!(store.history.len(), 5);
+        assert_eq!(store.history[0].reason, "restore");
+    }
+
+    #[test]
+    fn v1_config_migrates_to_hide_refreshable_gather_items() {
+        let tmp_dir = std::env::temp_dir().join("sp_test_cfg_migration_v2");
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).unwrap();
+        let legacy_v1 = r#"{
+            "hotkeyToggle": "Alt+M",
+            "hotkeySync": "Alt+S",
+            "autoSyncViewport": true,
+            "hideCollected": true,
+            "alwaysOnTop": true,
+            "windowOpacity": 0.96,
+            "activePackDir": null,
+            "onlineCacheMode": true,
+            "hiddenItemIds": [],
+            "expandedBounds": null
+        }"#;
+        fs::write(config_path(&tmp_dir), legacy_v1).unwrap();
+
+        let loaded = load_config(&tmp_dir);
+        assert_eq!(loaded.config_version, CURRENT_CONFIG_VERSION);
+        assert!(loaded.live_track_player);
+        assert!(loaded.follow_player_center);
+        assert!(loaded.show_player_trail);
+        assert_eq!(loaded.trail_window_minutes, 10);
+        for item in DEFAULT_HIDDEN_REFRESHABLE_ITEMS {
+            assert!(
+                loaded.hidden_item_ids.iter().any(|s| s == item),
+                "Expected default hidden item '{}' after v1->v2 migration",
+                item
+            );
+        }
+
+        // Subsequent load with user explicitly clearing hidden items must keep empty list
+        let mut cleared = loaded.clone();
+        cleared.hidden_item_ids.clear();
+        save_config(&tmp_dir, &cleared).unwrap();
+        let reloaded = load_config(&tmp_dir);
+        assert_eq!(reloaded.config_version, CURRENT_CONFIG_VERSION);
+        assert!(reloaded.hidden_item_ids.is_empty());
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn elevation_overrides_round_trip_and_validation() {
+        let mut store = ProgressStore::default();
+        store.set_elevation_override("BC0506", Some("high")).unwrap();
+        store.set_elevation_override("RR0103", Some("indoor")).unwrap();
+        assert_eq!(
+            store.elevation_overrides.get("BC0506").map(String::as_str),
+            Some("high")
+        );
+        assert_eq!(
+            store.elevation_overrides.get("RR0102").map(String::as_str),
+            Some("indoor")
+        );
+        assert!(store.set_elevation_override("BC0506", Some("invalid_xyz")).is_err());
+
+        let exported = store.export_gucia_json(&["BC0506".to_string(), "RR0102".to_string()]);
+        let parsed: serde_json::Value = serde_json::from_str(&exported).unwrap();
+        assert_eq!(parsed["__elevations"]["BC0506"], "high");
+        assert_eq!(parsed["__elevations"]["RR0102"], "indoor");
+
+        let mut target = ProgressStore::default();
+        target.import_gucia_json(&exported).unwrap();
+        assert_eq!(
+            target.elevation_overrides.get("BC0506").map(String::as_str),
+            Some("high")
+        );
+        assert_eq!(
+            target.elevation_overrides.get("RR0102").map(String::as_str),
+            Some("indoor")
+        );
+
+        // Reset removes override cleanly; reset_all preserves overrides
+        target.set_elevation_override("BC0506", None).unwrap();
+        assert!(!target.elevation_overrides.contains_key("BC0506"));
+        target.reset_all();
+        assert_eq!(
+            target.elevation_overrides.get("RR0102").map(String::as_str),
+            Some("indoor")
+        );
+    }
+
+    #[test]
+    fn rapid_atomic_writes_round_trip_without_temp_residue() {
+        let tmp_dir = std::env::temp_dir().join("sp_test_atomic_writes_v1");
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).unwrap();
+
+        let mut cfg = AppConfig::default();
+        let mut store = ProgressStore::default();
+        for i in 0..24u32 {
+            cfg.window_opacity = 0.5 + (i as f32 * 0.02);
+            save_config(&tmp_dir, &cfg).expect("atomic save_config");
+            store.set_collected(&[format!("BC{:04}", i)], true, None);
+            save_progress(&tmp_dir, &store).expect("atomic save_progress");
+        }
+
+        let loaded_cfg = load_config(&tmp_dir);
+        let loaded_store = load_progress(&tmp_dir);
+        assert_eq!(loaded_store.collected_ids.len(), 24);
+        assert!((loaded_cfg.window_opacity - cfg.window_opacity).abs() < 1e-4);
+
+        let leftover_tmps: Vec<_> = fs::read_dir(&tmp_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(leftover_tmps.is_empty(), "Unexpected temp files left behind: {:?}", leftover_tmps);
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+}

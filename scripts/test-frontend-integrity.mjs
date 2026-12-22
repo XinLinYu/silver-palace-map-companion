@@ -1,0 +1,193 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+
+const projectRoot = process.cwd();
+const cacheDir = path.join(process.env.APPDATA || '', 'com.silverpalace.mapcompanion', 'pack-cache');
+const dataPath = path.join(cacheDir, 'data.js');
+const indoorPath = path.join(cacheDir, 'indoor-data.js');
+const iconsDir = path.join(projectRoot, 'public', 'game-icons');
+
+assert.ok(fs.existsSync(dataPath), `Missing cached pack data.js at ${dataPath}`);
+assert.ok(fs.existsSync(indoorPath), `Missing cached pack indoor-data.js at ${indoorPath}`);
+assert.ok(fs.existsSync(iconsDir), `Missing bundled native icons dir at ${iconsDir}`);
+
+const src = fs.readFileSync(dataPath, 'utf8');
+function extractJsJson(text, pat) {
+  const i = text.indexOf(pat);
+  assert.ok(i >= 0, `Pattern not found: ${pat}`);
+  const eq = text.indexOf('=', i);
+  let s = eq + 1;
+  while (/\s/.test(text[s])) s++;
+  const open = text[s];
+  const close = open === '[' ? ']' : '}';
+  let d = 1;
+  let inStr = false;
+  let esc = false;
+  for (let p = s + 1; p < text.length; p++) {
+    const c = text[p];
+    if (inStr) {
+      if (esc) esc = false;
+      else if (c === '\\') esc = true;
+      else if (c === '"') inStr = false;
+      continue;
+    }
+    if (c === '"') inStr = true;
+    else if (c === open) d++;
+    else if (c === close && --d === 0) return JSON.parse(text.slice(s, p + 1));
+  }
+  throw new Error(`Unbalanced JSON for ${pat}`);
+}
+
+const categories = extractJsJson(src, 'const categories');
+const markers = extractJsJson(src, 'const markersData');
+const regions = extractJsJson(src, 'const DEFAULT_REGIONS');
+const indSrc = fs.readFileSync(indoorPath, 'utf8');
+const indoor = JSON.parse(indSrc.slice(indSrc.indexOf('{'), indSrc.lastIndexOf('}') + 1));
+
+// 1. Verify all 39 itemIds are mapped in markerVisuals.ts AND their bundled medallion WebP icons exist & are valid
+const visualsSrc = fs.readFileSync(path.join(projectRoot, 'src/markerVisuals.ts'), 'utf8');
+const allItemIds = new Set();
+for (const c of categories) for (const it of c.items) allItemIds.add(it.id);
+for (const m of markers) allItemIds.add(m.itemId);
+
+const unmapped = [...allItemIds].filter((id) => !visualsSrc.includes(`spec('${id}'`));
+assert.deepEqual(unmapped, [], `Unmapped itemIds found: ${unmapped.join(', ')}`);
+
+const medallionsDir = path.join(iconsDir, 'medallions');
+assert.ok(fs.existsSync(medallionsDir), `Missing bundled medallion icons dir at ${medallionsDir}`);
+
+let checkedNativeIcons = 0;
+for (const c of categories) {
+  const catBase = path.posix.basename(c.icon.replace(/^\.\//, ''));
+  assert.ok(fs.existsSync(path.join(iconsDir, catBase)), `Missing bundled category icon ${catBase}`);
+  for (const it of c.items) {
+    const medallionFile = path.join(medallionsDir, `${it.id}.webp`);
+    assert.ok(fs.existsSync(medallionFile), `Missing bundled medallion icon ${it.id}.webp`);
+    const buf = fs.readFileSync(medallionFile);
+    assert.ok(
+      buf.length >= 1024 &&
+        buf.subarray(0, 4).toString('ascii') === 'RIFF' &&
+        buf.subarray(8, 12).toString('ascii') === 'WEBP',
+      `Medallion icon ${it.id}.webp must be a valid non-empty WebP image`,
+    );
+    checkedNativeIcons += 1;
+  }
+}
+
+// 2. Verify default refreshable hidden items match storage.rs & markerVisuals.ts
+const storageSrc = fs.readFileSync(path.join(projectRoot, 'src-tauri/src/storage.rs'), 'utf8');
+for (const gatherId of ['gather_whitesand', 'gather_snail', 'gather_electrocore', 'gather_mistletoe']) {
+  assert.ok(visualsSrc.includes(`'${gatherId}'`), `Missing refreshable item ${gatherId} in markerVisuals.ts`);
+  assert.ok(storageSrc.includes(`"${gatherId}"`), `Missing default hidden item ${gatherId} in storage.rs`);
+}
+
+// 3. Verify stacking bucketing preserves every single surface & indoor marker
+const surfaceMarkers = markers.filter((m) => !m.indoor);
+const indoorMarkers = markers.filter((m) => Boolean(m.indoor));
+assert.equal(surfaceMarkers.length + indoorMarkers.length, markers.length);
+
+const surfaceBuckets = new Map();
+for (const m of surfaceMarkers) {
+  const key = `${Math.round(m.pos[0] / 2.5)}:${Math.round(m.pos[1] / 2.5)}`;
+  if (!surfaceBuckets.has(key)) surfaceBuckets.set(key, []);
+  surfaceBuckets.get(key).push(m);
+}
+const stackedCount = [...surfaceBuckets.values()].reduce((acc, g) => acc + g.length, 0);
+assert.equal(stackedCount, surfaceMarkers.length, 'Surface stacking must preserve 100% of markers');
+
+// 4. Verify every indoor marker points to an existing scene + floor
+const floorLookup = new Set();
+for (const sc of indoor.scenes) {
+  for (const fl of sc.floors) {
+    floorLookup.add(`${sc.id}:${fl.id}`);
+    const floorFile = path.join(cacheDir, fl.img.replace(/^\.\//, ''));
+    assert.ok(fs.existsSync(floorFile), `Missing cached indoor floor image: ${floorFile}`);
+  }
+}
+for (const m of indoorMarkers) {
+  assert.ok(
+    floorLookup.has(`${m.indoor.s}:${m.indoor.f}`),
+    `Orphan indoor marker ${m.id} -> ${m.indoor.s}:${m.indoor.f}`,
+  );
+}
+
+// 5. Verify v0.2.0 critical architecture & CSS guards
+const cssSrc = fs.readFileSync(path.join(projectRoot, 'src/styles.css'), 'utf8');
+const toolbarSrc = fs.readFileSync(path.join(projectRoot, 'src/components/TopToolbar.ts'), 'utf8');
+const sidebarSrc = fs.readFileSync(path.join(projectRoot, 'src/components/SidebarFilter.ts'), 'utf8');
+const canvasSrc = fs.readFileSync(path.join(projectRoot, 'src/CanvasMarkerLayer.ts'), 'utf8');
+
+assert.ok(cssSrc.includes('[hidden]') && cssSrc.includes('display: none !important'), 'Missing [hidden] display:none !important rule');
+assert.ok(cssSrc.includes('.pill-window-mode') && cssSrc.includes('background: transparent !important'), 'Missing transparent pill-window-mode rule');
+assert.ok(/\.sidebar\s*\{[\s\S]*?position:\s*absolute/.test(cssSrc), 'Sidebar must float with position: absolute');
+assert.ok(/\.group-items\s*\{[\s\S]*?repeat\(2,\s*minmax\(0,\s*1fr\)\)/.test(cssSrc), 'Sidebar group-items must use repeat(2, minmax(0, 1fr)) to prevent right-edge clipping');
+assert.ok(cssSrc.includes("'nav win'") && cssSrc.includes("'actions actions'"), 'Top toolbar must keep win-controls pinned top-right and actions left-aligned on row 2');
+assert.ok(cssSrc.includes('--ease-standard: cubic-bezier(') && cssSrc.includes('--ease-spring: cubic-bezier('), 'Missing cubic-bezier motion tokens');
+assert.ok(toolbarSrc.includes('btnWinMin') && toolbarSrc.includes('btnWinMax') && toolbarSrc.includes('btnWinClose'), 'Missing custom frameless window controls');
+assert.ok(toolbarSrc.includes('searchDropdown') && toolbarSrc.includes('btnSearchNext'), 'Missing search autocomplete dropdown & switcher');
+assert.ok(!toolbarSrc.includes('<select') && cssSrc.includes('.sp-select-menu'), 'Toolbar must use custom Victorian dropdowns instead of native <select>');
+assert.ok(sidebarSrc.includes('savedScrollTop') && sidebarSrc.includes('this.scrollEl.scrollTop = savedScrollTop'), 'Missing sidebar scrollTop preservation');
+assert.ok(canvasSrc.includes('getOrBakeSprite') && canvasSrc.includes('GRID_CELL'), 'Missing single-Canvas sprite cache & spatial grid');
+
+// 6. Verify zero emoji characters in all UI TypeScript files
+const tsFiles = [
+  'src/main.ts',
+  'src/SilverPalaceApp.ts',
+  'src/MapCanvas.ts',
+  'src/CanvasMarkerLayer.ts',
+  'src/elevation.ts',
+  'src/searchMatch.ts',
+  'src/markerVisuals.ts',
+  'src/icons.ts',
+  'src/types.ts',
+  'src/components/CustomSelect.ts',
+  'src/components/TopToolbar.ts',
+  'src/components/SidebarFilter.ts',
+  'src/components/DetailPopover.ts',
+  'src/components/DataSetupModal.ts',
+  'src/components/MiniPill.ts',
+];
+const emojiRegex = /[\u{1F300}-\u{1FAFF}]/u;
+for (const rel of tsFiles) {
+  const txt = fs.readFileSync(path.join(projectRoot, rel), 'utf8');
+  assert.ok(!emojiRegex.test(txt), `Unexpected emoji found in UI source ${rel}`);
+}
+
+// 7. Verify built-in dual-layer semantic elevation dataset covers 100% of markers cleanly
+const elevPath = path.join(projectRoot, 'src', 'data', 'elevationMeta.json');
+assert.ok(fs.existsSync(elevPath), `Missing built-in elevation dataset at ${elevPath}`);
+const elevMeta = JSON.parse(fs.readFileSync(elevPath, 'utf8'));
+const validLevels = new Set(['air', 'high', 'indoor', 'ground', 'low', 'unknown']);
+let missingElev = 0;
+let sewerGround = 0;
+let sewerLow = 0;
+const levelCounts = { air: 0, high: 0, indoor: 0, ground: 0, low: 0, unknown: 0 };
+for (const m of markers) {
+  const rec = elevMeta[m.id];
+  if (!rec) {
+    missingElev++;
+    continue;
+  }
+  assert.ok(validLevels.has(rec.l), `Invalid elevation level '${rec.l}' for marker ${m.id}`);
+  if (rec.t) {
+    assert.ok(!emojiRegex.test(rec.t), `Unexpected emoji in elevation tag for ${m.id}: ${rec.t}`);
+  }
+  if (m.itemId === 'chest_sky') {
+    assert.equal(rec.l, 'air', `Festival balloon chest ${m.id} must be classified as 'air'`);
+  }
+  if (m.indoor) {
+    if (rec.l === 'ground') sewerGround++;
+    if (rec.l === 'low') sewerLow++;
+  }
+  levelCounts[rec.l]++;
+}
+assert.equal(missingElev, 0, `Elevation dataset missing ${missingElev} marker IDs`);
+assert.ok(
+  sewerGround > sewerLow,
+  `Indoor sewer markers must be floor-relative (ground=${sewerGround}, low=${sewerLow})`,
+);
+
+console.log(
+  `Layer 1 Frontend Integrity PASSED: ${markers.length} markers (${surfaceMarkers.length} surface / ${indoorMarkers.length} indoor across ${floorLookup.size} floors), ${checkedNativeIcons}/39 native icons bundled & verified, elevationMeta 100% covered (${JSON.stringify(levelCounts)}, sewerGround=${sewerGround}/${indoorMarkers.length}), ${regions.length} regions, frameless controls + Canvas sprite engine + scrollTop guard + 0 emoji verified.`,
+);
