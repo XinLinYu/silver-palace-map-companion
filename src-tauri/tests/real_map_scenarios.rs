@@ -3,6 +3,9 @@ use silver_palace_map_companion_lib::minimap_tracker::{
     MinimapTrackerCore, TrackingAvailabilityTracker, NO_HUD_UNAVAILABLE_STREAK,
 };
 use silver_palace_map_companion_lib::pack_loader::{parse_pack_from_dir, sanitize_rel_path};
+use silver_palace_map_companion_lib::proximity_hud::{
+    compute_relative_angle_deg, compute_world_bearing_deg, wrap_signed_180, ProximityEngine,
+};
 use silver_palace_map_companion_lib::screen_capture::{compute_minimap_roi_spec, ScreenRect};
 use silver_palace_map_companion_lib::storage::{load_config, load_progress, AppConfig, ProgressStore};
 use silver_palace_map_companion_lib::vision_sync::{
@@ -987,4 +990,224 @@ fn room_never_triggers_unavailable_while_menus_and_cutscenes_do() {
         "In-game M big map must NOT trigger unavailable Toast!"
     );
     assert_eq!(av.payload().status, "tracking");
+}
+
+#[test]
+fn real_map_proximity_hud_direction_end_to_end_surface_and_underground() {
+    let Some((pack_dir, cache_file)) = cached_pack_paths() else {
+        println!("Skipping real_map_proximity_hud_direction_end_to_end_surface_and_underground (no cached pack)");
+        return;
+    };
+
+    let pack = parse_pack_from_dir(&pack_dir).expect("parse cached pack");
+    let index = MapFeatureIndex::load_or_build(&pack, &cache_file).expect("load vision index");
+    let surface_rgba = image::open(pack_dir.join("assets").join("map.webp"))
+        .expect("open map.webp")
+        .to_rgba8();
+
+    let cfg = AppConfig::default();
+    let progress = ProgressStore::default();
+    let r1080 = 76.79f32;
+
+    // 1. Surface end-to-end: pick a real visible surface marker near textured anchor (4080, 992)
+    let surf_x = 4080.0f32;
+    let surf_y = 992.0f32;
+    let surf_lat = pack.map_height as f64 - surf_y as f64;
+    let surf_lng = surf_x as f64;
+    let surf_target = pack
+        .markers
+        .iter()
+        .filter(|m| m.indoor.is_none() && !cfg.hidden_item_ids.contains(&m.item_id))
+        .min_by(|a, b| {
+            let da = (a.pos[0] - surf_lat).hypot(a.pos[1] - surf_lng);
+            let db = (b.pos[0] - surf_lat).hypot(b.pos[1] - surf_lng);
+            da.partial_cmp(&db).unwrap()
+        })
+        .expect("expected a nearby surface collectible")
+        .clone();
+
+    // Place player 22px south-west of target so distance is ~22px (well outside 4.6px deadzone & inside 39.2px medium radius)
+    let p_surf_lat = surf_target.pos[0] - 15.0;
+    let p_surf_lng = surf_target.pos[1] - 16.0;
+    let p_surf_mx = p_surf_lng as f32;
+    let p_surf_my = (pack.map_height as f64 - p_surf_lat) as f32;
+    let expected_surf_world_bearing =
+        compute_world_bearing_deg(p_surf_lat, p_surf_lng, surf_target.pos[0], surf_target.pos[1]);
+
+    // Test fixed north-up (map_rot=0°) AND rotating minimap (map_rot=45°/135°/240°)
+    let surface_cases: &[(f32, f32)] = &[
+        (0.0, 25.0),
+        (0.0, 145.0),
+        (45.0, 315.0),
+        (135.0, 225.0),
+        (240.0, 120.0),
+    ];
+
+    for &(map_rot_deg, world_heading_deg) in surface_cases {
+        let crop = render_hud_crop_from_real_map(
+            &surface_rgba,
+            false,
+            p_surf_mx,
+            p_surf_my,
+            map_rot_deg,
+            world_heading_deg,
+            r1080,
+            1.0,
+        );
+        let half = crop.width() as f32 * 0.5;
+        let patch = extract_hud_minimap_patch(&crop, half, half, r1080)
+            .expect("surface hud patch should extract");
+        let hint = MinimapHint {
+            target_kind: "surface".to_string(),
+            scene_id: None,
+            floor_id: None,
+            map_x: p_surf_mx as f64 + 2.0,
+            map_y: p_surf_my as f64 - 2.0,
+            scale_map_per_screen: CANONICAL_MAP_PX_PER_HUD_PX,
+            heading_rad: world_heading_deg.to_radians(),
+            map_rot_deg,
+            roi_center: None,
+        };
+        let matched = index.match_hud_minimap(&patch, Some(&hint), map_rot_deg == 0.0);
+        assert!(
+            matched.matched,
+            "surface match failed for map_rot={} heading={}",
+            map_rot_deg, world_heading_deg
+        );
+
+        let mut tracker = MinimapTrackerCore::new();
+        tracker.ingest_expand_snapshot_observation(&matched, 10_000);
+        let pose = tracker
+            .latest_hud_pose(false)
+            .expect("tracker should expose HUD pose");
+
+        let mut engine = ProximityEngine::new();
+        let (hud, _) = engine.evaluate(Some(&pose), &pack, &progress, &cfg, true, 10_000);
+        assert!(hud.visible, "HUD must be visible near surface collectible");
+        let found = hud
+            .items
+            .iter()
+            .find(|it| it.id == surf_target.id)
+            .unwrap_or_else(|| {
+                panic!(
+                    "Expected target {} in HUD items (got {:?})",
+                    surf_target.id,
+                    hud.items.iter().map(|i| &i.id).collect::<Vec<_>>()
+                )
+            });
+        assert!(found.show_arrow, "Arrow must be visible at 22px distance");
+
+        let expected_rel =
+            compute_relative_angle_deg(expected_surf_world_bearing, world_heading_deg as f64);
+        let err_deg = wrap_signed_180(found.rel_deg - expected_rel).abs();
+        assert!(
+            err_deg < 10.0,
+            "Surface HUD arrow angle error too large for map_rot={} hdg={}: got rel={:.1}°, expected={:.1}° (err={:.1}°)",
+            map_rot_deg,
+            world_heading_deg,
+            found.rel_deg,
+            expected_rel,
+            err_deg
+        );
+    }
+
+    // 2. Underground sewer end-to-end: find a textured floor & real indoor collectible
+    let sc = &pack.indoor.scenes[0];
+    let fl = &sc.floors[0];
+    let fl_rgba = image::open(pack_dir.join(fl.img.trim_start_matches("./")))
+        .expect("open sewer floor webp")
+        .to_rgba8();
+    let (ax, ay) = find_anchor_on_floor(&pack, &sc.id, &fl.id, &fl_rgba, &[]);
+    let ind_target = pack
+        .markers
+        .iter()
+        .filter(|m| {
+            m.indoor
+                .as_ref()
+                .map(|i| i.s == sc.id && i.f == fl.id)
+                .unwrap_or(false)
+                && !cfg.hidden_item_ids.contains(&m.item_id)
+        })
+        .min_by(|a, b| {
+            let ia = a.indoor.as_ref().unwrap();
+            let ib = b.indoor.as_ref().unwrap();
+            let da = (ia.x - ax as f64).hypot(ia.y - ay as f64);
+            let db = (ib.x - ax as f64).hypot(ib.y - ay as f64);
+            da.partial_cmp(&db).unwrap()
+        })
+        .expect("expected a real underground marker")
+        .clone();
+    let ind_pos = ind_target.indoor.as_ref().unwrap();
+
+    // Place player 12 floor_px away from the marker (outside 2.4px deadzone & inside 20.2px medium radius)
+    let p_ind_mx = (ind_pos.x - 9.0) as f32;
+    let p_ind_my = (ind_pos.y + 8.0) as f32;
+    let p_ind_lat = fl.h as f64 - p_ind_my as f64;
+    let p_ind_lng = p_ind_mx as f64;
+    let m_ind_lat = fl.h as f64 - ind_pos.y;
+    let m_ind_lng = ind_pos.x;
+    let expected_ind_world_bearing =
+        compute_world_bearing_deg(p_ind_lat, p_ind_lng, m_ind_lat, m_ind_lng);
+
+    for &(map_rot_deg, world_heading_deg) in &[(0.0f32, 60.0f32), (135.0, 225.0)] {
+        let crop = render_hud_crop_from_real_map(
+            &fl_rgba,
+            true,
+            p_ind_mx,
+            p_ind_my,
+            map_rot_deg,
+            world_heading_deg,
+            r1080,
+            1.0,
+        );
+        let half = crop.width() as f32 * 0.5;
+        let patch = extract_hud_minimap_patch(&crop, half, half, r1080)
+            .expect("indoor hud patch should extract");
+        let hint = MinimapHint {
+            target_kind: "indoor".to_string(),
+            scene_id: Some(sc.id.clone()),
+            floor_id: Some(fl.id.clone()),
+            map_x: p_ind_mx as f64 + 1.5,
+            map_y: p_ind_my as f64 - 1.5,
+            scale_map_per_screen: CANONICAL_INDOOR_MAP_PX_PER_HUD_PX,
+            heading_rad: world_heading_deg.to_radians(),
+            map_rot_deg,
+            roi_center: None,
+        };
+        let matched = index.match_hud_minimap(&patch, Some(&hint), map_rot_deg == 0.0);
+        assert!(
+            matched.matched,
+            "indoor match failed for map_rot={} heading={}",
+            map_rot_deg, world_heading_deg
+        );
+
+        let mut tracker = MinimapTrackerCore::new();
+        tracker.ingest_expand_snapshot_observation(&matched, 20_000);
+        let pose = tracker
+            .latest_hud_pose(false)
+            .expect("indoor tracker should expose HUD pose");
+
+        let mut engine = ProximityEngine::new();
+        let (hud, _) = engine.evaluate(Some(&pose), &pack, &progress, &cfg, true, 20_000);
+        assert!(hud.visible, "HUD must be visible near underground collectible");
+        let found = hud
+            .items
+            .iter()
+            .find(|it| it.id == ind_target.id)
+            .expect("Expected real underground target in HUD items");
+        assert!(found.show_arrow, "Arrow must be visible at 12 floor_px");
+
+        let expected_rel =
+            compute_relative_angle_deg(expected_ind_world_bearing, world_heading_deg as f64);
+        let err_deg = wrap_signed_180(found.rel_deg - expected_rel).abs();
+        assert!(
+            err_deg < 10.0,
+            "Underground HUD arrow angle error too large for map_rot={} hdg={}: got rel={:.1}°, expected={:.1}° (err={:.1}°)",
+            map_rot_deg,
+            world_heading_deg,
+            found.rel_deg,
+            expected_rel,
+            err_deg
+        );
+    }
 }

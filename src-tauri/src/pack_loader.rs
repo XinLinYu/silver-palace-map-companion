@@ -9,13 +9,30 @@ use tokio::task::JoinSet;
 pub const MAP_WIDTH: u32 = 6144;
 pub const MAP_HEIGHT: u32 = 4096;
 
-/// Domestic-friendly multi-CDN mirrors first, followed by upstream GitHub/Pages fallbacks.
+pub const UPSTREAM_REPO_SLUG: &str = "Mercynuonuo/gucia-library-map";
+const UPSTREAM_GIT_REFS_URL: &str =
+    "https://github.com/Mercynuonuo/gucia-library-map.git/info/refs?service=git-upload-pack";
+const UPSTREAM_GITHUB_API_COMMIT_URL: &str =
+    "https://api.github.com/repos/Mercynuonuo/gucia-library-map/commits/main";
+const COMMIT_PROBE_PROXY_PREFIXES: &[&str] = &[
+    "https://gh-proxy.com/",
+    "https://hk.gh-proxy.com/",
+    "https://v6.gh-proxy.com/",
+];
+const PACK_REF_FILE_NAME: &str = ".pack_ref";
+const PACK_HTTP_USER_AGENT: &str = concat!(
+    "SilverPalaceMapCompanion/",
+    env!("CARGO_PKG_VERSION"),
+    " (+https://github.com/XinLinYu/silver-palace-map-companion)"
+);
+
+/// Domestic-friendly public GitHub/jsDelivr CDN mirrors first, followed by raw GitHub fallback.
+/// Upstream personal hosting endpoints (such as `pages.dev`) are intentionally excluded.
 pub const CDN_MIRROR_BASES: &[&str] = &[
     "https://gcore.jsdelivr.net/gh/Mercynuonuo/gucia-library-map@main/",
     "https://testingcf.jsdelivr.net/gh/Mercynuonuo/gucia-library-map@main/",
     "https://fastly.jsdelivr.net/gh/Mercynuonuo/gucia-library-map@main/",
     "https://cdn.jsdelivr.net/gh/Mercynuonuo/gucia-library-map@main/",
-    "https://gucia-library.pages.dev/",
     "https://raw.githubusercontent.com/Mercynuonuo/gucia-library-map/main/",
 ];
 
@@ -26,11 +43,74 @@ struct PreferredEndpoint {
 }
 
 static PREFERRED_ENDPOINT: OnceLock<Mutex<Option<PreferredEndpoint>>> = OnceLock::new();
+static RESOLVED_UPSTREAM_REF: OnceLock<Mutex<Option<String>>> = OnceLock::new();
 static ASSET_HTTP_CLIENTS: OnceLock<(reqwest::Client, reqwest::Client)> = OnceLock::new();
 static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn preferred_slot() -> &'static Mutex<Option<PreferredEndpoint>> {
     PREFERRED_ENDPOINT.get_or_init(|| Mutex::new(None))
+}
+
+fn resolved_ref_slot() -> &'static Mutex<Option<String>> {
+    RESOLVED_UPSTREAM_REF.get_or_init(|| Mutex::new(None))
+}
+
+pub fn is_valid_git_sha(s: &str) -> bool {
+    let trimmed = s.trim();
+    trimmed.len() == 40 && trimmed.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Extracts the 40-char commit SHA of `refs/heads/main` from a Git smart-HTTP `info/refs` body.
+pub fn parse_git_main_sha(body: &str) -> Option<String> {
+    for line in body.lines() {
+        let stripped = line.trim();
+        let Some(ref_pos) = stripped.find("refs/heads/main") else {
+            continue;
+        };
+        let suffix = &stripped[ref_pos + "refs/heads/main".len()..];
+        if !suffix.is_empty() && !suffix.starts_with('\0') && !suffix.starts_with(' ') {
+            continue;
+        }
+        let prefix = stripped[..ref_pos].trim_end();
+        if prefix.len() >= 40 {
+            let candidate = &prefix[prefix.len() - 40..];
+            if is_valid_git_sha(candidate) {
+                return Some(candidate.to_ascii_lowercase());
+            }
+        }
+    }
+    None
+}
+
+/// Extracts a 40-char commit SHA from either plain text (`application/vnd.github.sha`) or GitHub commit JSON.
+pub fn parse_github_commit_sha(body: &str) -> Option<String> {
+    let trimmed = body.trim();
+    if is_valid_git_sha(trimmed) {
+        return Some(trimmed.to_ascii_lowercase());
+    }
+    let val: serde_json::Value = serde_json::from_str(trimmed).ok()?;
+    let sha = val.get("sha")?.as_str()?.trim();
+    if is_valid_git_sha(sha) {
+        Some(sha.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+/// Rewrites a mirror base URL from `@main/` or `/main/` to a specific commit SHA so jsDelivr serves
+/// freshly pushed upstream updates immediately with zero branch-cache delay.
+pub fn mirror_base_for_ref(base: &str, git_ref: &str) -> String {
+    let trimmed = git_ref.trim();
+    if trimmed.is_empty() || trimmed == "main" {
+        return base.to_string();
+    }
+    if let Some((prefix, rest)) = base.split_once("@main/") {
+        return format!("{}@{}/{}", prefix, trimmed, rest);
+    }
+    if let Some(prefix) = base.strip_suffix("/main/") {
+        return format!("{}/{}/", prefix, trimmed);
+    }
+    base.to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -205,6 +285,66 @@ pub struct DownloadProgress {
     pub total: usize,
     pub file: String,
     pub stage: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PackUpdateStatusPayload {
+    /// `idle` | `checking` | `upToDate` | `downloading` | `updated` | `error`
+    pub state: String,
+    pub current_ref: Option<String>,
+    pub latest_ref: Option<String>,
+    pub total_markers: Option<usize>,
+    pub previous_markers: Option<usize>,
+    pub progress_pct: u8,
+    pub file: Option<String>,
+    pub stage: Option<String>,
+    pub error: Option<String>,
+    pub checked_at_ms: Option<u64>,
+}
+
+impl PackUpdateStatusPayload {
+    pub fn idle(current_ref: Option<String>, total_markers: Option<usize>) -> Self {
+        Self {
+            state: "idle".to_string(),
+            current_ref,
+            latest_ref: None,
+            total_markers,
+            previous_markers: None,
+            progress_pct: 0,
+            file: None,
+            stage: None,
+            error: None,
+            checked_at_ms: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct PackSyncOutcome {
+    pub pack: PackData,
+    pub installed_ref: String,
+    pub any_file_changed: bool,
+    pub map_images_changed: bool,
+}
+
+pub fn read_installed_pack_ref(pack_dir: &Path) -> Option<String> {
+    let raw = fs::read_to_string(pack_dir.join(PACK_REF_FILE_NAME)).ok()?;
+    let trimmed = raw.trim();
+    if is_valid_git_sha(trimmed) {
+        Some(trimmed.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+pub fn short_ref_label(git_ref: &str) -> String {
+    let trimmed = git_ref.trim();
+    if trimmed.len() >= 7 {
+        trimmed[..7].to_string()
+    } else {
+        trimmed.to_string()
+    }
 }
 
 /// Safely extracts a JSON object/array assigned in JS (e.g. `const markersData = [...];`)
@@ -606,14 +746,14 @@ fn build_dual_clients(timeout_secs: u64) -> Result<(reqwest::Client, reqwest::Cl
         .no_proxy()
         .timeout(std::time::Duration::from_secs(timeout_secs))
         .connect_timeout(std::time::Duration::from_secs(connect_secs))
-        .user_agent("SilverPalaceMapCompanion/0.4")
+        .user_agent(PACK_HTTP_USER_AGENT)
         .build()
         .map_err(|e| format!("初始化直连 HTTP 客户端失败: {}", e))?;
 
     let system = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(timeout_secs))
         .connect_timeout(std::time::Duration::from_secs(connect_secs))
-        .user_agent("SilverPalaceMapCompanion/0.4")
+        .user_agent(PACK_HTTP_USER_AGENT)
         .build()
         .map_err(|e| format!("初始化系统 HTTP 客户端失败: {}", e))?;
 
@@ -637,16 +777,170 @@ fn mirror_supports_path(base: &str, rel_unix: &str) -> bool {
     true
 }
 
+fn read_cached_pack_ref(cache_dir: &Path) -> String {
+    if let Ok(slot) = resolved_ref_slot().lock() {
+        if let Some(ref existing) = *slot {
+            if is_valid_git_sha(existing) {
+                return existing.clone();
+            }
+        }
+    }
+    if let Ok(raw) = fs::read_to_string(cache_dir.join(PACK_REF_FILE_NAME)) {
+        let trimmed = raw.trim();
+        if is_valid_git_sha(trimmed) {
+            let normalized = trimmed.to_ascii_lowercase();
+            if let Ok(mut slot) = resolved_ref_slot().lock() {
+                *slot = Some(normalized.clone());
+            }
+            return normalized;
+        }
+    }
+    "main".to_string()
+}
+
+/// Races lightweight Git smart-HTTP `info/refs` (via domestic proxies + direct/system) and GitHub
+/// commit SHA API to pin jsDelivr mirrors to the exact latest commit on `main`, bypassing jsDelivr's
+/// 12–24h branch cache. Falls back cleanly to `"main"` within ~3s if unreachable.
+async fn resolve_latest_upstream_ref(
+    direct_client: &reqwest::Client,
+    system_client: &reqwest::Client,
+    direct_only: bool,
+) -> String {
+    let mut set: JoinSet<Option<String>> = JoinSet::new();
+
+    // 1. Domestic proxy + direct Git smart-HTTP info/refs (no GitHub REST API rate limit)
+    for &prefix in COMMIT_PROBE_PROXY_PREFIXES {
+        let url = format!("{}{}", prefix, UPSTREAM_GIT_REFS_URL);
+        let c = direct_client.clone();
+        set.spawn(async move {
+            let resp = tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                c.get(&url).send(),
+            )
+            .await
+            .ok()?
+            .ok()?;
+            if !resp.status().is_success() {
+                return None;
+            }
+            let text = resp.text().await.ok()?;
+            parse_git_main_sha(&text)
+        });
+    }
+
+    {
+        let c = direct_client.clone();
+        set.spawn(async move {
+            let resp = tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                c.get(UPSTREAM_GIT_REFS_URL).send(),
+            )
+            .await
+            .ok()?
+            .ok()?;
+            if !resp.status().is_success() {
+                return None;
+            }
+            let text = resp.text().await.ok()?;
+            parse_git_main_sha(&text)
+        });
+    }
+
+    {
+        let c = direct_client.clone();
+        set.spawn(async move {
+            let resp = tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                c.get(UPSTREAM_GITHUB_API_COMMIT_URL)
+                    .header("Accept", "application/vnd.github.sha")
+                    .send(),
+            )
+            .await
+            .ok()?
+            .ok()?;
+            if !resp.status().is_success() {
+                return None;
+            }
+            let text = resp.text().await.ok()?;
+            parse_github_commit_sha(&text)
+        });
+    }
+
+    if !direct_only {
+        let c_git = system_client.clone();
+        set.spawn(async move {
+            let resp = tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                c_git.get(UPSTREAM_GIT_REFS_URL).send(),
+            )
+            .await
+            .ok()?
+            .ok()?;
+            if !resp.status().is_success() {
+                return None;
+            }
+            let text = resp.text().await.ok()?;
+            parse_git_main_sha(&text)
+        });
+
+        let c_api = system_client.clone();
+        set.spawn(async move {
+            let resp = tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                c_api
+                    .get(UPSTREAM_GITHUB_API_COMMIT_URL)
+                    .header("Accept", "application/vnd.github.sha")
+                    .send(),
+            )
+            .await
+            .ok()?
+            .ok()?;
+            if !resp.status().is_success() {
+                return None;
+            }
+            let text = resp.text().await.ok()?;
+            parse_github_commit_sha(&text)
+        });
+    }
+
+    while let Some(res) = set.join_next().await {
+        if let Ok(Some(sha)) = res {
+            set.abort_all();
+            if let Ok(mut slot) = resolved_ref_slot().lock() {
+                *slot = Some(sha.clone());
+            }
+            return sha;
+        }
+    }
+
+    "main".to_string()
+}
+
+/// Races lightweight Git smart-HTTP `info/refs` (via domestic proxies + direct/system) and GitHub
+/// commit SHA API to fetch the exact latest 40-char commit SHA on upstream `main`.
+pub async fn check_latest_upstream_sha(direct_only: bool) -> Result<String, String> {
+    let (direct_client, system_client) = build_dual_clients(8)?;
+    let resolved =
+        resolve_latest_upstream_ref(&direct_client, &system_client, direct_only).await;
+    if is_valid_git_sha(&resolved) {
+        Ok(resolved)
+    } else {
+        Err("无法获取上游最新地图版本（请检查网络后重试）".to_string())
+    }
+}
+
 /// Races domestic-friendly direct connections alongside system-proxy connections on `indoor-data.js`
 /// to pick the fastest reachable mirror in the user's actual network environment.
 async fn probe_fastest_endpoint(
     direct_client: &reqwest::Client,
     system_client: &reqwest::Client,
+    git_ref: &str,
     direct_only: bool,
 ) -> Option<(PreferredEndpoint, Vec<u8>)> {
     let mut set = JoinSet::new();
     for (idx, &base) in CDN_MIRROR_BASES.iter().enumerate() {
-        let url = format!("{}indoor-data.js", base);
+        let resolved_base = mirror_base_for_ref(base, git_ref);
+        let url = format!("{}indoor-data.js", resolved_base);
         let c_direct = direct_client.clone();
         let u_direct = url.clone();
         set.spawn(async move {
@@ -721,6 +1015,7 @@ async fn fetch_from_mirrors(
     direct_client: &reqwest::Client,
     system_client: &reqwest::Client,
     rel_unix: &str,
+    git_ref: &str,
     preferred: Option<PreferredEndpoint>,
     direct_only: bool,
 ) -> Result<Vec<u8>, String> {
@@ -761,7 +1056,7 @@ async fn fetch_from_mirrors(
 
     let mut last_err = String::new();
     for ep in candidates {
-        let base = CDN_MIRROR_BASES[ep.mirror_idx];
+        let base = mirror_base_for_ref(CDN_MIRROR_BASES[ep.mirror_idx], git_ref);
         let url = format!("{}{}", base, encoded);
         let client = if ep.use_direct {
             direct_client
@@ -793,21 +1088,36 @@ fn write_file_atomic(target: &Path, bytes: &[u8]) -> Result<(), String> {
     let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = target.with_extension(format!("download_tmp_{}", seq));
     fs::write(&tmp, bytes).map_err(|e| format!("写入缓存文件失败: {}", e))?;
-    if let Err(e) = fs::rename(&tmp, target) {
+    if let Err(rename_err) = fs::rename(&tmp, target) {
         let _ = fs::remove_file(&tmp);
-        if target.is_file() {
-            return Ok(());
-        }
-        return Err(format!("提交缓存文件失败: {}", e));
+        fs::write(target, bytes)
+            .map_err(|write_err| format!("提交缓存文件失败: {} / {}", rename_err, write_err))?;
     }
     Ok(())
 }
 
+/// Writes `bytes` to `target` only when missing or content changed; returns `Ok(true)` if updated.
+fn write_file_if_changed(target: &Path, bytes: &[u8]) -> Result<bool, String> {
+    if let Ok(existing) = fs::read(target) {
+        if existing == bytes {
+            return Ok(false);
+        }
+    }
+    write_file_atomic(target, bytes)?;
+    Ok(true)
+}
+
+fn is_map_image_rel_path(rel_unix: &str) -> bool {
+    let clean = rel_unix.trim_start_matches("./").trim_start_matches('/');
+    clean.eq_ignore_ascii_case("assets/map.webp") || clean.starts_with("assets/floors/")
+}
+
 async fn download_core_pack_internal<F>(
     cache_dir: &Path,
+    preferred_ref: Option<&str>,
     direct_only: bool,
     mut on_progress: F,
-) -> Result<PackData, String>
+) -> Result<PackSyncOutcome, String>
 where
     F: FnMut(DownloadProgress),
 {
@@ -827,28 +1137,54 @@ where
         current: 0,
         total: 12,
         file: "indoor-data.js".to_string(),
-        stage: "测速选择最快国内镜像".to_string(),
+        stage: "获取最新版本并测速国内镜像".to_string(),
     });
 
-    let (preferred, indoor_bytes) =
-        if let Some((ep, bytes)) =
-            probe_fastest_endpoint(&direct_client, &system_client, direct_only).await
-        {
-            (Some(ep), bytes)
-        } else {
-            let bytes = fetch_from_mirrors(
-                &direct_client,
-                &system_client,
-                "indoor-data.js",
-                None,
-                direct_only,
-            )
-            .await?;
-            let pref = preferred_slot().lock().ok().and_then(|g| *g);
-            (pref, bytes)
-        };
+    let mut active_ref = match preferred_ref {
+        Some(r) if is_valid_git_sha(r) => r.trim().to_ascii_lowercase(),
+        _ => resolve_latest_upstream_ref(&direct_client, &system_client, direct_only).await,
+    };
 
-    write_file_atomic(&cache_dir.join("indoor-data.js"), &indoor_bytes)?;
+    let (preferred, indoor_bytes) = if let Some((ep, bytes)) =
+        probe_fastest_endpoint(&direct_client, &system_client, &active_ref, direct_only).await
+    {
+        (Some(ep), bytes)
+    } else {
+        match fetch_from_mirrors(
+            &direct_client,
+            &system_client,
+            "indoor-data.js",
+            &active_ref,
+            None,
+            direct_only,
+        )
+        .await
+        {
+            Ok(bytes) => {
+                let pref = preferred_slot().lock().ok().and_then(|g| *g);
+                (pref, bytes)
+            }
+            Err(_) if active_ref != "main" => {
+                active_ref = "main".to_string();
+                let bytes = fetch_from_mirrors(
+                    &direct_client,
+                    &system_client,
+                    "indoor-data.js",
+                    &active_ref,
+                    None,
+                    direct_only,
+                )
+                .await?;
+                let pref = preferred_slot().lock().ok().and_then(|g| *g);
+                (pref, bytes)
+            }
+            Err(e) => return Err(e),
+        }
+    };
+
+    let mut any_file_changed =
+        write_file_if_changed(&cache_dir.join("indoor-data.js"), &indoor_bytes)?;
+    let mut map_images_changed = false;
 
     if let Ok(ind_str) = std::str::from_utf8(&indoor_bytes) {
         if let Ok(ind_json) = extract_js_assigned_json(ind_str, "window.INDOOR") {
@@ -886,23 +1222,37 @@ where
     let spawn_one = |set: &mut JoinSet<Result<(String, Vec<u8>), String>>,
                      rel: String,
                      dc: reqwest::Client,
-                     sc: reqwest::Client| {
+                     sc: reqwest::Client,
+                     git_ref: String| {
         set.spawn(async move {
-            let bytes = fetch_from_mirrors(&dc, &sc, &rel, preferred, direct_only).await?;
+            let bytes =
+                fetch_from_mirrors(&dc, &sc, &rel, &git_ref, preferred, direct_only).await?;
             Ok((rel, bytes))
         });
     };
 
     for _ in 0..4 {
         if let Some(rel) = queue.next() {
-            spawn_one(&mut in_flight, rel, direct_client.clone(), system_client.clone());
+            spawn_one(
+                &mut in_flight,
+                rel,
+                direct_client.clone(),
+                system_client.clone(),
+                active_ref.clone(),
+            );
         }
     }
 
     while let Some(joined) = in_flight.join_next().await {
         let (rel, bytes) = joined.map_err(|e| format!("下载并发任务异常: {}", e))??;
         let safe = sanitize_rel_path(&rel)?;
-        write_file_atomic(&cache_dir.join(safe), &bytes)?;
+        let changed = write_file_if_changed(&cache_dir.join(safe), &bytes)?;
+        if changed {
+            any_file_changed = true;
+            if is_map_image_rel_path(&rel) {
+                map_images_changed = true;
+            }
+        }
         completed += 1;
         on_progress(DownloadProgress {
             current: completed,
@@ -916,6 +1266,7 @@ where
                 next_rel,
                 direct_client.clone(),
                 system_client.clone(),
+                active_ref.clone(),
             );
         }
     }
@@ -927,14 +1278,41 @@ where
         stage: "正在整理点位与城区坐标".to_string(),
     });
 
-    parse_pack_from_dir(cache_dir)
+    let pack = parse_pack_from_dir(cache_dir)?;
+
+    // Persist `.pack_ref` only after every core file downloaded & parsed cleanly
+    if is_valid_git_sha(&active_ref) {
+        let _ = write_file_atomic(&cache_dir.join(PACK_REF_FILE_NAME), active_ref.as_bytes());
+        if let Ok(mut slot) = resolved_ref_slot().lock() {
+            *slot = Some(active_ref.clone());
+        }
+    }
+
+    Ok(PackSyncOutcome {
+        pack,
+        installed_ref: active_ref,
+        any_file_changed,
+        map_images_changed,
+    })
+}
+
+pub async fn download_core_pack_for_ref<F>(
+    cache_dir: &Path,
+    target_ref: Option<&str>,
+    on_progress: F,
+) -> Result<PackSyncOutcome, String>
+where
+    F: FnMut(DownloadProgress),
+{
+    download_core_pack_internal(cache_dir, target_ref, false, on_progress).await
 }
 
 pub async fn download_core_pack<F>(cache_dir: &Path, on_progress: F) -> Result<PackData, String>
 where
     F: FnMut(DownloadProgress),
 {
-    download_core_pack_internal(cache_dir, false, on_progress).await
+    let outcome = download_core_pack_internal(cache_dir, None, false, on_progress).await?;
+    Ok(outcome.pack)
 }
 
 /// Forces `no_proxy()` direct connection to domestic CDN mirrors (used by integration tests).
@@ -945,7 +1323,8 @@ pub async fn download_core_pack_direct_no_proxy<F>(
 where
     F: FnMut(DownloadProgress),
 {
-    download_core_pack_internal(cache_dir, true, on_progress).await
+    let outcome = download_core_pack_internal(cache_dir, None, true, on_progress).await?;
+    Ok(outcome.pack)
 }
 
 /// Fast synchronous disk lookup for `sppack://` assets so cached base maps, floor maps, and
@@ -993,8 +1372,31 @@ pub async fn resolve_or_fetch_pack_asset(
     let rel_unix = safe_rel.to_string_lossy().replace('\\', "/");
     let (direct_client, system_client) = shared_asset_clients()?;
     let preferred = preferred_slot().lock().ok().and_then(|g| *g);
-    let bytes = fetch_from_mirrors(&direct_client, &system_client, &rel_unix, preferred, false)
-        .await?;
+    let git_ref = read_cached_pack_ref(cache_dir);
+    let bytes = match fetch_from_mirrors(
+        &direct_client,
+        &system_client,
+        &rel_unix,
+        &git_ref,
+        preferred,
+        false,
+    )
+    .await
+    {
+        Ok(b) => b,
+        Err(_) if git_ref != "main" => {
+            fetch_from_mirrors(
+                &direct_client,
+                &system_client,
+                &rel_unix,
+                "main",
+                preferred,
+                false,
+            )
+            .await?
+        }
+        Err(e) => return Err(e),
+    };
     let _ = write_file_atomic(&cache_candidate, &bytes);
     Ok((bytes, mime))
 }
@@ -1068,7 +1470,13 @@ const DEFAULT_REGIONS = [{"id":"r1","name":"临河区","points":[[0,0],[0,4000],
     }
 
     #[test]
-    fn mirror_svg_guard_skips_jsdelivr() {
+    fn mirror_list_excludes_pages_dev_and_guards_svg_and_ref_pinning() {
+        assert!(
+            CDN_MIRROR_BASES
+                .iter()
+                .all(|base| !base.contains("pages.dev")),
+            "CDN_MIRROR_BASES must not target personal pages.dev hosting"
+        );
         assert!(!mirror_supports_path(
             "https://gcore.jsdelivr.net/gh/Mercynuonuo/gucia-library-map@main/",
             "assets/icons/chest_gold.svg"
@@ -1078,8 +1486,68 @@ const DEFAULT_REGIONS = [{"id":"r1","name":"临河区","points":[[0,0],[0,4000],
             "assets/map.webp"
         ));
         assert!(mirror_supports_path(
-            "https://gucia-library.pages.dev/",
+            "https://raw.githubusercontent.com/Mercynuonuo/gucia-library-map/main/",
             "assets/icons/chest_gold.svg"
         ));
+
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        assert_eq!(
+            mirror_base_for_ref(
+                "https://gcore.jsdelivr.net/gh/Mercynuonuo/gucia-library-map@main/",
+                sha
+            ),
+            format!("https://gcore.jsdelivr.net/gh/Mercynuonuo/gucia-library-map@{}/", sha)
+        );
+        assert_eq!(
+            mirror_base_for_ref(
+                "https://raw.githubusercontent.com/Mercynuonuo/gucia-library-map/main/",
+                sha
+            ),
+            format!("https://raw.githubusercontent.com/Mercynuonuo/gucia-library-map/{}/", sha)
+        );
+        assert_eq!(
+            mirror_base_for_ref(
+                "https://gcore.jsdelivr.net/gh/Mercynuonuo/gucia-library-map@main/",
+                "main"
+            ),
+            "https://gcore.jsdelivr.net/gh/Mercynuonuo/gucia-library-map@main/"
+        );
+
+        let pkt_refs = format!(
+            "001e# service=git-upload-pack\n00000155{sha} HEAD\0multi_ack\n003d{sha} refs/heads/main\n0000"
+        );
+        assert_eq!(parse_git_main_sha(&pkt_refs).as_deref(), Some(sha));
+        assert_eq!(parse_github_commit_sha(&format!("{}\n", sha.to_uppercase())).as_deref(), Some(sha));
+        assert_eq!(
+            parse_github_commit_sha(&format!(r#"{{"sha":"{}"}}"#, sha)).as_deref(),
+            Some(sha)
+        );
+        assert_eq!(short_ref_label(sha), "0123456");
+        assert!(is_map_image_rel_path("assets/map.webp"));
+        assert!(is_map_image_rel_path("assets/floors/floor_11601.webp"));
+        assert!(!is_map_image_rel_path("data.js"));
+    }
+
+    #[test]
+    fn write_file_if_changed_and_pack_ref_persistence_work() {
+        let dir = std::env::temp_dir().join(format!(
+            "sp_pack_loader_change_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let target = dir.join("data.js");
+        assert!(write_file_if_changed(&target, b"v1").unwrap());
+        assert!(!write_file_if_changed(&target, b"v1").unwrap());
+        assert!(write_file_if_changed(&target, b"v2").unwrap());
+        assert_eq!(fs::read(&target).unwrap(), b"v2");
+
+        assert!(read_installed_pack_ref(&dir).is_none());
+        let sha = "abcdef0123456789abcdef0123456789abcdef01";
+        write_file_atomic(&dir.join(PACK_REF_FILE_NAME), sha.as_bytes()).unwrap();
+        assert_eq!(read_installed_pack_ref(&dir).as_deref(), Some(sha));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -1,4 +1,8 @@
+use crate::storage::MinimapRoiCalibration;
+use crate::wgc_capture::{self, MonitorHdrInfo};
 use image::{GrayImage, RgbaImage};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ScreenRect {
@@ -54,16 +58,45 @@ pub enum MinimapCaptureGate {
     OccludedOther(Option<ScreenRect>),
 }
 
-/// Computes the exact top-left circular minimap capture box and nominal circle geometry
-/// from a game client rectangle (empirically calibrated on 16:9 Silver Palace HUD:
-/// cx = 0.1769 * ui_h, cy = 0.1316 * ui_h, r_inner = 0.0711 * ui_h).
-pub fn compute_minimap_roi_spec(client: ScreenRect) -> MinimapRoiSpec {
-    let cw = client.w.max(1);
-    let ch = client.h.max(1);
-    let ui_h = (ch as f32).min(cw as f32 * (9.0 / 16.0)).max(240.0);
+/// Computes the default normalized minimap calibration derived from the 16:9 Silver Palace HUD.
+pub fn compute_default_roi_calibration(client: ScreenRect) -> MinimapRoiCalibration {
+    let cw = client.w.max(1) as f32;
+    let ch = client.h.max(1) as f32;
+    let ui_h = ch.min(cw * (9.0 / 16.0)).max(240.0);
     let r_inner = (0.0711 * ui_h).max(18.0);
     let cx_client = 0.1769 * ui_h;
     let cy_client = 0.1316 * ui_h;
+    let min_dim = cw.min(ch).max(1.0);
+    MinimapRoiCalibration {
+        cx_ratio: cx_client / cw,
+        cy_ratio: cy_client / ch,
+        r_ratio: r_inner / min_dim,
+        manual: false,
+        ref_resolution: format!("{}x{}", client.w, client.h),
+    }
+}
+
+/// Computes the exact top-left circular minimap capture box and nominal circle geometry
+/// from a game client rectangle, applying an optional normalized calibration override.
+pub fn compute_minimap_roi_spec_with_calibration(
+    client: ScreenRect,
+    cal: Option<&MinimapRoiCalibration>,
+) -> MinimapRoiSpec {
+    let cw = client.w.max(1);
+    let ch = client.h.max(1);
+    let (cx_client, cy_client, r_inner) = if let Some(c) = cal.filter(|c| c.is_valid()) {
+        let s = c.sanitized();
+        let min_dim = (cw.min(ch) as f32).max(240.0);
+        (
+            (s.cx_ratio * cw as f32).clamp(20.0, (cw as f32 - 20.0).max(20.0)),
+            (s.cy_ratio * ch as f32).clamp(20.0, (ch as f32 - 20.0).max(20.0)),
+            (s.r_ratio * min_dim).max(18.0),
+        )
+    } else {
+        let ui_h = (ch as f32).min(cw as f32 * (9.0 / 16.0)).max(240.0);
+        let r = (0.0711 * ui_h).max(18.0);
+        (0.1769 * ui_h, 0.1316 * ui_h, r)
+    };
 
     let min_side = if cw >= 220 && ch >= 220 { 200u32 } else { 96u32 };
     let half_box = (r_inner * 1.44).ceil().max(min_side as f32 * 0.5);
@@ -96,6 +129,242 @@ pub fn compute_minimap_roi_spec(client: ScreenRect) -> MinimapRoiSpec {
         nominal_cy_local: cy_client - y0 as f32,
         nominal_r_inner: r_inner,
     }
+}
+
+/// Computes the default top-left circular minimap capture box and nominal circle geometry
+/// from a game client rectangle (empirically calibrated on 16:9 Silver Palace HUD:
+/// cx = 0.1769 * ui_h, cy = 0.1316 * ui_h, r_inner = 0.0711 * ui_h).
+pub fn compute_minimap_roi_spec(client: ScreenRect) -> MinimapRoiSpec {
+    compute_minimap_roi_spec_with_calibration(client, None)
+}
+
+/// Computes a wide top-left region of the game client covering standard 16:9, 16:10, 4:3,
+/// and 21:9/32:9 pillarboxed safe-zone minimap positions for auto-detection and calibration preview.
+pub fn compute_wide_minimap_search_rect(client: ScreenRect) -> ScreenRect {
+    let cw = client.w.max(1);
+    let ch = client.h.max(1);
+    let wide_w = ((cw as f32 * 0.44).max(ch as f32 * 0.72).max(420.0)).round() as u32;
+    let wide_h = ((ch as f32 * 0.44).max(360.0)).round() as u32;
+    ScreenRect {
+        x: client.x,
+        y: client.y,
+        w: wide_w.min(cw).max(1),
+        h: wide_h.min(ch).max(1),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EffectiveCaptureBackend {
+    Gdi,
+    WgcSdr,
+    WgcHdr,
+}
+
+impl EffectiveCaptureBackend {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Gdi => "gdi",
+            Self::WgcSdr => "wgc_sdr",
+            Self::WgcHdr => "wgc_hdr",
+        }
+    }
+
+    pub fn is_wgc(self) -> bool {
+        matches!(self, Self::WgcSdr | Self::WgcHdr)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ResolvedCaptureDecision {
+    pub backend: EffectiveCaptureBackend,
+    pub hdr_info: MonitorHdrInfo,
+    pub fallback_reason: Option<String>,
+}
+
+struct CachedHdrEntry {
+    rect: ScreenRect,
+    info: MonitorHdrInfo,
+    fetched_at: Instant,
+}
+
+static HDR_CACHE: Mutex<Option<CachedHdrEntry>> = Mutex::new(None);
+
+/// Cached per-monitor HDR query (refreshed every 2.5s to keep 8 Hz tracking overhead near zero).
+pub fn cached_monitor_hdr_info(rect: ScreenRect) -> MonitorHdrInfo {
+    if let Ok(guard) = HDR_CACHE.lock() {
+        if let Some(ref e) = *guard {
+            if e.rect == rect && e.fetched_at.elapsed() < Duration::from_millis(2500) {
+                return e.info;
+            }
+        }
+    }
+    let info = wgc_capture::detect_monitor_hdr_info(rect);
+    if let Ok(mut guard) = HDR_CACHE.lock() {
+        *guard = Some(CachedHdrEntry {
+            rect,
+            info,
+            fetched_at: Instant::now(),
+        });
+    }
+    info
+}
+
+/// Resolves which capture backend to use given user preference (`auto | gdi | wgc`),
+/// monitor HDR state, OS WGC support, and whether GDI previously produced abnormal frames.
+pub fn resolve_capture_decision(
+    mode: &str,
+    target_rect: ScreenRect,
+    gdi_anomaly_fallback: bool,
+) -> ResolvedCaptureDecision {
+    let hdr_info = cached_monitor_hdr_info(target_rect);
+    let caps = wgc_capture::query_wgc_capabilities();
+    let mode_norm = mode.trim().to_ascii_lowercase();
+
+    match mode_norm.as_str() {
+        "gdi" => ResolvedCaptureDecision {
+            backend: EffectiveCaptureBackend::Gdi,
+            hdr_info,
+            fallback_reason: None,
+        },
+        "wgc" => {
+            if caps.supported {
+                ResolvedCaptureDecision {
+                    backend: if hdr_info.hdr_enabled {
+                        EffectiveCaptureBackend::WgcHdr
+                    } else {
+                        EffectiveCaptureBackend::WgcSdr
+                    },
+                    hdr_info,
+                    fallback_reason: None,
+                }
+            } else {
+                ResolvedCaptureDecision {
+                    backend: EffectiveCaptureBackend::Gdi,
+                    hdr_info,
+                    fallback_reason: Some("当前系统不支持 WGC，已回退 GDI".to_string()),
+                }
+            }
+        }
+        _ => {
+            // Automatic mode: stay on zero-latency GDI for SDR, auto-switch to WGC on HDR or GDI failure
+            if hdr_info.hdr_enabled && caps.supported {
+                ResolvedCaptureDecision {
+                    backend: EffectiveCaptureBackend::WgcHdr,
+                    hdr_info,
+                    fallback_reason: Some(format!(
+                        "检测到显示器已开启 HDR（SDR 亮度 {} nits），已自动切换 WGC 色调映射",
+                        hdr_info.sdr_white_nits
+                    )),
+                }
+            } else if gdi_anomaly_fallback && caps.supported {
+                ResolvedCaptureDecision {
+                    backend: EffectiveCaptureBackend::WgcSdr,
+                    hdr_info,
+                    fallback_reason: Some("检测到 GDI 抓帧异常（全黑/过曝），已自动切换 WGC".to_string()),
+                }
+            } else {
+                ResolvedCaptureDecision {
+                    backend: EffectiveCaptureBackend::Gdi,
+                    hdr_info,
+                    fallback_reason: None,
+                }
+            }
+        }
+    }
+}
+
+/// Fast 16×16 sampled check for degenerate flat-black or blown-out white frames from GDI under HDR/exclusive surfaces.
+pub fn is_abnormal_flat_rgba(img: &RgbaImage) -> bool {
+    let w = img.width();
+    let h = img.height();
+    if w < 16 || h < 16 {
+        return true;
+    }
+    let raw = img.as_raw();
+    let stride = w as usize * 4;
+    let mut min_l = 255u32;
+    let mut max_l = 0u32;
+    for sy in 0..16 {
+        let y = (sy * (h as usize - 1)) / 15;
+        let row = y * stride;
+        for sx in 0..16 {
+            let x = (sx * (w as usize - 1)) / 15;
+            let off = row + x * 4;
+            let l = (77 * raw[off] as u32 + 150 * raw[off + 1] as u32 + 29 * raw[off + 2] as u32) >> 8;
+            min_l = min_l.min(l);
+            max_l = max_l.max(l);
+        }
+    }
+    max_l <= 6 || min_l >= 250
+}
+
+/// Unified rectangle capture honoring the resolved GDI/WGC backend.
+/// When `allow_gdi_fallback` is `false` (e.g. our own companion window is visible over the target),
+/// a WGC failure returns `Err` instead of silently screenshotting our own window via GDI.
+pub fn capture_game_rect_rgba_unified_opts(
+    hwnd: Option<isize>,
+    rect: ScreenRect,
+    decision: &ResolvedCaptureDecision,
+    reuse: &mut Option<RgbaImage>,
+    allow_gdi_fallback: bool,
+) -> Result<(EffectiveCaptureBackend, Option<String>), String> {
+    if decision.backend.is_wgc() {
+        if let Some(h) = hwnd.filter(|&v| v != 0) {
+            match wgc_capture::capture_window_screen_rect_rgba_reuse(
+                h,
+                rect,
+                decision.hdr_info,
+                reuse,
+            ) {
+                Ok(meta) => {
+                    let eff = if meta.hdr_tonemapped {
+                        EffectiveCaptureBackend::WgcHdr
+                    } else {
+                        EffectiveCaptureBackend::WgcSdr
+                    };
+                    return Ok((eff, decision.fallback_reason.clone()));
+                }
+                Err(wgc_err) => {
+                    if !allow_gdi_fallback {
+                        return Err(format!("WGC 捕获失败（{}）", wgc_err));
+                    }
+                    capture_rect_rgba_reuse(rect, reuse)?;
+                    return Ok((
+                        EffectiveCaptureBackend::Gdi,
+                        Some(format!("WGC 临时回退 GDI（{}）", wgc_err)),
+                    ));
+                }
+            }
+        }
+    } else {
+        wgc_capture::release_wgc_session();
+    }
+
+    capture_rect_rgba_reuse(rect, reuse)?;
+    Ok((EffectiveCaptureBackend::Gdi, decision.fallback_reason.clone()))
+}
+
+/// Unified rectangle capture honoring the resolved GDI/WGC backend.
+/// Falls back cleanly to GDI if WGC fails transiently for a given HWND.
+pub fn capture_game_rect_rgba_unified(
+    hwnd: Option<isize>,
+    rect: ScreenRect,
+    decision: &ResolvedCaptureDecision,
+    reuse: &mut Option<RgbaImage>,
+) -> Result<(EffectiveCaptureBackend, Option<String>), String> {
+    capture_game_rect_rgba_unified_opts(hwnd, rect, decision, reuse, true)
+}
+
+/// Rich game-window inspection record used by both the live tracking loop and diagnostics.
+#[derive(Debug, Clone)]
+pub struct DetectedGameWindow {
+    pub hwnd: isize,
+    pub title: String,
+    pub client_rect: ScreenRect,
+    pub is_iconic: bool,
+    pub occluded_by_self: bool,
+    pub occluded_by_other: bool,
+    pub is_fallback_fg: bool,
 }
 
 /// Computes the top-left minimap ROI rectangle from a game client rectangle.
@@ -402,6 +671,7 @@ fn is_self_title(title: &str) -> bool {
     title.contains("寻迹图鉴")
         || title.contains("地图悬浮助手")
         || title.contains("寻迹浮球")
+        || title.contains("寻迹感应")
         || title.contains("地图浮球")
         || title.contains("SilverPalaceMapCompanion")
 }
@@ -518,6 +788,250 @@ fn get_client_screen_rect(hwnd: windows_sys::Win32::Foundation::HWND) -> Option<
     }
 }
 
+/// Locates the topmost visible game window along with exact Z-order occlusion flags
+/// against the calibrated minimap core circle (zero process handles).
+#[cfg(windows)]
+pub fn inspect_game_window(
+    own_main_covering_rect: Option<ScreenRect>,
+    cal_lookup: impl Fn(u32, u32) -> Option<MinimapRoiCalibration>,
+) -> Option<DetectedGameWindow> {
+    use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, RECT};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetClassNameW, GetForegroundWindow, GetLayeredWindowAttributes,
+        GetWindowLongPtrW, GetWindowRect, GetWindowTextW, IsIconic, IsWindowVisible, GWL_EXSTYLE,
+        LWA_ALPHA, WS_EX_LAYERED, WS_EX_TRANSPARENT,
+    };
+
+    struct ZOrderWindow {
+        hwnd: HWND,
+        title: String,
+        rect: ScreenRect,
+        is_game: bool,
+        is_iconic: bool,
+        occludes: bool,
+    }
+
+    struct EnumCtx {
+        windows: Vec<ZOrderWindow>,
+    }
+
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = &mut *(lparam as *mut EnumCtx);
+
+        let visible = IsWindowVisible(hwnd) != 0;
+        let iconic = IsIconic(hwnd) != 0;
+        // Skip hidden background/helper windows (note: minimized real windows remain IsWindowVisible != 0).
+        if !visible && !iconic {
+            return 1;
+        }
+
+        let mut title_buf = [0u16; 256];
+        let tlen = GetWindowTextW(hwnd, title_buf.as_mut_ptr(), title_buf.len() as i32);
+        let title = if tlen > 0 {
+            String::from_utf16_lossy(&title_buf[..tlen as usize])
+        } else {
+            String::new()
+        };
+
+        let is_game = !title.is_empty() && is_game_title(&title);
+
+        if is_game {
+            if !iconic && is_window_cloaked(hwnd) {
+                return 1;
+            }
+            let mut wr: RECT = std::mem::zeroed();
+            let rect = if GetWindowRect(hwnd, &mut wr) != 0 {
+                ScreenRect {
+                    x: wr.left,
+                    y: wr.top,
+                    w: (wr.right - wr.left).max(0) as u32,
+                    h: (wr.bottom - wr.top).max(0) as u32,
+                }
+            } else {
+                ScreenRect { x: 0, y: 0, w: 0, h: 0 }
+            };
+            // Skip invisible/zero-area UE helper windows that happen to carry the game title
+            if !iconic && (rect.w < 320 || rect.h < 200) {
+                return 1;
+            }
+            ctx.windows.push(ZOrderWindow {
+                hwnd,
+                title,
+                rect,
+                is_game: true,
+                is_iconic: iconic,
+                occludes: false,
+            });
+            return 0;
+        }
+
+        if iconic || is_window_cloaked(hwnd) {
+            return 1;
+        }
+
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        if (ex & (WS_EX_TRANSPARENT as isize)) != 0 {
+            return 1;
+        }
+        if (ex & (WS_EX_LAYERED as isize)) != 0 {
+            let mut alpha: u8 = 255;
+            let mut flags: u32 = 0;
+            if GetLayeredWindowAttributes(hwnd, std::ptr::null_mut(), &mut alpha, &mut flags) != 0
+                && (flags & LWA_ALPHA) != 0
+                && alpha < 24
+            {
+                return 1;
+            }
+        }
+
+        let mut cls_buf = [0u16; 128];
+        let clen = GetClassNameW(hwnd, cls_buf.as_mut_ptr(), cls_buf.len() as i32);
+        if clen > 0 {
+            let cls = String::from_utf16_lossy(&cls_buf[..clen as usize]);
+            if is_ignored_helper_class(&cls) {
+                return 1;
+            }
+        }
+
+        let mut wr: RECT = std::mem::zeroed();
+        if GetWindowRect(hwnd, &mut wr) == 0 {
+            return 1;
+        }
+        let w = (wr.right - wr.left).max(0) as u32;
+        let h = (wr.bottom - wr.top).max(0) as u32;
+        if w < 16 || h < 16 {
+            return 1;
+        }
+
+        ctx.windows.push(ZOrderWindow {
+            hwnd,
+            title,
+            rect: ScreenRect { x: wr.left, y: wr.top, w, h },
+            is_game: false,
+            is_iconic: false,
+            occludes: true,
+        });
+        1
+    }
+
+    let mut ctx = EnumCtx {
+        windows: Vec::with_capacity(48),
+    };
+    unsafe {
+        EnumWindows(Some(enum_proc), &mut ctx as *mut EnumCtx as LPARAM);
+    }
+
+    if let Some(game_entry) = ctx.windows.iter().find(|w| w.is_game) {
+        let client_rect = get_client_screen_rect(game_entry.hwnd).unwrap_or(game_entry.rect);
+        if game_entry.is_iconic || client_rect.w < 640 || client_rect.h < 360 {
+            return Some(DetectedGameWindow {
+                hwnd: game_entry.hwnd as isize,
+                title: game_entry.title.clone(),
+                client_rect,
+                is_iconic: true,
+                occluded_by_self: false,
+                occluded_by_other: true,
+                is_fallback_fg: false,
+            });
+        }
+        let cal = cal_lookup(client_rect.w, client_rect.h);
+        let core_box = compute_minimap_roi_spec_with_calibration(client_rect, cal.as_ref())
+            .core_screen_rect();
+        let occluded_by_self = own_main_covering_rect
+            .map(|r| r.intersects(&core_box))
+            .unwrap_or(false);
+        let mut occluded_by_other = false;
+        let fg = unsafe { GetForegroundWindow() };
+        if fg != game_entry.hwnd {
+            for above in &ctx.windows {
+                if above.is_game {
+                    break;
+                }
+                if is_self_title(&above.title) {
+                    continue;
+                }
+                if above.occludes && above.rect.intersects(&core_box) {
+                    if let Some(own_r) = own_main_covering_rect {
+                        if above.rect == own_r {
+                            continue;
+                        }
+                    }
+                    occluded_by_other = true;
+                    break;
+                }
+            }
+        }
+        return Some(DetectedGameWindow {
+            hwnd: game_entry.hwnd as isize,
+            title: game_entry.title.clone(),
+            client_rect,
+            is_iconic: false,
+            occluded_by_self,
+            occluded_by_other,
+            is_fallback_fg: false,
+        });
+    }
+
+    // Fallback: large foreground non-browser window (localized / custom client title)
+    unsafe {
+        let fg = GetForegroundWindow();
+        if !fg.is_null() && IsWindowVisible(fg) != 0 && IsIconic(fg) == 0 {
+            let mut title_buf = [0u16; 256];
+            let len = GetWindowTextW(fg, title_buf.as_mut_ptr(), title_buf.len() as i32);
+            let title = if len > 0 {
+                String::from_utf16_lossy(&title_buf[..len as usize])
+            } else {
+                String::new()
+            };
+            if !is_self_title(&title) {
+                let mut cls_buf = [0u16; 128];
+                let clen = GetClassNameW(fg, cls_buf.as_mut_ptr(), cls_buf.len() as i32);
+                let cls = if clen > 0 {
+                    String::from_utf16_lossy(&cls_buf[..clen as usize])
+                } else {
+                    String::new()
+                };
+                if !is_non_game_fallback_window(&cls, &title) {
+                    if let (Some(client_rect), Ok(desk)) =
+                        (get_client_screen_rect(fg), primary_desktop_rect())
+                    {
+                        if client_rect.w >= (desk.w * 3 / 4) && client_rect.h >= (desk.h * 3 / 4) {
+                            let cal = cal_lookup(client_rect.w, client_rect.h);
+                            let core_box = compute_minimap_roi_spec_with_calibration(
+                                client_rect,
+                                cal.as_ref(),
+                            )
+                            .core_screen_rect();
+                            let occluded_by_self = own_main_covering_rect
+                                .map(|r| r.intersects(&core_box))
+                                .unwrap_or(false);
+                            return Some(DetectedGameWindow {
+                                hwnd: fg as isize,
+                                title,
+                                client_rect,
+                                is_iconic: false,
+                                occluded_by_self,
+                                occluded_by_other: false,
+                                is_fallback_fg: true,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    None
+}
+
+#[cfg(not(windows))]
+pub fn inspect_game_window(
+    _own_main_covering_rect: Option<ScreenRect>,
+    _cal_lookup: impl Fn(u32, u32) -> Option<MinimapRoiCalibration>,
+) -> Option<DetectedGameWindow> {
+    None
+}
+
 /// Inspects the current top-level window Z-order to locate the game client window and verify that
 /// its top-left minimap core circle is NOT occluded by our own companion window or any opaque window.
 /// Transparent click-through overlays (NVIDIA ShadowPlay, Discord, Game Bar, our pill) and cloaked
@@ -549,6 +1063,12 @@ pub fn detect_unoccluded_game_minimap(
     unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
         let ctx = &mut *(lparam as *mut EnumCtx);
 
+        let visible = IsWindowVisible(hwnd) != 0;
+        let iconic = IsIconic(hwnd) != 0;
+        if !visible && !iconic {
+            return 1;
+        }
+
         let mut title_buf = [0u16; 256];
         let tlen = GetWindowTextW(hwnd, title_buf.as_mut_ptr(), title_buf.len() as i32);
         let title = if tlen > 0 {
@@ -558,10 +1078,11 @@ pub fn detect_unoccluded_game_minimap(
         };
 
         let is_game = !title.is_empty() && is_game_title(&title);
-        let visible = IsWindowVisible(hwnd) != 0;
-        let iconic = IsIconic(hwnd) != 0;
 
         if is_game {
+            if !iconic && is_window_cloaked(hwnd) {
+                return 1;
+            }
             let mut wr: RECT = std::mem::zeroed();
             let rect = if GetWindowRect(hwnd, &mut wr) != 0 {
                 ScreenRect {
@@ -578,18 +1099,21 @@ pub fn detect_unoccluded_game_minimap(
                     h: 0,
                 }
             };
+            if !iconic && (rect.w < 320 || rect.h < 200) {
+                return 1;
+            }
             ctx.windows.push(ZOrderWindow {
                 hwnd,
                 rect,
                 is_game: true,
-                is_iconic: iconic || !visible,
+                is_iconic: iconic,
                 occludes: false,
             });
             // Stop enumerating windows below the topmost game window.
             return 0;
         }
 
-        if !visible || iconic || is_window_cloaked(hwnd) {
+        if iconic || is_window_cloaked(hwnd) {
             return 1;
         }
 
@@ -882,6 +1406,12 @@ pub fn detect_game_minimap_roi(
 }
 
 #[cfg(all(test, windows))]
+pub(crate) fn test_gui_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(all(test, windows))]
 mod tests {
     use super::*;
     use std::time::Instant;
@@ -905,6 +1435,7 @@ mod tests {
 
     #[test]
     fn live_desktop_capture_succeeds_with_zero_gdi_handle_leak() {
+        let _gui_guard = test_gui_lock();
         use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetGuiResources};
 
         let first = capture_primary_desktop_gray().expect("primary desktop GDI capture should work");
@@ -942,6 +1473,7 @@ mod tests {
 
     #[test]
     fn local_minimap_roi_capture_is_fast_with_zero_gdi_leak() {
+        let _gui_guard = test_gui_lock();
         use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetGuiResources};
 
         let (roi, _) = detect_game_minimap_roi(None).expect("detect minimap ROI");
@@ -970,6 +1502,49 @@ mod tests {
     }
 
     #[test]
+    fn calibrated_minimap_roi_and_wide_search_support_ultrawide_and_16_10() {
+        use crate::storage::aspect_bucket_key;
+
+        assert_eq!(aspect_bucket_key(1920, 1080), "16:9");
+        assert_eq!(aspect_bucket_key(2560, 1600), "16:10");
+        assert_eq!(aspect_bucket_key(3440, 1440), "21:9");
+        assert_eq!(aspect_bucket_key(3840, 1080), "32:9");
+
+        let client_21_9 = ScreenRect {
+            x: 0,
+            y: 0,
+            w: 3440,
+            h: 1440,
+        };
+        let wide = compute_wide_minimap_search_rect(client_21_9);
+        // Pillarboxed 16:9 safe zone center on 3440x1440 sits near x = 440 + 255 = 695, y = 190
+        assert!(wide.w >= 1400 && wide.h >= 600, "wide={:?}", wide);
+
+        let cal = MinimapRoiCalibration {
+            cx_ratio: 695.0 / 3440.0,
+            cy_ratio: 190.0 / 1440.0,
+            r_ratio: 102.4 / 1440.0,
+            manual: true,
+            ref_resolution: "3440x1440".to_string(),
+        };
+        let spec = compute_minimap_roi_spec_with_calibration(client_21_9, Some(&cal));
+        let abs_cx = spec.capture_rect.x as f32 + spec.nominal_cx_local;
+        let abs_cy = spec.capture_rect.y as f32 + spec.nominal_cy_local;
+        assert!((abs_cx - 695.0).abs() < 1.0);
+        assert!((abs_cy - 190.0).abs() < 1.0);
+        assert!((spec.nominal_r_inner - 102.4).abs() < 1.0);
+
+        // Flat black & flat white frames must trigger GDI anomaly detector
+        let black = RgbaImage::from_pixel(64, 64, image::Rgba([0, 0, 0, 255]));
+        let white = RgbaImage::from_pixel(64, 64, image::Rgba([255, 255, 255, 255]));
+        let mut varied = RgbaImage::from_pixel(64, 64, image::Rgba([40, 45, 50, 255]));
+        varied.put_pixel(32, 32, image::Rgba([220, 200, 140, 255]));
+        assert!(is_abnormal_flat_rgba(&black));
+        assert!(is_abnormal_flat_rgba(&white));
+        assert!(!is_abnormal_flat_rgba(&varied));
+    }
+
+    #[test]
     fn game_title_filter_rejects_launcher_monitor_and_self_windows() {
         assert!(is_game_title("白银之城"));
         assert!(is_game_title("Silver Palace"));
@@ -980,5 +1555,6 @@ mod tests {
         assert!(!is_game_title("SilverPalace Crash Reporter"));
         assert!(!is_game_title("白银之城 · 寻迹图鉴"));
         assert!(!is_game_title("白银之城寻迹浮球"));
+        assert!(!is_game_title("白银之城寻迹感应HUD"));
     }
 }

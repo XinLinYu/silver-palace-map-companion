@@ -6,6 +6,7 @@ import { LogicalSize } from '@tauri-apps/api/dpi';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { DataSetupModal } from './components/DataSetupModal';
 import { DetailPopover } from './components/DetailPopover';
+import { DiagnosticCalibrationModal } from './components/DiagnosticCalibrationModal';
 import { SidebarFilter, type FilterPreset } from './components/SidebarFilter';
 import { TopToolbar } from './components/TopToolbar';
 import {
@@ -20,6 +21,7 @@ import {
   DEFAULT_HIDDEN_REFRESHABLE_ITEMS,
   getVisualSpec,
   packAssetUrl,
+  setPackAssetRevision,
 } from './markerVisuals';
 import {
   buildMarkerSearchIndex,
@@ -31,20 +33,26 @@ import type {
   ActiveMapView,
   AppBootstrapPayload,
   AppConfig,
+  CaptureBackendMode,
   ConfigPatch,
+  DiagnosticPreviewPayload,
   DownloadProgress,
   ElevationFilter,
   ElevationLevel,
   ExpandPreparePayload,
+  HotkeyProbeResult,
   ImportSummary,
   MarkerRecord,
   PackData,
+  PackUpdatedPayload,
+  PackUpdateStatusPayload,
   PillWindowMetrics,
   PlayerPosePayload,
   ProgressSummary,
   ThemeChangedPayload,
   ThemeMode,
   TrackingAvailabilityPayload,
+  TrackingDiagnosticSnapshot,
   UpdateStatusPayload,
   ViewportMatchResult,
   WindowAnimEvent,
@@ -81,6 +89,16 @@ export class SilverPalaceApp {
     pillPosition: null,
     themeMode: 'dark',
     accentPreset: 'cobalt',
+    hudEnabled: true,
+    hudAlwaysShowDualScreen: false,
+    hudRadiusPreset: 'medium',
+    hudMaxItems: 5,
+    hudHotkeyEnabled: true,
+    hudHotkeyModifier: 'Alt',
+    hudBounds: null,
+    elevationFilter: 'all',
+    captureBackend: 'auto',
+    minimapRoiProfiles: {},
   };
   private progress: ProgressSummary = {
     collectedIds: [],
@@ -115,7 +133,7 @@ export class SilverPalaceApp {
   private dismissedUnavailableEpisode = -1;
   private updateStatus: UpdateStatusPayload = {
     state: 'idle',
-    currentVersion: '1.1.0',
+    currentVersion: '1.2.0',
     latestVersion: null,
     notes: null,
     pubDate: null,
@@ -126,11 +144,25 @@ export class SilverPalaceApp {
     stagedPath: null,
     checkedAtMs: null,
   };
+  private packUpdateStatus: PackUpdateStatusPayload = {
+    state: 'idle',
+    currentRef: null,
+    latestRef: null,
+    totalMarkers: null,
+    previousMarkers: null,
+    progressPct: 0,
+    file: null,
+    stage: null,
+    error: null,
+    checkedAtMs: null,
+  };
   private modalVisible = false;
   private downloading = false;
   private downloadProgress: DownloadProgress | null = null;
   private modalError: string | null = null;
   private hotkeyWarning: string | null = null;
+  private hudHotkeyWarning: string | null = null;
+  private diagnosticSnapshot: TrackingDiagnosticSnapshot | null = null;
   private boxSelectedIds: string[] = [];
 
   private statusTimer: number | null = null;
@@ -148,6 +180,7 @@ export class SilverPalaceApp {
   private mapStageEl!: HTMLElement;
   private sidebarEl!: HTMLElement;
   private statusBannerEl!: HTMLElement;
+  private modalToastBannerEl!: HTMLElement;
   private poseUnavailableToastEl!: HTMLElement;
   private floorBarEl!: HTMLElement;
   private recenterFabEl!: HTMLButtonElement;
@@ -160,6 +193,7 @@ export class SilverPalaceApp {
   private sidebar!: SidebarFilter;
   private detailPopover!: DetailPopover;
   private setupModal!: DataSetupModal;
+  private diagnosticModal!: DiagnosticCalibrationModal;
 
   public async mount(): Promise<void> {
     const root = document.getElementById('app');
@@ -198,6 +232,8 @@ export class SilverPalaceApp {
           </main>
         </div>
         <div id="setupModalHost" hidden></div>
+        <div id="diagnosticModalHost" hidden></div>
+        <div class="modal-toast-banner" id="modalToastBanner"></div>
       </div>
       <div class="lightbox" id="lightbox" hidden></div>
     `;
@@ -206,6 +242,7 @@ export class SilverPalaceApp {
     this.mapStageEl = root.querySelector('#mapStage')!;
     this.sidebarEl = root.querySelector('#sidebar')!;
     this.statusBannerEl = root.querySelector('#statusBanner')!;
+    this.modalToastBannerEl = root.querySelector('#modalToastBanner')!;
     this.poseUnavailableToastEl = root.querySelector('#poseUnavailableToast')!;
     this.floorBarEl = root.querySelector('#floorBar')!;
     this.recenterFabEl = root.querySelector('#btnRecenterFab')!;
@@ -243,9 +280,17 @@ export class SilverPalaceApp {
 
     window.addEventListener('keydown', (e) => {
       if (e.key !== 'Escape') return;
+      if (this.setupModal?.isRecordingHotkey()) {
+        return;
+      }
       if (!this.lightboxEl.hidden) {
         e.preventDefault();
         this.closeLightbox();
+        return;
+      }
+      if (this.diagnosticModal?.isVisible()) {
+        e.preventDefault();
+        this.diagnosticModal.close();
         return;
       }
       if (this.modalVisible && this.pack && !this.downloading) {
@@ -407,6 +452,7 @@ export class SilverPalaceApp {
         this.elevationFilter = filter;
         this.renderToolbar();
         this.syncMapState();
+        void this.patchConfig({ elevationFilter: filter }, false);
         const isUnderground = this.activeView.kind === 'indoor';
         const names: Record<ElevationFilter, string> = {
           all: '全部高度',
@@ -418,8 +464,21 @@ export class SilverPalaceApp {
         };
         this.showStatusBanner(`纵轴高度筛选：${names[filter]}`);
       },
+      onToggleHudEnabled: () => {
+        const next = !this.config.hudEnabled;
+        void this.patchConfig({ hudEnabled: next });
+        this.showStatusBanner(next ? '已开启靠近自动感应 HUD' : '已关闭靠近自动感应 HUD');
+      },
+      onChangeHudRadiusPreset: (preset) => {
+        void this.patchConfig({ hudRadiusPreset: preset });
+        const labels = { near: '近距离', medium: '中距离', far: '远距离' };
+        this.showStatusBanner(`HUD 感应范围已设为：${labels[preset]}`);
+      },
       onClearTrail: () => {
         void this.clearPlayerTrail();
+      },
+      onOpenDiagnosticModal: () => {
+        this.openDiagnosticModal();
       },
       onToggleAutoSync: () => {
         void this.patchConfig({ autoSyncViewport: !this.config.autoSyncViewport });
@@ -438,6 +497,7 @@ export class SilverPalaceApp {
         this.modalVisible = true;
         this.modalError = null;
         this.renderModal();
+        void this.refreshDiagnosticSummary();
       },
       onCollapseToPill: () => {
         void invoke<boolean>('set_mini_pill_mode', { collapsed: true, syncOnExpand: false });
@@ -522,6 +582,9 @@ export class SilverPalaceApp {
       onDownloadOnlinePack: async () => {
         await this.downloadOnlinePack();
       },
+      onCheckPackUpdate: async () => {
+        await this.checkPackUpdateManually();
+      },
       onSelectLocalPackDir: async (dirPath) => {
         await this.loadLocalPackDir(dirPath);
       },
@@ -539,16 +602,70 @@ export class SilverPalaceApp {
         this.applyTheme(this.config.themeMode, preset);
         void this.patchConfig({ accentPreset: preset });
       },
+      onChangeCaptureBackend: async (mode) => {
+        await this.changeCaptureBackend(mode);
+      },
+      onOpenDiagnosticModal: () => {
+        this.openDiagnosticModal();
+      },
       onSaveHotkeys: async (hotkeyToggle, hotkeySync, alwaysOnTop) => {
         try {
           await this.patchConfig({ hotkeyToggle, hotkeySync, alwaysOnTop });
-          this.modalError = null;
           this.hotkeyWarning = null;
           this.showStatusBanner(`快捷键已更新：${hotkeyToggle} / ${hotkeySync}`);
           this.renderModal();
         } catch (err) {
-          this.modalError = String(err);
           this.renderModal();
+          throw err;
+        }
+      },
+      onToggleAlwaysOnTop: (alwaysOnTop) => {
+        void this.patchConfig({ alwaysOnTop });
+        this.showStatusBanner(alwaysOnTop ? '已开启置顶于游戏上方' : '已关闭窗口置顶');
+      },
+      onChangeHudMaxItems: (maxItems) => {
+        void this.patchConfig({ hudMaxItems: maxItems });
+        this.showStatusBanner(`感应 HUD 最大显示条数已设为 ${maxItems} 条`);
+      },
+      onToggleHudDualScreen: (enabled) => {
+        void this.patchConfig({ hudAlwaysShowDualScreen: enabled });
+        this.showStatusBanner(
+          enabled ? '双屏展开主地图时也将保持感应 HUD 显示' : '展开主地图时将自动隐藏感应 HUD',
+        );
+      },
+      onToggleHudHotkeyEnabled: (enabled) => {
+        void this.patchConfig({ hudHotkeyEnabled: enabled })
+          .then(() => {
+            this.setupModal.setHudInlineError(null);
+            this.showStatusBanner(
+              enabled
+                ? `已开启 HUD 快捷标点（${this.config.hudHotkeyModifier}+1~${this.config.hudMaxItems} / X）`
+                : '已关闭 HUD 快捷标点热键',
+            );
+          })
+          .catch((err) => {
+            this.setupModal.setHudInlineError(String(err));
+            this.showStatusBanner(String(err));
+          });
+      },
+      onChangeHudHotkeyModifier: (modifier) => {
+        void this.patchConfig({ hudHotkeyModifier: modifier })
+          .then(() => {
+            this.setupModal.setHudInlineError(null);
+            this.showStatusBanner(`HUD 快捷标点前缀已切换为 ${modifier}`);
+          })
+          .catch((err) => {
+            this.setupModal.setHudInlineError(String(err));
+            this.showStatusBanner(String(err));
+          });
+      },
+      onResetHudGeometry: async () => {
+        try {
+          await invoke('hud_reset_geometry');
+          this.config.hudBounds = null;
+          this.showStatusBanner('已重置感应 HUD 停靠位置与默认尺寸');
+        } catch (err) {
+          this.showStatusBanner(`重置 HUD 失败：${String(err)}`);
         }
       },
       onExportProgressToFile: async (filePath) => {
@@ -600,6 +717,30 @@ export class SilverPalaceApp {
         }
       },
     });
+
+    this.diagnosticModal = new DiagnosticCalibrationModal(
+      root.querySelector('#diagnosticModalHost')!,
+      {
+        onClose: () => {
+          this.diagnosticModal.close();
+          if (this.modalVisible) {
+            void this.refreshDiagnosticSummary();
+          }
+        },
+        onChangeCaptureBackend: async (mode) => {
+          await this.changeCaptureBackend(mode);
+        },
+        onConfigUpdated: (cfg) => {
+          this.config = cfg;
+          if (this.modalVisible) {
+            this.renderModal();
+          }
+        },
+        onNotice: (msg) => {
+          this.showStatusBanner(msg);
+        },
+      },
+    );
 
     await this.bindBackendEvents();
     const boot = await this.bootstrap();
@@ -660,8 +801,14 @@ export class SilverPalaceApp {
         this.poseUnavailableToastEl.innerHTML = `
           <span class="pose-toast-icon">${iconHtml('alertTriangle', 16)}</span>
           <span class="pose-toast-text">目前无法获取人物定位，可能您正在处于<span class="toast-hl">游戏菜单</span>、<span class="toast-hl">剧情动画</span>、<span class="toast-hl">剧情场景</span>中，请进入到大世界场景中再试。</span>
+          <button type="button" class="pose-toast-diag-btn" id="btnOpenDiagFromToast" title="排查 HDR 或异形屏小地图位置问题">排查/校准</button>
           <button type="button" class="pose-toast-close" id="btnClosePoseToast" title="关闭提示">${iconHtml('x', 14)}</button>
         `;
+        this.poseUnavailableToastEl
+          .querySelector('#btnOpenDiagFromToast')
+          ?.addEventListener('click', () => {
+            this.openDiagnosticModal();
+          });
         this.poseUnavailableToastEl
           .querySelector('#btnClosePoseToast')
           ?.addEventListener('click', () => {
@@ -909,6 +1056,33 @@ export class SilverPalaceApp {
       }
     });
 
+    await listen<PackUpdateStatusPayload>('pack-update-status', (ev) => {
+      const prevState = this.packUpdateStatus.state;
+      this.packUpdateStatus = ev.payload;
+      if (ev.payload.state !== 'downloading') {
+        this.downloadProgress = null;
+      }
+      if (
+        ev.payload.state === 'downloading' &&
+        prevState === 'downloading' &&
+        this.setupModal.updatePackProgressInPlace({
+          current: ev.payload.progressPct,
+          total: 100,
+          file: ev.payload.file ?? '',
+          stage: ev.payload.stage ?? '正在同步最新地图数据',
+        })
+      ) {
+        return;
+      }
+      if (this.modalVisible) {
+        this.renderModal();
+      }
+    });
+
+    await listen<PackUpdatedPayload>('pack-updated', (ev) => {
+      this.applyAutoUpdatedPack(ev.payload);
+    });
+
     await listen<UpdateStatusPayload>('app-update-status', (ev) => {
       const prevState = this.updateStatus.state;
       this.updateStatus = ev.payload;
@@ -999,6 +1173,37 @@ export class SilverPalaceApp {
     await listen<WindowAnimEvent>('window-anim-state', (ev) => {
       this.applyWindowAnimState(ev.payload);
     });
+
+    await listen<ProgressSummary>('progress-synced', (ev) => {
+      this.applyProgress(ev.payload);
+      this.syncMapState();
+      this.renderSidebar();
+      this.renderDetail();
+      this.renderToolbar();
+      if (this.modalVisible) {
+        this.renderModal();
+      }
+    });
+
+    await listen<string>('focus-marker-by-id', (ev) => {
+      const markerId = ev.payload;
+      const marker = this.pack?.markers.find((m) => m.id === markerId);
+      if (!marker) return;
+      this.mapCanvas.flyToMarker(marker);
+      const label = marker.title ? `${marker.name} · ${marker.title}` : marker.name;
+      this.showStatusBanner(`已从感应 HUD 定位：${label}（${marker.resolvedRegion}）`);
+    });
+
+    await listen<string | null>('hud-hotkey-warning-changed', (ev) => {
+      const prev = this.hudHotkeyWarning;
+      this.hudHotkeyWarning = ev.payload ?? null;
+      if (this.modalVisible) {
+        this.renderModal();
+      }
+      if (!this.selftestMode && this.hudHotkeyWarning && this.hudHotkeyWarning !== prev) {
+        this.showStatusBanner(this.hudHotkeyWarning);
+      }
+    });
   }
 
   private startVisionReadyPoll(): void {
@@ -1033,12 +1238,20 @@ export class SilverPalaceApp {
     const data = await invoke<AppBootstrapPayload>('get_initial_state');
     this.config = data.config;
     this.hiddenItemSet = new Set(data.config.hiddenItemIds);
+    this.elevationFilter = data.config.elevationFilter ?? 'all';
     this.visionReady = data.visionReady;
     this.miniPillMode = data.miniPillMode;
     this.hotkeyWarning = data.hotkeyWarning;
+    this.hudHotkeyWarning = data.hudHotkeyWarning ?? null;
     this.selftestMode = data.selftestMode;
     if (data.updateStatus) {
       this.updateStatus = data.updateStatus;
+    }
+    if (data.packUpdateStatus) {
+      this.packUpdateStatus = data.packUpdateStatus;
+      if (data.packUpdateStatus.currentRef) {
+        setPackAssetRevision(data.packUpdateStatus.currentRef);
+      }
     }
     this.applyTheme(this.config.themeMode ?? 'dark', this.config.accentPreset ?? 'cobalt');
     this.applyProgress(data.progress);
@@ -1072,6 +1285,8 @@ export class SilverPalaceApp {
 
     if (this.hotkeyWarning) {
       this.showStatusBanner(this.hotkeyWarning);
+    } else if (this.hudHotkeyWarning && this.config.hudHotkeyEnabled) {
+      this.showStatusBanner(this.hudHotkeyWarning);
     }
     return data;
   }
@@ -2680,7 +2895,7 @@ export class SilverPalaceApp {
         // Simulate downloaded update ready -> verify prominent icon strictly left of Follow button
         this.updateStatus = {
           state: 'ready',
-          currentVersion: '1.1.0',
+          currentVersion: '1.2.0',
           latestVersion: '1.2.0',
           notes: '1. 新增测试更新项\n2. 优化大陆直连更新速度',
           pubDate: '2026-12-23',
@@ -2808,7 +3023,7 @@ export class SilverPalaceApp {
         const origUpd = { ...this.updateStatus };
         this.updateStatus = {
           state: 'ready',
-          currentVersion: '1.1.0',
+          currentVersion: '1.2.0',
           latestVersion: '1.2.0',
           notes: '1. 支持大陆直连自动更新与热替换重启\n2. 新增暗/亮模式与 6 套强调色\n3. 剧情/菜单无法定位常驻提示（房间绝不误报）',
           pubDate: '2026-12-23',
@@ -2949,15 +3164,17 @@ export class SilverPalaceApp {
         this.modalVisible = true;
         this.renderModal();
         await new Promise((r) => window.setTimeout(r, 140));
-        const hkInp = document.getElementById('inpHotkeyToggle') as HTMLInputElement | null;
+        const hkRecBtn = document.querySelector<HTMLButtonElement>('[data-hotkey-recorder="toggle"]');
         let hotkeyDraftPreserved = false;
         let historyBtnDistinct = false;
-        if (hkInp) {
-          hkInp.value = 'Ctrl+Shift+M';
-          hkInp.focus();
+        if (hkRecBtn) {
+          hkRecBtn.click();
           this.renderModal();
-          const hkInpAfter = document.getElementById('inpHotkeyToggle') as HTMLInputElement | null;
-          hotkeyDraftPreserved = Boolean(hkInpAfter && hkInpAfter.value === 'Ctrl+Shift+M');
+          const hkRecAfter = document.querySelector<HTMLButtonElement>('[data-hotkey-recorder="toggle"]');
+          hotkeyDraftPreserved = Boolean(
+            this.setupModal.isRecordingHotkey() && hkRecAfter?.classList.contains('is-recording'),
+          );
+          this.setupModal.cancelRecording(true);
         }
         const histRow = document.querySelector<HTMLElement>('.history-item');
         const histBtn = histRow?.querySelector<HTMLElement>('.tb-btn');
@@ -3062,6 +3279,416 @@ export class SilverPalaceApp {
           detail: tokensOk ? '12 theme/accent combinations verified, adaptive update icon contrast OK' : `bad: ${badCases.join(', ')}`,
         };
       }
+
+      // Check 45: Map Pack Auto-Update In-Place Refresh, Active Search/Detail Sync, Asset Revision Cache-Busting & Display Popover Non-Truncation
+      if (this.pack) {
+        const origPack = this.pack;
+        const beforeView = this.mapCanvas.getView();
+        const beforeZoom = this.mapCanvas.getMapZoom();
+        const beforeCenter = this.mapCanvas.getMapCenter();
+        const beforeUrl = packAssetUrl('assets/map.webp');
+        const sampleSafe = origPack.markers.find((m) => m.id === 'SF0006') ?? origPack.markers[0];
+        this.selectedMarker = sampleSafe;
+        this.selectedSiblings = [sampleSafe];
+        this.renderDetail();
+        this.searchQuery = 'SELFTEST_NEW_NOTE_TOKEN';
+        this.recomputeSearchMatches();
+        const searchBefore = this.searchMatches.length;
+
+        const patchedPack: PackData = {
+          ...origPack,
+          markers: origPack.markers.map((m) =>
+            m.id === sampleSafe.id
+              ? { ...m, note: `${m.note ?? ''} SELFTEST_NEW_NOTE_TOKEN` }
+              : m,
+          ),
+        };
+        this.applyAutoUpdatedPack({
+          pack: patchedPack,
+          revision: 'abcdef1234567890abcdef1234567890abcdef12',
+          totalMarkers: patchedPack.totalMarkers,
+          previousMarkers: origPack.totalMarkers,
+          mapImagesChanged: false,
+          silent: true,
+        });
+        const afterUrl = packAssetUrl('assets/map.webp');
+        const afterView = this.mapCanvas.getView();
+        const afterZoom = this.mapCanvas.getMapZoom();
+        const afterCenter = this.mapCanvas.getMapCenter();
+        const searchAfter = this.searchMatches.length;
+        const detailRefreshed = Boolean(
+          document.getElementById('detailPopover')?.textContent?.includes('SELFTEST_NEW_NOTE_TOKEN'),
+        );
+        // Restore original pack & clean state
+        this.searchQuery = '';
+        this.applyAutoUpdatedPack({
+          pack: origPack,
+          revision: '',
+          totalMarkers: origPack.totalMarkers,
+          previousMarkers: origPack.totalMarkers,
+          mapImagesChanged: false,
+          silent: true,
+        });
+        this.selectedMarker = null;
+        this.selectedSiblings = [];
+        this.renderDetail();
+
+        const viewPreserved =
+          beforeView.kind === afterView.kind &&
+          Math.abs(afterZoom - beforeZoom) < 0.01 &&
+          Math.hypot(afterCenter.lat - beforeCenter.lat, afterCenter.lng - beforeCenter.lng) < 2;
+        const urlBusted = afterUrl.includes('?v=abcdef1234567890') && afterUrl !== beforeUrl;
+
+        // Also verify Display Popover fits all controls cleanly without truncation on maximized viewport
+        const btnDisplay = document.getElementById('btnDisplayMenu') as HTMLButtonElement | null;
+        btnDisplay?.click();
+        await new Promise((r) => window.setTimeout(r, 120));
+        const dpEl = document.getElementById('displayPopover');
+        const dpNotClipped = Boolean(
+          dpEl &&
+            !dpEl.hidden &&
+            dpEl.scrollHeight <= dpEl.clientHeight + 2 &&
+            dpEl.querySelector('#btnHideTray') !== null,
+        );
+        this.toolbar.dismissOpenPopovers();
+        dismissTransientToastsForCleanShot();
+
+        checks.mapAutoUpdateInPlaceAndDisplayPopoverFit = {
+          ok: viewPreserved && urlBusted && dpNotClipped && searchBefore === 0 && searchAfter >= 1 && detailRefreshed,
+          detail: `viewPreserved=${viewPreserved}, urlBusted=${urlBusted}, searchSync=${searchBefore}->${searchAfter}, detailRefreshed=${detailRefreshed}, dpNoClip=${dpNotClipped}(scrollH=${dpEl?.scrollHeight ?? 0}/${dpEl?.clientHeight ?? 0})`,
+        };
+      }
+
+      // Check 46: Diagnostic & Calibration Modal (21:9 + 4:3 Narrow 680px SVG-to-Image Alignment, Dirty Controls, Modal Toast Z-Index & Light Mode)
+      {
+        const makeSyntheticWideCanvas = (w: number, h: number, cx: number, cy: number, r: number): string => {
+          const cv = document.createElement('canvas');
+          cv.width = w;
+          cv.height = h;
+          const ctx = cv.getContext('2d')!;
+          ctx.fillStyle = '#18202c';
+          ctx.fillRect(0, 0, w, h);
+          ctx.strokeStyle = 'rgba(148,163,184,0.18)';
+          for (let gx = 0; gx < w; gx += 48) {
+            ctx.beginPath();
+            ctx.moveTo(gx, 0);
+            ctx.lineTo(gx, h);
+            ctx.stroke();
+          }
+          for (let gy = 0; gy < h; gy += 48) {
+            ctx.beginPath();
+            ctx.moveTo(0, gy);
+            ctx.lineTo(w, gy);
+            ctx.stroke();
+          }
+          // Minimap interior + metallic bezel + warm gold chevron
+          ctx.beginPath();
+          ctx.arc(cx, cy, r, 0, Math.PI * 2);
+          ctx.fillStyle = '#2e3848';
+          ctx.fill();
+          ctx.lineWidth = 5;
+          ctx.strokeStyle = '#c8ba98';
+          ctx.stroke();
+          ctx.beginPath();
+          ctx.moveTo(cx, cy - r * 0.22);
+          ctx.lineTo(cx + r * 0.16, cy + r * 0.14);
+          ctx.lineTo(cx, cy + r * 0.04);
+          ctx.lineTo(cx - r * 0.16, cy + r * 0.14);
+          ctx.closePath();
+          ctx.fillStyle = '#f4da86';
+          ctx.fill();
+          return cv.toDataURL('image/jpeg', 0.9);
+        };
+
+        this.applyTheme('dark', 'cobalt');
+        this.modalVisible = false;
+        this.renderModal();
+        this.diagnosticModal.open(this.config);
+        await new Promise((r) => window.setTimeout(r, 120));
+
+        const wide21W = 1514;
+        const wide21H = 634;
+        const cx21 = 695;
+        const cy21 = 190;
+        const r21 = 102;
+        const data21 = makeSyntheticWideCanvas(wide21W, wide21H, cx21, cy21, r21);
+        const roi21 = {
+          cxRatio: cx21 / 3440,
+          cyRatio: cy21 / 1440,
+          rRatio: r21 / 1440,
+          manual: false,
+          refResolution: '3440x1440',
+        };
+        const synth21: DiagnosticPreviewPayload = {
+          ok: true,
+          message: '校验通过：已识别小地图并匹配至白银城地表（置信度 92%）',
+          occludedBySelf: false,
+          imageDataUrl: data21,
+          previewWidth: 640,
+          previewHeight: 268,
+          wideRect: [0, 0, wide21W, wide21H],
+          clientRect: [0, 0, 3440, 1440],
+          aspectBucket: '21:9',
+          roiSource: 'auto',
+          activeRoi: roi21,
+          defaultRoi: roi21,
+          testResult: {
+            chevronOk: true,
+            bezelOk: true,
+            interiorOk: true,
+            mapMatched: true,
+            confidence: 0.92,
+            targetKind: 'surface',
+            stage: 'tracking',
+            message: '校验通过：已识别小地图并匹配至白银城地表（置信度 92%）',
+            refinedCxRatio: roi21.cxRatio,
+            refinedCyRatio: roi21.cyRatio,
+            bezelHitRatio: 0.88,
+          },
+          diagnostic: {
+            captureBackendConfig: 'auto',
+            activeBackend: 'wgc_hdr',
+            autoFallbackReason: '检测到显示器已开启 HDR（SDR 亮度 240 nits），已自动切换 WGC 色调映射',
+            hdrSupported: true,
+            hdrEnabled: true,
+            sdrWhiteNits: 240,
+            wgcSupported: true,
+            wgcBorderlessSupported: true,
+            gameDetected: true,
+            gameTitle: '白银之城',
+            clientWidth: 3440,
+            clientHeight: 1440,
+            aspectBucket: '21:9',
+            roiSource: 'auto',
+            activeRoi: roi21,
+            stage: 'tracking',
+            stageLabel: '定位正常',
+            stageDetail: '已锁定小地图与人物朝向，实时更新位置与轨迹。',
+            confidence: 0.92,
+            captureMs: 0.4,
+            matchMs: 0.3,
+            northUp: true,
+            targetKind: 'surface',
+            updatedAtMs: Date.now(),
+          },
+        };
+        this.diagnosticModal.applySyntheticPreviewForTest(synth21);
+        await new Promise((r) => window.setTimeout(r, 120));
+
+        const img21 = document.getElementById('diagPreviewImg') as HTMLImageElement | null;
+        const svg21 = document.getElementById('diagRoiSvg') as SVGSVGElement | null;
+        const img21Rect = img21?.getBoundingClientRect();
+        const svg21Rect = svg21?.getBoundingClientRect();
+        const align21Ok = Boolean(
+          img21Rect &&
+            svg21Rect &&
+            img21Rect.width > 120 &&
+            Math.abs(img21Rect.left - svg21Rect.left) <= 0.5 &&
+            Math.abs(img21Rect.top - svg21Rect.top) <= 0.5 &&
+            Math.abs(img21Rect.width - svg21Rect.width) <= 0.5 &&
+            Math.abs(img21Rect.height - svg21Rect.height) <= 0.5 &&
+            Math.abs(img21Rect.width / img21Rect.height - wide21W / wide21H) <= 0.03,
+        );
+
+        // Verify modal-level toast appears ABOVE diagnostic backdrop (z-index 2450 > 2250)
+        this.showStatusBanner('已保存 21:9 小地图校准并立即生效');
+        await new Promise((r) => window.setTimeout(r, 60));
+        const modalToastZ = Number(getComputedStyle(this.modalToastBannerEl).zIndex || 0);
+        const modalToastShown =
+          this.modalToastBannerEl.classList.contains('show') && modalToastZ > 2250;
+        await captureShot('22_diag_modal_21_9_dark');
+
+        // Switch to light mode & capture diagnostic modal
+        this.applyTheme('light', 'cobalt');
+        await new Promise((r) => window.setTimeout(r, 80));
+        await captureShot('23_diag_modal_light');
+        this.applyTheme('dark', 'cobalt');
+
+        // Narrow 680px single-column + tall 4:3 crop stress test: verifies zero letterbox ellipse distortion!
+        const win680 = getCurrentWindow();
+        await invoke<boolean>('animate_toggle_maximize');
+        await win680.setSize(new LogicalSize(680, 560));
+        await new Promise((r) => window.setTimeout(r, 180));
+        const wide43W = 560;
+        const wide43H = 440;
+        const data43 = makeSyntheticWideCanvas(wide43W, wide43H, 210, 170, 76);
+        const roi43 = {
+          cxRatio: 210 / 1280,
+          cyRatio: 170 / 960,
+          rRatio: 76 / 960,
+          manual: false,
+          refResolution: '1280x960',
+        };
+        this.diagnosticModal.applySyntheticPreviewForTest({
+          ...synth21,
+          imageDataUrl: data43,
+          previewWidth: wide43W,
+          previewHeight: wide43H,
+          wideRect: [0, 0, wide43W, wide43H],
+          clientRect: [0, 0, 1280, 960],
+          aspectBucket: '4:3',
+          roiSource: 'default',
+          activeRoi: roi43,
+          defaultRoi: roi43,
+          diagnostic: {
+            ...synth21.diagnostic,
+            clientWidth: 1280,
+            clientHeight: 960,
+            aspectBucket: '4:3',
+            roiSource: 'default',
+            activeRoi: roi43,
+          },
+        });
+        await new Promise((r) => window.setTimeout(r, 120));
+        const img43 = document.getElementById('diagPreviewImg') as HTMLImageElement | null;
+        const svg43 = document.getElementById('diagRoiSvg') as SVGSVGElement | null;
+        const img43Rect = img43?.getBoundingClientRect();
+        const svg43Rect = svg43?.getBoundingClientRect();
+        const align43Ok = Boolean(
+          img43Rect &&
+            svg43Rect &&
+            img43Rect.height <= 332 &&
+            Math.abs(img43Rect.left - svg43Rect.left) <= 0.5 &&
+            Math.abs(img43Rect.width - svg43Rect.width) <= 0.5 &&
+            Math.abs(img43Rect.height - svg43Rect.height) <= 0.5 &&
+            Math.abs(img43Rect.width / img43Rect.height - wide43W / wide43H) <= 0.03,
+        );
+
+        // Moving slider on default profile must mark dirty & immediately enable Reset button in place
+        const resetBefore = (document.getElementById('btnDiagReset') as HTMLButtonElement | null)?.disabled ?? false;
+        const rngCx = document.getElementById('rngDiagCx') as HTMLInputElement | null;
+        if (rngCx) {
+          rngCx.value = String(Math.round(roi43.cxRatio * 10000) + 120);
+          rngCx.dispatchEvent(new Event('input', { bubbles: true }));
+        }
+        const resetAfter = (document.getElementById('btnDiagReset') as HTMLButtonElement | null)?.disabled ?? true;
+        const dirtyLabelOk = Boolean(document.getElementById('valDiagRoiSrc')?.textContent?.includes('未保存'));
+        await captureShot('24_diag_modal_narrow_680_4_3');
+
+        this.diagnosticModal.close(true);
+        await invoke<boolean>('animate_toggle_maximize');
+        await new Promise((r) => window.setTimeout(r, 160));
+        this.modalToastBannerEl.classList.remove('show');
+
+        checks.diagnosticModalAlignmentToastAndResponsive = {
+          ok: align21Ok && align43Ok && modalToastShown && resetBefore && !resetAfter && dirtyLabelOk,
+          detail: `align21=${align21Ok}, align43Narrow=${align43Ok}(img=${Math.round(img43Rect?.width ?? 0)}x${Math.round(img43Rect?.height ?? 0)}), modalToast=${modalToastShown}(z=${modalToastZ}), dirtyEnablesReset=${resetBefore}->${!resetAfter}, dirtyLabel=${dirtyLabelOk}`,
+        };
+      }
+
+      // Check 47: Hotkey Recorder UI Fit, Conflict Probing (HUD/Peer/Reserved/Free) & Clean Esc Restore
+      {
+        this.modalVisible = true;
+        this.modalError = null;
+        this.renderModal();
+        await new Promise((r) => window.setTimeout(r, 120));
+
+        const recToggleBtn = document.querySelector<HTMLButtonElement>('[data-hotkey-recorder="toggle"]');
+        recToggleBtn?.click();
+        await new Promise((r) => window.setTimeout(r, 80));
+        const keySpan = document.querySelector<HTMLElement>('[data-hotkey-recorder="toggle"] .hk-rec-key');
+        const noEllipsis = Boolean(keySpan && keySpan.scrollWidth <= keySpan.clientWidth + 1);
+
+        // Press Alt+F4 -> must be blocked cleanly without closing window
+        window.dispatchEvent(
+          new KeyboardEvent('keydown', { key: 'F4', code: 'F4', altKey: true, bubbles: true, cancelable: true }),
+        );
+        await new Promise((r) => window.setTimeout(r, 60));
+        const altF4Blocked = Boolean(
+          this.setupModal.isRecordingHotkey() &&
+            document.getElementById('setupModalHost')?.textContent?.includes('保留组合键'),
+        );
+
+        // Live backend probe checks: HUD conflict, peer duplicate, OS-reserved, and free F10
+        const probeHud = await invoke<HotkeyProbeResult>('probe_primary_hotkey', {
+          spec: 'Alt+1',
+          role: 'toggle',
+          peerSpec: 'Alt+S',
+        });
+        const probeHudUndo = await invoke<HotkeyProbeResult>('probe_primary_hotkey', {
+          spec: 'Alt+X',
+          role: 'toggle',
+          peerSpec: 'Alt+S',
+        });
+        const probePeer = await invoke<HotkeyProbeResult>('probe_primary_hotkey', {
+          spec: 'Alt+S',
+          role: 'toggle',
+          peerSpec: 'Alt+S',
+        });
+        const probeFree = await invoke<HotkeyProbeResult>('probe_primary_hotkey', {
+          spec: 'Ctrl+Alt+Shift+F10',
+          role: 'toggle',
+          peerSpec: 'Alt+S',
+        });
+
+        // Scroll modal to hotkeys section and capture screenshot showing conflict state cleanly
+        const modalCard = document.querySelector<HTMLElement>('#setupModalHost .modal-card');
+        if (modalCard) modalCard.scrollTop = 440;
+        await new Promise((r) => window.setTimeout(r, 80));
+        await captureShot('25_settings_hotkey_recorder_conflict');
+
+        // Press Escape -> must cancel recording and keep modal open
+        window.dispatchEvent(
+          new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true, cancelable: true }),
+        );
+        await new Promise((r) => window.setTimeout(r, 60));
+        const escCancelled = !this.setupModal.isRecordingHotkey() && this.modalVisible;
+
+        // Verify hotkey error never leaked into Map Data section
+        const mapDataSection = document.querySelector<HTMLElement>('#setupModalHost .modal-section');
+        const mapDataClean = !mapDataSection?.querySelector('.modal-alert.danger');
+
+        this.modalVisible = false;
+        this.renderModal();
+
+        checks.hotkeyRecorderValidationAndConflictProbe = {
+          ok:
+            noEllipsis &&
+            altF4Blocked &&
+            !probeHud.ok &&
+            probeHud.conflictKind === 'hud' &&
+            !probeHudUndo.ok &&
+            probeHudUndo.conflictKind === 'hud' &&
+            !probePeer.ok &&
+            probePeer.conflictKind === 'peer' &&
+            probeFree.ok &&
+            probeFree.canonical === 'Ctrl+Shift+Alt+F10' &&
+            escCancelled &&
+            mapDataClean,
+          detail: `noEllipsis=${noEllipsis}, altF4Blocked=${altF4Blocked}, hud1=${probeHud.conflictKind}, hudX=${probeHudUndo.conflictKind}, peer=${probePeer.conflictKind}, free=${probeFree.canonical}, escCancelled=${escCancelled}, mapDataClean=${mapDataClean}`,
+        };
+      }
+
+      // Check 48: Diagnostics Telemetry & ROI Save/Reset Round-Trip Persistence
+      {
+        const diagBefore = await invoke<TrackingDiagnosticSnapshot>('get_tracking_diagnostics');
+        const savedCfg = await invoke<AppConfig>('save_minimap_roi_calibration', {
+          aspectBucket: '21:9',
+          calibration: {
+            cxRatio: 0.202,
+            cyRatio: 0.132,
+            rRatio: 0.071,
+            manual: true,
+            refResolution: '3440x1440',
+          },
+        });
+        const has21 = Boolean(savedCfg.minimapRoiProfiles['21:9']?.manual);
+        const resetCfg = await invoke<AppConfig>('reset_minimap_roi_calibration', {
+          aspectBucket: '21:9',
+        });
+        const cleared21 = !resetCfg.minimapRoiProfiles['21:9'];
+        await invoke('clear_diagnostic_preview_cache');
+        const diagAfter = await invoke<TrackingDiagnosticSnapshot>('get_tracking_diagnostics');
+
+        checks.diagnosticsRoiPersistenceRoundTrip = {
+          ok:
+            diagBefore.wgcSupported !== undefined &&
+            has21 &&
+            cleared21 &&
+            diagAfter.roiSource === 'default',
+          detail: `wgc=${diagBefore.wgcSupported}, borderless=${diagBefore.wgcBorderlessSupported}, hdr=${diagBefore.hdrEnabled}, saved21=${has21}, cleared21=${cleared21}, roiAfter=${diagAfter.roiSource}`,
+        };
+      }
     } catch (err) {
       checks.unexpectedException = { ok: false, detail: String(err) };
     }
@@ -3157,6 +3784,78 @@ export class SilverPalaceApp {
     }
   }
 
+  private applyAutoUpdatedPack(payload: PackUpdatedPayload): void {
+    setPackAssetRevision(payload.revision);
+    this.pack = payload.pack;
+    this.rebuildSearchIndex();
+    this.recomputeSearchMatches();
+
+    if (this.selectedMarker) {
+      const refreshed = payload.pack.markers.find((m) => m.id === this.selectedMarker!.id) ?? null;
+      this.selectedMarker = refreshed;
+      this.selectedSiblings = refreshed
+        ? this.selectedSiblings
+            .map((s) => payload.pack.markers.find((m) => m.id === s.id))
+            .filter((m): m is MarkerRecord => Boolean(m))
+        : [];
+      if (refreshed && this.selectedSiblings.length === 0) {
+        this.selectedSiblings = [refreshed];
+      }
+    }
+
+    this.mapCanvas.refreshPackInPlace(payload.pack, payload.mapImagesChanged);
+    if (payload.mapImagesChanged) {
+      this.visionReady = false;
+      this.startVisionReadyPoll();
+    }
+
+    this.renderToolbar();
+    this.renderSidebar();
+    this.renderFloorBar();
+    this.updateRecenterFab();
+    this.syncMapState();
+    this.renderDetail();
+    if (this.modalVisible) {
+      this.renderModal();
+    }
+
+    const delta = payload.totalMarkers - payload.previousMarkers;
+    const deltaLabel = delta > 0 ? `，新增 ${delta} 处` : delta < 0 ? `，调整 ${-delta} 处` : '';
+    const shortRev = payload.revision ? ` (${payload.revision.slice(0, 7)})` : '';
+    this.showStatusBanner(
+      `地图数据已自动更新至最新${shortRev}：共 ${payload.totalMarkers} 处收集物${deltaLabel}`,
+    );
+  }
+
+  private async checkPackUpdateManually(): Promise<void> {
+    if (
+      this.downloading ||
+      this.packUpdateStatus.state === 'checking' ||
+      this.packUpdateStatus.state === 'downloading'
+    ) {
+      return;
+    }
+    this.modalError = null;
+    try {
+      const res = await invoke<PackUpdateStatusPayload>('check_pack_update');
+      this.packUpdateStatus = res;
+      if (res.state === 'upToDate') {
+        const shortRev = res.currentRef ? `（${res.currentRef.slice(0, 7)}）` : '';
+        this.showStatusBanner(`当前地图数据已是最新${shortRev}`);
+      } else if (res.state === 'error' && res.error) {
+        this.showStatusBanner(`检测地图更新失败：${res.error}`);
+      }
+    } catch (err) {
+      this.modalError = String(err);
+      this.showStatusBanner(`检测地图更新失败：${String(err)}`);
+    } finally {
+      this.downloadProgress = null;
+      if (this.modalVisible) {
+        this.renderModal();
+      }
+    }
+  }
+
   private async downloadOnlinePack(): Promise<void> {
     this.downloading = true;
     this.modalError = null;
@@ -3165,8 +3864,10 @@ export class SilverPalaceApp {
 
     try {
       const pack = await invoke<PackData>('download_online_pack');
+      setPackAssetRevision(String(Date.now()));
       this.pack = pack;
       this.rebuildSearchIndex();
+      this.recomputeSearchMatches();
       this.visionReady = false;
       this.mapCanvas.setPack(pack);
       this.startVisionReadyPoll();
@@ -3185,8 +3886,10 @@ export class SilverPalaceApp {
     this.modalError = null;
     try {
       const pack = await invoke<PackData>('select_local_pack_dir', { path });
+      setPackAssetRevision(String(Date.now()));
       this.pack = pack;
       this.rebuildSearchIndex();
+      this.recomputeSearchMatches();
       this.visionReady = false;
       this.mapCanvas.setPack(pack);
       this.startVisionReadyPoll();
@@ -3326,11 +4029,20 @@ export class SilverPalaceApp {
   }
 
   private showStatusBanner(msg: string): void {
-    this.statusBannerEl.textContent = msg;
-    this.statusBannerEl.classList.add('show');
+    const overModal = this.modalVisible || this.diagnosticModal?.isVisible();
+    if (overModal) {
+      this.statusBannerEl.classList.remove('show');
+      this.modalToastBannerEl.textContent = msg;
+      this.modalToastBannerEl.classList.add('show');
+    } else {
+      this.modalToastBannerEl.classList.remove('show');
+      this.statusBannerEl.textContent = msg;
+      this.statusBannerEl.classList.add('show');
+    }
     if (this.statusTimer) window.clearTimeout(this.statusTimer);
     this.statusTimer = window.setTimeout(() => {
       this.statusBannerEl.classList.remove('show');
+      this.modalToastBannerEl.classList.remove('show');
     }, 3000);
   }
 
@@ -3574,6 +4286,33 @@ export class SilverPalaceApp {
     });
   }
 
+  private async refreshDiagnosticSummary(): Promise<void> {
+    try {
+      this.diagnosticSnapshot = await invoke<TrackingDiagnosticSnapshot>('get_tracking_diagnostics');
+      if (this.modalVisible) {
+        this.renderModal();
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  private openDiagnosticModal(): void {
+    this.diagnosticModal.open(this.config);
+  }
+
+  private async changeCaptureBackend(mode: CaptureBackendMode): Promise<void> {
+    await this.patchConfig({ captureBackend: mode });
+    this.diagnosticModal.syncBackendConfig(mode);
+    const labels: Record<CaptureBackendMode, string> = {
+      auto: '自动（优先 GDI，HDR/异常自动切 WGC）',
+      gdi: '仅 GDI（标准极速）',
+      wgc: '强制 WGC（HDR 色调映射 + 穿透捕获）',
+    };
+    this.showStatusBanner(`截屏后端已切换：${labels[mode]}`);
+    await this.refreshDiagnosticSummary();
+  }
+
   private renderModal(): void {
     this.setupModal.render({
       visible: this.modalVisible,
@@ -3582,9 +4321,12 @@ export class SilverPalaceApp {
       progress: this.progress,
       downloading: this.downloading,
       downloadProgress: this.downloadProgress,
+      packUpdateStatus: this.packUpdateStatus,
       updateStatus: this.updateStatus,
+      diagnostic: this.diagnosticSnapshot,
       errorMessage: this.modalError,
       hotkeyWarning: this.hotkeyWarning,
+      hudHotkeyWarning: this.hudHotkeyWarning,
       instant: this.selftestMode,
     });
   }

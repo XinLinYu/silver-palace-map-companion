@@ -1,32 +1,55 @@
+pub mod diagnostics;
 pub mod hotkey_win32;
 pub mod minimap_tracker;
 pub mod pack_loader;
+pub mod proximity_hud;
 pub mod screen_capture;
 pub mod storage;
 pub mod updater;
 pub mod vision_sync;
+pub mod wgc_capture;
 
-use hotkey_win32::{HotkeyAction, HotkeyController, HotkeyStatus};
+use diagnostics::{
+    encode_preview_jpeg_data_url, evaluate_roi_on_wide_frame, resolve_roi_for_client,
+    run_auto_calibrate_on_wide_frame, stage_label_and_detail, AutoCalibrateResult,
+    CachedWideSnapshot, DiagnosticPreviewPayload, HotkeyProbeResult, RoiTestResult,
+    TrackingDiagnosticSnapshot,
+};
+use hotkey_win32::{
+    check_primary_vs_hud_hotkey_conflict, format_hud_hotkey_warning, parse_hotkey_spec,
+    validate_primary_hotkey_spec, HotkeyAction, HotkeyController, HotkeyStatus,
+    HudHotkeySyncReport,
+};
 use minimap_tracker::{
     now_epoch_ms, MinimapTrackerCore, PlayerPosePayload, TrackingAvailabilityPayload,
     TrackingAvailabilityTracker,
 };
 use pack_loader::{
-    download_core_pack, parse_pack_from_dir, resolve_or_fetch_pack_asset,
-    try_resolve_local_pack_asset, PackData,
+    check_latest_upstream_sha, download_core_pack_for_ref, parse_pack_from_dir,
+    read_installed_pack_ref, resolve_or_fetch_pack_asset, try_resolve_local_pack_asset, PackData,
+    PackUpdateStatusPayload,
+};
+use proximity_hud::{
+    resolve_marker_elevation, HudGeometry, ProximityEngine, ProximityHudPayload,
+    HUD_DEFAULT_MAX_HEIGHT, HUD_DEFAULT_WIDTH, HUD_MAX_HEIGHT, HUD_MAX_WIDTH, HUD_MIN_HEIGHT,
+    HUD_MIN_WIDTH,
 };
 use screen_capture::{
-    capture_rect_rgba, capture_rect_rgba_reuse, compute_minimap_roi_spec,
-    detect_game_client_or_desktop_rect, detect_unoccluded_game_minimap, find_game_window_hwnd,
-    MinimapCaptureGate, ScreenRect,
+    capture_game_rect_rgba_unified, capture_game_rect_rgba_unified_opts, capture_rect_rgba,
+    compute_default_roi_calibration, compute_minimap_roi_spec_with_calibration,
+    compute_wide_minimap_search_rect, detect_game_client_or_desktop_rect, find_game_window_hwnd,
+    inspect_game_window, is_abnormal_flat_rgba, resolve_capture_decision, EffectiveCaptureBackend,
+    MinimapRoiSpec, ScreenRect,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use storage::{
-    load_config, load_progress, save_config, save_progress, AppConfig, ConfigPatch, ImportSummary,
-    ProgressStore, ProgressSummary, WindowRect,
+    aspect_bucket_key, load_config, load_progress, normalize_hud_hotkey_modifier, save_config,
+    save_progress, AppConfig, ConfigPatch, ImportSummary, MinimapRoiCalibration, ProgressStore,
+    ProgressSummary, WindowRect,
 };
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -35,7 +58,10 @@ use updater::{
     cleanup_previous_update_artifacts, download_and_verify_update, fetch_latest_manifest,
     is_newer_version, launch_staged_update_installer, UpdateStatusPayload, CURRENT_APP_VERSION,
 };
-use vision_sync::{extract_hud_minimap_patch, MapFeatureIndex, ViewportMatchResult};
+use vision_sync::{
+    auto_detect_minimap_in_wide_crop, extract_hud_minimap_patch, HudGateReject, MapFeatureIndex,
+    ViewportMatchResult,
+};
 
 #[derive(Debug, Clone)]
 pub struct PackRouteSnapshot {
@@ -62,18 +88,31 @@ pub struct ThemeChangedPayload {
     pub accent_preset: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HudBootstrapPayload {
+    pub theme_mode: String,
+    pub accent_preset: String,
+    pub interactive: bool,
+    pub geometry: HudGeometry,
+    pub snapshot: ProximityHudPayload,
+}
+
 pub struct AppState {
     pub data_dir: PathBuf,
     pub cache_dir: PathBuf,
     pub config: Mutex<AppConfig>,
     pub pack_route: Mutex<PackRouteSnapshot>,
     pub progress: Mutex<ProgressStore>,
-    pub pack: Mutex<Option<PackData>>,
+    pub pack: Mutex<Option<Arc<PackData>>>,
     pub vision_index: Mutex<Option<Arc<MapFeatureIndex>>>,
     pub tracker: Mutex<MinimapTrackerCore>,
     pub availability: Mutex<TrackingAvailabilityTracker>,
+    pub proximity_hud: Mutex<ProximityEngine>,
     pub update_status: Mutex<UpdateStatusPayload>,
     pub update_busy: AtomicBool,
+    pub pack_update_status: Mutex<PackUpdateStatusPayload>,
+    pub pack_update_busy: AtomicBool,
     pub last_game_client_rect: Mutex<Option<ScreenRect>>,
     pub last_external_hwnd: AtomicIsize,
     pub last_fg_checked_hwnd: AtomicIsize,
@@ -81,6 +120,10 @@ pub struct AppState {
     pub mini_pill_mode: Mutex<bool>,
     pub pill_preferred: AtomicBool,
     pub pill_click_through: AtomicBool,
+    pub hud_visible: AtomicBool,
+    pub hud_click_through: AtomicBool,
+    pub hud_visible_height: AtomicU64,
+    pub hud_resizing: AtomicBool,
     pub last_pill_pos_save_ms: AtomicU64,
     pub minimized_by_anim: AtomicBool,
     pub transition_busy: AtomicBool,
@@ -88,6 +131,11 @@ pub struct AppState {
     pub pending_expand_ack: Mutex<Option<(u64, tokio::sync::oneshot::Sender<()>)>>,
     pub hotkeys: Mutex<Option<HotkeyController>>,
     pub hotkey_status: Mutex<HotkeyStatus>,
+    pub hud_hotkey_warning: Mutex<Option<String>>,
+    pub gdi_anomaly_fallback: AtomicBool,
+    pub runtime_auto_roi: Mutex<BTreeMap<String, MinimapRoiCalibration>>,
+    pub diagnostic: Mutex<TrackingDiagnosticSnapshot>,
+    pub diagnostic_wide_cache: Mutex<Option<CachedWideSnapshot>>,
     pub tray_items: Mutex<Option<(MenuItem<tauri::Wry>, MenuItem<tauri::Wry>)>>,
     pub selftest_mode: bool,
 }
@@ -253,10 +301,23 @@ pub struct AppBootstrapPayload {
     pub vision_ready: bool,
     pub mini_pill_mode: bool,
     pub hotkey_warning: Option<String>,
+    pub hud_hotkey_warning: Option<String>,
     pub selftest_mode: bool,
     pub player_pose: PlayerPosePayload,
     pub tracking_availability: TrackingAvailabilityPayload,
     pub update_status: UpdateStatusPayload,
+    pub pack_update_status: PackUpdateStatusPayload,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PackUpdatedPayload {
+    pub pack: PackData,
+    pub revision: String,
+    pub total_markers: usize,
+    pub previous_markers: usize,
+    pub map_images_changed: bool,
+    pub silent: bool,
 }
 
 fn resolve_pack_route_snapshot(cfg: &AppConfig, cache_dir: &Path) -> PackRouteSnapshot {
@@ -381,7 +442,7 @@ fn clamp_pos_to_monitor(
     (x.max(0), y.max(0))
 }
 
-fn build_vision_index_in_background(app: AppHandle, pack: PackData) {
+fn build_vision_index_in_background(app: AppHandle, pack: Arc<PackData>) {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
         let cache_file = feature_index_cache_path(&state.data_dir);
@@ -954,6 +1015,642 @@ fn move_pill_window_no_activate(pill_win: &tauri::WebviewWindow, x: i32, y: i32)
 }
 
 #[cfg(windows)]
+fn configure_hud_window_exstyle(
+    hud_win: &tauri::WebviewWindow,
+    click_through: bool,
+    always_on_top: bool,
+) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, GWL_STYLE,
+        HWND_NOTOPMOST, HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+        SWP_NOSENDCHANGING, SWP_NOSIZE, WS_CAPTION, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+        WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP,
+        WS_SYSMENU, WS_THICKFRAME,
+    };
+
+    let Ok(hwnd) = hud_win.hwnd() else {
+        return;
+    };
+    let raw_hwnd = hwnd.0 as windows_sys::Win32::Foundation::HWND;
+
+    unsafe {
+        let style = GetWindowLongPtrW(raw_hwnd, GWL_STYLE);
+        let strip_mask =
+            (WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU) as isize;
+        let next_style = (style & !strip_mask) | (WS_POPUP as isize);
+        if next_style != style {
+            SetWindowLongPtrW(raw_hwnd, GWL_STYLE, next_style);
+        }
+
+        let ex = GetWindowLongPtrW(raw_hwnd, GWL_EXSTYLE);
+        let base_flags = (WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW) as isize;
+        let next_ex = if click_through {
+            (ex | base_flags) | (WS_EX_TRANSPARENT as isize)
+        } else {
+            (ex | base_flags) & !(WS_EX_TRANSPARENT as isize)
+        };
+        if next_ex != ex {
+            SetWindowLongPtrW(raw_hwnd, GWL_EXSTYLE, next_ex);
+        }
+
+        let z_after = if always_on_top {
+            HWND_TOPMOST
+        } else {
+            HWND_NOTOPMOST
+        };
+        let _ = SetWindowPos(
+            raw_hwnd,
+            z_after,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_NOSENDCHANGING,
+        );
+    }
+}
+
+#[cfg(not(windows))]
+fn configure_hud_window_exstyle(
+    _hud_win: &tauri::WebviewWindow,
+    _click_through: bool,
+    _always_on_top: bool,
+) {
+}
+
+#[cfg(windows)]
+fn apply_hud_window_rect_no_activate(
+    hud_win: &tauri::WebviewWindow,
+    rect: &WindowRect,
+    always_on_top: bool,
+) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SetWindowPos, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOSENDCHANGING,
+    };
+
+    let Ok(hwnd) = hud_win.hwnd() else {
+        return;
+    };
+    let raw_hwnd = hwnd.0 as windows_sys::Win32::Foundation::HWND;
+    let z_after = if always_on_top {
+        HWND_TOPMOST
+    } else {
+        HWND_NOTOPMOST
+    };
+    unsafe {
+        let _ = SetWindowPos(
+            raw_hwnd,
+            z_after,
+            rect.x,
+            rect.y,
+            rect.width.max(1) as i32,
+            rect.height.max(1) as i32,
+            SWP_NOACTIVATE | SWP_NOSENDCHANGING,
+        );
+    }
+}
+
+#[cfg(not(windows))]
+fn apply_hud_window_rect_no_activate(
+    hud_win: &tauri::WebviewWindow,
+    rect: &WindowRect,
+    _always_on_top: bool,
+) {
+    let _ = hud_win.set_position(tauri::Position::Physical(tauri::PhysicalPosition::new(
+        rect.x, rect.y,
+    )));
+    let _ = hud_win.set_size(tauri::Size::Physical(tauri::PhysicalSize::new(
+        rect.width.max(1),
+        rect.height.max(1),
+    )));
+}
+
+#[cfg(windows)]
+fn show_hud_window_no_activate(
+    hud_win: &tauri::WebviewWindow,
+    click_through: bool,
+    always_on_top: bool,
+) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_SHOWNOACTIVATE};
+
+    configure_hud_window_exstyle(hud_win, click_through, always_on_top);
+    if let Ok(hwnd) = hud_win.hwnd() {
+        let raw_hwnd = hwnd.0 as windows_sys::Win32::Foundation::HWND;
+        unsafe {
+            let _ = ShowWindow(raw_hwnd, SW_SHOWNOACTIVATE);
+        }
+    }
+    configure_hud_window_exstyle(hud_win, click_through, always_on_top);
+}
+
+#[cfg(not(windows))]
+fn show_hud_window_no_activate(
+    hud_win: &tauri::WebviewWindow,
+    _click_through: bool,
+    _always_on_top: bool,
+) {
+    let _ = hud_win.show();
+}
+
+#[cfg(windows)]
+fn hide_hud_window_cleanly(hud_win: &tauri::WebviewWindow) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE};
+
+    if let Ok(hwnd) = hud_win.hwnd() {
+        let raw_hwnd = hwnd.0 as windows_sys::Win32::Foundation::HWND;
+        unsafe {
+            let _ = ShowWindow(raw_hwnd, SW_HIDE);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn hide_hud_window_cleanly(hud_win: &tauri::WebviewWindow) {
+    let _ = hud_win.hide();
+}
+
+#[cfg(windows)]
+fn work_area_and_scale_for_phys_point(
+    window: &tauri::WebviewWindow,
+    phys_x: i32,
+    phys_y: i32,
+) -> (WindowRect, f64) {
+    use windows_sys::Win32::Foundation::POINT;
+    use windows_sys::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    };
+
+    let fallback_scale = window.scale_factor().unwrap_or(1.0).max(0.5);
+    let mut work = WindowRect {
+        x: 0,
+        y: 0,
+        width: 1920,
+        height: 1080,
+    };
+    unsafe {
+        let hmon = MonitorFromPoint(POINT { x: phys_x, y: phys_y }, MONITOR_DEFAULTTONEAREST);
+        let mut mi: MONITORINFO = std::mem::zeroed();
+        mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        if GetMonitorInfoW(hmon, &mut mi) != 0 {
+            work = WindowRect {
+                x: mi.rcWork.left,
+                y: mi.rcWork.top,
+                width: (mi.rcWork.right - mi.rcWork.left).max(320) as u32,
+                height: (mi.rcWork.bottom - mi.rcWork.top).max(240) as u32,
+            };
+        }
+    }
+
+    let monitors = window.available_monitors().unwrap_or_default();
+    let matched_scale = monitors
+        .into_iter()
+        .find(|m| {
+            let mp = m.position();
+            let ms = m.size();
+            phys_x >= mp.x
+                && phys_x < mp.x + ms.width as i32
+                && phys_y >= mp.y
+                && phys_y < mp.y + ms.height as i32
+        })
+        .map(|m| m.scale_factor())
+        .unwrap_or(fallback_scale)
+        .max(0.5);
+
+    (work, matched_scale)
+}
+
+#[cfg(not(windows))]
+fn work_area_and_scale_for_phys_point(
+    window: &tauri::WebviewWindow,
+    _phys_x: i32,
+    _phys_y: i32,
+) -> (WindowRect, f64) {
+    let scale = window.scale_factor().unwrap_or(1.0).max(0.5);
+    if let Ok(Some(mon)) = window.primary_monitor() {
+        let mp = mon.position();
+        let ms = mon.size();
+        return (
+            WindowRect {
+                x: mp.x,
+                y: mp.y,
+                width: ms.width.max(320),
+                height: ms.height.max(240),
+            },
+            mon.scale_factor().max(0.5),
+        );
+    }
+    (
+        WindowRect {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        },
+        scale,
+    )
+}
+
+fn compute_hud_geometry_clamped(
+    hud_win: &tauri::WebviewWindow,
+    state: &AppState,
+    desired_logical_x: i32,
+    desired_logical_y: i32,
+    desired_width: u32,
+    desired_max_height: u32,
+    desired_visible_height: u32,
+) -> (HudGeometry, WindowRect) {
+    let width = desired_width.clamp(HUD_MIN_WIDTH, HUD_MAX_WIDTH);
+    let max_height = desired_max_height.clamp(HUD_MIN_HEIGHT, HUD_MAX_HEIGHT);
+    let visible_height = desired_visible_height.clamp(56, max_height.saturating_add(72));
+
+    let base_scale = hud_win.scale_factor().unwrap_or(1.0).max(0.5);
+    let probe_phys_x = (desired_logical_x as f64 * base_scale).round() as i32;
+    let probe_phys_y = (desired_logical_y as f64 * base_scale).round() as i32;
+    let (work, scale) = work_area_and_scale_for_phys_point(hud_win, probe_phys_x, probe_phys_y);
+
+    let margin = (8.0 * scale).round() as i32;
+    let phys_w = ((width as f64) * scale).round().max(120.0) as u32;
+    let phys_h = ((visible_height as f64) * scale).round().max(56.0) as u32;
+    let min_x = work.x + margin;
+    let min_y = work.y + margin;
+    let max_x = (work.x + work.width as i32 - phys_w as i32 - margin).max(min_x);
+    let max_y = (work.y + work.height as i32 - phys_h as i32 - margin).max(min_y);
+
+    let mut phys_x = ((desired_logical_x as f64) * scale)
+        .round()
+        .clamp(min_x as f64, max_x as f64) as i32;
+    let mut phys_y = ((desired_logical_y as f64) * scale)
+        .round()
+        .clamp(min_y as f64, max_y as f64) as i32;
+
+    // Minimap safe-zone avoidance: never let the HUD overlap the game's top-left minimap ROI
+    let mut avoided_minimap = false;
+    let game_client_opt = state
+        .last_game_client_rect
+        .lock()
+        .ok()
+        .and_then(|g| *g)
+        .or_else(|| screen_capture::primary_desktop_rect().ok());
+    if let Some(client_rc) = game_client_opt {
+        let (spec, _, _, _) = resolve_calibrated_roi_spec(state, client_rc);
+        let roi = spec.capture_rect;
+        let pad = (10.0 * scale).round() as i32;
+        let safe_roi = ScreenRect {
+            x: roi.x - pad,
+            y: roi.y - pad,
+            w: roi.w.saturating_add((pad * 2) as u32),
+            h: roi.h.saturating_add((pad * 2) as u32),
+        };
+        let hud_rc = ScreenRect {
+            x: phys_x,
+            y: phys_y,
+            w: phys_w,
+            h: phys_h,
+        };
+        if hud_rc.intersects(&safe_roi) {
+            avoided_minimap = true;
+            let shift_right = safe_roi.x + safe_roi.w as i32 + (12.0 * scale).round() as i32;
+            if shift_right <= max_x {
+                phys_x = shift_right;
+            } else {
+                let shift_down = safe_roi.y + safe_roi.h as i32 + (12.0 * scale).round() as i32;
+                phys_y = shift_down.clamp(min_y, max_y);
+            }
+        }
+    }
+
+    let logical_x = (phys_x as f64 / scale).round() as i32;
+    let logical_y = (phys_y as f64 / scale).round() as i32;
+    (
+        HudGeometry {
+            x: logical_x,
+            y: logical_y,
+            width,
+            max_height,
+            visible_height,
+            avoided_minimap,
+        },
+        WindowRect {
+            x: phys_x,
+            y: phys_y,
+            width: phys_w,
+            height: phys_h,
+        },
+    )
+}
+
+fn resolve_current_hud_geometry(
+    hud_win: &tauri::WebviewWindow,
+    state: &AppState,
+    override_visible_height: Option<u32>,
+) -> (HudGeometry, WindowRect) {
+    let vis_h = override_visible_height
+        .unwrap_or_else(|| state.hud_visible_height.load(Ordering::Relaxed) as u32)
+        .max(64);
+    let (saved_bounds, saved_pill_pos) = state
+        .config
+        .lock()
+        .map(|c| (c.hud_bounds.clone(), c.pill_position))
+        .unwrap_or((None, None));
+
+    if let Some(b) = saved_bounds {
+        return compute_hud_geometry_clamped(hud_win, state, b.x, b.y, b.width, b.height, vis_h);
+    }
+
+    // Default dock: directly beneath the floating orb on the right edge of the primary monitor
+    let scale = hud_win
+        .primary_monitor()
+        .ok()
+        .flatten()
+        .map(|m| m.scale_factor())
+        .unwrap_or_else(|| hud_win.scale_factor().unwrap_or(1.0))
+        .max(0.5);
+    let (pill_x_phys, pill_y_phys) = if let Some([px, py]) = saved_pill_pos {
+        if px > -20000 && py > -20000 {
+            (px, py)
+        } else {
+            (0, 0)
+        }
+    } else if let Ok(Some(mon)) = hud_win.primary_monitor() {
+        let mp = mon.position();
+        let ms = mon.size();
+        let mx = (64.0 * scale).round() as i32;
+        let my = (96.0 * scale).round() as i32;
+        ((mp.x + ms.width as i32 - mx).max(mp.x), mp.y + my)
+    } else {
+        (1600, 96)
+    };
+
+    let pill_right_log = ((pill_x_phys as f64) / scale).round() as i32 + 44;
+    let pill_bottom_log = ((pill_y_phys as f64) / scale).round() as i32 + 44;
+    let default_x = pill_right_log - HUD_DEFAULT_WIDTH as i32;
+    let default_y = pill_bottom_log + 10;
+
+    compute_hud_geometry_clamped(
+        hud_win,
+        state,
+        default_x,
+        default_y,
+        HUD_DEFAULT_WIDTH,
+        HUD_DEFAULT_MAX_HEIGHT,
+        vis_h,
+    )
+}
+
+fn set_and_emit_hud_hotkey_warning(app: &AppHandle, next: Option<String>) {
+    let state = app.state::<AppState>();
+    let changed = if let Ok(mut guard) = state.hud_hotkey_warning.lock() {
+        if *guard != next {
+            *guard = next.clone();
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    if changed {
+        let _ = app.emit_to("main", "hud-hotkey-warning-changed", next);
+    }
+}
+
+fn probe_and_emit_hud_hotkey_warning(app: &AppHandle, cfg: &AppConfig) {
+    let next = if cfg.hud_hotkey_enabled {
+        let state = app.state::<AppState>();
+        let report = if let Ok(hk) = state.hotkeys.lock() {
+            hk.as_ref().map(|ctrl| {
+                ctrl.probe_hud_hotkeys(&cfg.hud_hotkey_modifier, cfg.hud_max_items as usize)
+            })
+        } else {
+            None
+        };
+        report.and_then(|rep| {
+            format_hud_hotkey_warning(&cfg.hud_hotkey_modifier, &rep.failed_slots, rep.undo_failed)
+        })
+    } else {
+        None
+    };
+    set_and_emit_hud_hotkey_warning(app, next);
+}
+
+fn sync_hud_window_and_hotkeys(app: &AppHandle, force_window_sync: bool) {
+    let state = app.state::<AppState>();
+    let cfg = state.config.lock().map(|c| c.clone()).unwrap_or_default();
+    let is_pill = state.mini_pill_mode.lock().map(|g| *g).unwrap_or(false);
+    let main_hwnd_raw = state.main_hwnd.load(Ordering::Relaxed);
+    let (main_visible, _) = query_main_window_visibility_and_rect(main_hwnd_raw);
+    let avail_status = state
+        .availability
+        .lock()
+        .map(|a| a.payload().status)
+        .unwrap_or_else(|_| "idle".to_string());
+    let in_room = avail_status == "in_room";
+
+    let allow_visible = !state.selftest_mode
+        && cfg.hud_enabled
+        && cfg.live_track_player
+        && (is_pill || !main_visible || cfg.hud_always_show_dual_screen)
+        && (avail_status == "tracking" || avail_status == "in_room");
+
+    let now = now_epoch_ms();
+
+    // Fast path: when HUD cannot be shown, skip locking pack/progress/tracker entirely (zero clones!)
+    let (mut payload, mut should_emit) = if !allow_visible {
+        let Ok(mut engine) = state.proximity_hud.lock() else {
+            return;
+        };
+        engine.evaluate_hidden(&cfg, now)
+    } else {
+        let pose_opt = state
+            .tracker
+            .lock()
+            .ok()
+            .and_then(|tr| tr.latest_hud_pose(in_room));
+        let pack_opt = state.pack.lock().ok().and_then(|g| g.clone());
+        match pack_opt.as_ref() {
+            Some(pack) => {
+                // Strict lock order: `progress` -> `proximity_hud` (borrows ProgressStore with zero clones)
+                let Ok(progress_guard) = state.progress.lock() else {
+                    return;
+                };
+                let Ok(mut engine) = state.proximity_hud.lock() else {
+                    return;
+                };
+                engine.evaluate(
+                    pose_opt.as_ref(),
+                    pack,
+                    &progress_guard,
+                    &cfg,
+                    true,
+                    now,
+                )
+            }
+            None => {
+                let Ok(mut engine) = state.proximity_hud.lock() else {
+                    return;
+                };
+                engine.evaluate_hidden(&cfg, now)
+            }
+        }
+    };
+
+    let active_slots = if payload.visible && cfg.hud_hotkey_enabled {
+        payload.items.len()
+    } else {
+        0
+    };
+    let undo_active = payload.visible && cfg.hud_hotkey_enabled && payload.undo.is_some();
+    let hk_report = if let Ok(hk) = state.hotkeys.lock() {
+        hk.as_ref()
+            .map(|ctrl| ctrl.sync_hud_hotkeys(&cfg.hud_hotkey_modifier, active_slots, undo_active))
+            .unwrap_or_default()
+    } else {
+        HudHotkeySyncReport::default()
+    };
+
+    if let Ok(mut engine) = state.proximity_hud.lock() {
+        if engine.apply_hotkey_conflicts(hk_report.failed_slots.clone(), hk_report.undo_failed) {
+            should_emit = true;
+        }
+        payload = engine.current_snapshot();
+    }
+
+    if !hk_report.failed_slots.is_empty() || hk_report.undo_failed {
+        let warn = format_hud_hotkey_warning(
+            &cfg.hud_hotkey_modifier,
+            &hk_report.failed_slots,
+            hk_report.undo_failed,
+        );
+        set_and_emit_hud_hotkey_warning(app, warn);
+    } else if undo_active && hk_report.undo_registered && active_slots >= cfg.hud_max_items as usize {
+        set_and_emit_hud_hotkey_warning(app, None);
+    }
+
+    let prev_vis = state.hud_visible.swap(payload.visible, Ordering::SeqCst);
+    let vis_changed = prev_vis != payload.visible;
+
+    if payload.visible {
+        if should_emit || vis_changed || force_window_sync {
+            let _ = app.emit_to("hud", "proximity-hud-updated", payload.clone());
+        }
+        if vis_changed || force_window_sync {
+            let interactive = query_pill_should_be_interactive();
+            let want_ct = !interactive;
+            state.hud_click_through.store(want_ct, Ordering::SeqCst);
+            let _ = app.emit_to("hud", "hud-interactive-changed", interactive);
+            let app_c = app.clone();
+            let aot = cfg.always_on_top;
+            let _ = app.run_on_main_thread(move || {
+                let st = app_c.state::<AppState>();
+                if !st.hud_visible.load(Ordering::Relaxed) {
+                    return;
+                }
+                if let Some(hud_win) = app_c.get_webview_window("hud") {
+                    let (_, phys_rect) = resolve_current_hud_geometry(&hud_win, &st, None);
+                    disable_dwm_transitions(&hud_win);
+                    apply_hud_window_rect_no_activate(&hud_win, &phys_rect, aot);
+                    show_hud_window_no_activate(&hud_win, want_ct, aot);
+                }
+            });
+        }
+    } else if vis_changed || force_window_sync {
+        let _ = app.emit_to("hud", "proximity-hud-updated", payload);
+        let app_c = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            if let Some(hud_win) = app_c.get_webview_window("hud") {
+                if hud_win.is_visible().unwrap_or(false) {
+                    hide_hud_window_cleanly(&hud_win);
+                }
+            }
+        });
+    }
+}
+
+fn perform_hud_quick_mark_marker(
+    app: &AppHandle,
+    marker_id: &str,
+) -> Result<ProgressSummary, String> {
+    let state = app.state::<AppState>();
+    let marker_opt = state
+        .pack
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().and_then(|p| p.markers.iter().find(|m| m.id == marker_id).cloned()));
+
+    let (summary, elev_pair) = {
+        let mut store = state
+            .progress
+            .lock()
+            .map_err(|_| "进度锁获取失败".to_string())?;
+        let elev = marker_opt
+            .as_ref()
+            .map(|m| resolve_marker_elevation(m, &store.elevation_overrides));
+        store.set_collected(&[marker_id.to_string()], true, None);
+        save_progress(&state.data_dir, &store)?;
+        (store.to_summary(), elev)
+    };
+
+    if let (Some(marker), Some(elev)) = (marker_opt, elev_pair) {
+        if let Ok(mut engine) = state.proximity_hud.lock() {
+            engine.record_quick_mark(&marker, &elev.level, &elev.short_label, now_epoch_ms());
+        }
+    }
+
+    let _ = app.emit_to("main", "progress-synced", summary.clone());
+    sync_hud_window_and_hotkeys(app, false);
+
+    // Guarantee undo bar expires and unregisters Alt+X promptly after 5 seconds even if stationary/occluded
+    let app_timer = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(
+            proximity_hud::UNDO_TTL_MS + 80,
+        ))
+        .await;
+        sync_hud_window_and_hotkeys(&app_timer, false);
+    });
+
+    Ok(summary)
+}
+
+fn perform_hud_quick_mark_slot(app: &AppHandle, slot_index: usize) {
+    let state = app.state::<AppState>();
+    let marker_id = state
+        .proximity_hud
+        .lock()
+        .ok()
+        .and_then(|engine| engine.slot_marker_id(slot_index));
+    if let Some(id) = marker_id {
+        let _ = perform_hud_quick_mark_marker(app, &id);
+    }
+}
+
+fn perform_hud_quick_undo(app: &AppHandle) -> Result<Option<ProgressSummary>, String> {
+    let state = app.state::<AppState>();
+    let undone_id = state
+        .proximity_hud
+        .lock()
+        .ok()
+        .and_then(|mut engine| engine.consume_quick_undo(now_epoch_ms()));
+    let Some(marker_id) = undone_id else {
+        return Ok(None);
+    };
+
+    let summary = {
+        let mut store = state
+            .progress
+            .lock()
+            .map_err(|_| "进度锁获取失败".to_string())?;
+        store.set_collected(&[marker_id], false, None);
+        save_progress(&state.data_dir, &store)?;
+        store.to_summary()
+    };
+
+    let _ = app.emit_to("main", "progress-synced", summary.clone());
+    sync_hud_window_and_hotkeys(app, false);
+    Ok(Some(summary))
+}
+
+#[cfg(windows)]
 fn is_ignored_restore_class(class_name: &str) -> bool {
     matches!(
         class_name,
@@ -1426,12 +2123,12 @@ fn save_current_pill_position(window: &tauri::WebviewWindow, state: &AppState) {
 }
 
 fn show_main_window_cleanly(app: &AppHandle, main_win: &tauri::WebviewWindow, state: &AppState) {
-    let (was_max, opacity) = state
+    let (was_max, opacity, dual_screen) = state
         .config
         .lock()
         .ok()
-        .map(|cfg| (cfg.was_maximized, cfg.window_opacity))
-        .unwrap_or((true, 0.96));
+        .map(|cfg| (cfg.was_maximized, cfg.window_opacity, cfg.hud_always_show_dual_screen))
+        .unwrap_or((true, 0.96, false));
 
     if let Ok(mut g) = state.mini_pill_mode.lock() {
         *g = false;
@@ -1439,6 +2136,14 @@ fn show_main_window_cleanly(app: &AppHandle, main_win: &tauri::WebviewWindow, st
     if let Some(pill_win) = app.get_webview_window("pill") {
         if pill_win.is_visible().unwrap_or(false) {
             hide_pill_window_cleanly(&pill_win);
+        }
+    }
+    if !dual_screen {
+        state.hud_visible.store(false, Ordering::SeqCst);
+        if let Some(hud_win) = app.get_webview_window("hud") {
+            if hud_win.is_visible().unwrap_or(false) {
+                hide_hud_window_cleanly(&hud_win);
+            }
         }
     }
     state.minimized_by_anim.store(false, Ordering::SeqCst);
@@ -1622,9 +2327,9 @@ fn apply_viewport_player_calibration(app: &AppHandle, vp: &ViewportMatchResult) 
     }
 }
 
-/// Starts the 60ms lightweight guard that makes the floating pill 100% click-through
-/// while rotating camera in-game, unlocks it automatically when Alt is held or cursor is shown,
-/// and runs a ~1s self-healing watchdog ensuring the pill never drops off-screen, behind a
+/// Starts the 60ms lightweight guard that makes the floating pill AND proximity HUD 100% click-through
+/// while rotating camera in-game, unlocks them automatically when Alt is held or cursor is shown,
+/// and runs a ~1s self-healing watchdog ensuring neither overlay drops off-screen, behind a
 /// borderless DX12 game, or out of sync with the main map window.
 fn start_pill_clickthrough_guard(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
@@ -1633,15 +2338,17 @@ fn start_pill_clickthrough_guard(app: AppHandle) {
             let state = app.state::<AppState>();
             record_current_external_foreground(&state);
             let is_pill = state.mini_pill_mode.lock().map(|g| *g).unwrap_or(false);
-            if !is_pill {
+            let is_hud = state.hud_visible.load(Ordering::Relaxed);
+            if !is_pill && !is_hud {
                 watchdog_ticks = 0;
-                tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+                tokio::time::sleep(std::time::Duration::from_millis(320)).await;
                 continue;
             }
 
             let interactive = query_pill_should_be_interactive();
             let want_click_through = !interactive;
-            let prev_ct = state.pill_click_through.load(Ordering::Relaxed);
+            let prev_pill_ct = state.pill_click_through.load(Ordering::Relaxed);
+            let prev_hud_ct = state.hud_click_through.load(Ordering::Relaxed);
             let always_on_top = state
                 .config
                 .lock()
@@ -1649,17 +2356,47 @@ fn start_pill_clickthrough_guard(app: AppHandle) {
                 .unwrap_or(true);
             let busy = state.transition_busy.load(Ordering::Relaxed);
 
-            if want_click_through != prev_ct {
-                state
-                    .pill_click_through
-                    .store(want_click_through, Ordering::SeqCst);
+            let update_pill = is_pill && want_click_through != prev_pill_ct;
+            let update_hud = is_hud && want_click_through != prev_hud_ct;
+
+            if update_pill || update_hud {
+                if update_pill {
+                    state
+                        .pill_click_through
+                        .store(want_click_through, Ordering::SeqCst);
+                }
+                if update_hud {
+                    state
+                        .hud_click_through
+                        .store(want_click_through, Ordering::SeqCst);
+                }
                 let app_c = app.clone();
                 let _ = app.run_on_main_thread(move || {
-                    if let Some(pill_win) = app_c.get_webview_window("pill") {
-                        configure_pill_window_exstyle(&pill_win, want_click_through, always_on_top);
+                    if update_pill {
+                        if let Some(pill_win) = app_c.get_webview_window("pill") {
+                            configure_pill_window_exstyle(
+                                &pill_win,
+                                want_click_through,
+                                always_on_top,
+                            );
+                        }
+                    }
+                    if update_hud {
+                        if let Some(hud_win) = app_c.get_webview_window("hud") {
+                            configure_hud_window_exstyle(
+                                &hud_win,
+                                want_click_through,
+                                always_on_top,
+                            );
+                        }
                     }
                 });
-                let _ = app.emit("pill-interactive-changed", interactive);
+                if update_pill {
+                    let _ = app.emit_to("pill", "pill-interactive-changed", interactive);
+                }
+                if update_hud {
+                    let _ = app.emit_to("hud", "hud-interactive-changed", interactive);
+                }
             }
 
             watchdog_ticks = watchdog_ticks.wrapping_add(1);
@@ -1671,42 +2408,71 @@ fn start_pill_clickthrough_guard(app: AppHandle) {
                         return;
                     }
                     let still_pill = st.mini_pill_mode.lock().map(|g| *g).unwrap_or(false);
-                    if !still_pill {
-                        return;
-                    }
-                    // Self-heal broken mutual exclusion if `main` became visible while pill flag stayed true
-                    if let Some(main_win) = app_w.get_webview_window("main") {
-                        if main_win.is_visible().unwrap_or(false)
-                            && !main_win.is_minimized().unwrap_or(false)
-                        {
-                            if let Ok(mut g) = st.mini_pill_mode.lock() {
-                                *g = false;
+                    if still_pill {
+                        // Self-heal broken mutual exclusion if `main` became visible while pill flag stayed true
+                        if let Some(main_win) = app_w.get_webview_window("main") {
+                            if main_win.is_visible().unwrap_or(false)
+                                && !main_win.is_minimized().unwrap_or(false)
+                            {
+                                if let Ok(mut g) = st.mini_pill_mode.lock() {
+                                    *g = false;
+                                }
+                                if let Some(pill_win) = app_w.get_webview_window("pill") {
+                                    hide_pill_window_cleanly(&pill_win);
+                                }
+                                let _ = app_w.emit("pill-mode-changed", false);
+                                return;
                             }
-                            if let Some(pill_win) = app_w.get_webview_window("pill") {
-                                hide_pill_window_cleanly(&pill_win);
+                        }
+                        if let Some(pill_win) = app_w.get_webview_window("pill") {
+                            let visible = pill_win.is_visible().unwrap_or(false);
+                            let scale = pill_win.scale_factor().unwrap_or(1.0);
+                            let pill_phys = (44.0 * scale).round() as i32;
+                            if let Ok(pos) = pill_win.outer_position() {
+                                let (cx, cy) = clamp_pos_to_monitor(
+                                    &pill_win, pos.x, pos.y, pill_phys, pill_phys,
+                                );
+                                if (cx - pos.x).abs() > 2 || (cy - pos.y).abs() > 2 {
+                                    move_pill_window_no_activate(&pill_win, cx, cy);
+                                }
+                            } else {
+                                position_pill_window(&pill_win, &st);
                             }
-                            let _ = app_w.emit("pill-mode-changed", false);
-                            return;
+                            if !visible {
+                                show_pill_window_no_activate(
+                                    &pill_win,
+                                    want_click_through,
+                                    always_on_top,
+                                );
+                            } else {
+                                configure_pill_window_exstyle(
+                                    &pill_win,
+                                    want_click_through,
+                                    always_on_top,
+                                );
+                            }
                         }
                     }
-                    if let Some(pill_win) = app_w.get_webview_window("pill") {
-                        let visible = pill_win.is_visible().unwrap_or(false);
-                        let scale = pill_win.scale_factor().unwrap_or(1.0);
-                        let pill_phys = (44.0 * scale).round() as i32;
-                        if let Ok(pos) = pill_win.outer_position() {
-                            let (cx, cy) = clamp_pos_to_monitor(
-                                &pill_win, pos.x, pos.y, pill_phys, pill_phys,
-                            );
-                            if (cx - pos.x).abs() > 2 || (cy - pos.y).abs() > 2 {
-                                move_pill_window_no_activate(&pill_win, cx, cy);
+
+                    let still_hud = st.hud_visible.load(Ordering::Relaxed);
+                    if still_hud && !st.hud_resizing.load(Ordering::Relaxed) {
+                        if let Some(hud_win) = app_w.get_webview_window("hud") {
+                            let visible = hud_win.is_visible().unwrap_or(false);
+                            if !visible {
+                                let (_, phys_rect) = resolve_current_hud_geometry(&hud_win, &st, None);
+                                apply_hud_window_rect_no_activate(&hud_win, &phys_rect, always_on_top);
+                                show_hud_window_no_activate(
+                                    &hud_win,
+                                    want_click_through,
+                                    always_on_top,
+                                );
+                            } else {
+                                configure_hud_window_exstyle(
+                                    &hud_win,
+                                    want_click_through,
+                                    always_on_top,
+                                );
                             }
-                        } else {
-                            position_pill_window(&pill_win, &st);
-                        }
-                        if !visible {
-                            show_pill_window_no_activate(&pill_win, want_click_through, always_on_top);
-                        } else {
-                            configure_pill_window_exstyle(&pill_win, want_click_through, always_on_top);
                         }
                     }
                 });
@@ -1726,12 +2492,134 @@ fn emit_availability_if_changed(
     }
 }
 
+fn lookup_roi_calibration_for_dims(
+    state: &AppState,
+    w: u32,
+    h: u32,
+) -> Option<MinimapRoiCalibration> {
+    let bucket = aspect_bucket_key(w, h);
+    if let Ok(cfg) = state.config.lock() {
+        if let Some(cal) = cfg.minimap_roi_profiles.get(&bucket).filter(|c| c.is_valid()) {
+            return Some(cal.sanitized());
+        }
+    }
+    if let Ok(auto_map) = state.runtime_auto_roi.lock() {
+        if let Some(cal) = auto_map.get(&bucket).filter(|c| c.is_valid()) {
+            return Some(cal.sanitized());
+        }
+    }
+    None
+}
+
+fn resolve_calibrated_roi_spec(
+    state: &AppState,
+    client: ScreenRect,
+) -> (MinimapRoiSpec, MinimapRoiCalibration, &'static str, String) {
+    let bucket = aspect_bucket_key(client.w, client.h);
+    if let Ok(cfg) = state.config.lock() {
+        if let Some(cal) = cfg
+            .minimap_roi_profiles
+            .get(&bucket)
+            .filter(|c| c.is_valid())
+        {
+            let clean = cal.sanitized();
+            let src = if clean.manual { "manual" } else { "auto" };
+            let spec = compute_minimap_roi_spec_with_calibration(client, Some(&clean));
+            return (spec, clean, src, bucket);
+        }
+    }
+    if let Ok(rt) = state.runtime_auto_roi.lock() {
+        if let Some(cal) = rt.get(&bucket).filter(|c| c.is_valid()) {
+            let clean = cal.sanitized();
+            let spec = compute_minimap_roi_spec_with_calibration(client, Some(&clean));
+            return (spec, clean, "auto", bucket);
+        }
+    }
+    let def_cal = compute_default_roi_calibration(client);
+    let spec = compute_minimap_roi_spec_with_calibration(client, None);
+    (spec, def_cal, "default", bucket)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn update_diagnostic_state(
+    state: &AppState,
+    capture_backend_cfg: &str,
+    active_backend: EffectiveCaptureBackend,
+    fallback_reason: Option<String>,
+    hdr_info: wgc_capture::MonitorHdrInfo,
+    game_title: Option<String>,
+    client_rect: Option<ScreenRect>,
+    roi_source: &str,
+    active_roi: Option<MinimapRoiCalibration>,
+    stage: &str,
+    confidence: f32,
+    capture_ms: f32,
+    match_ms: f32,
+    north_up: Option<bool>,
+    target_kind: &str,
+) {
+    let (cw, ch, bucket) = match client_rect {
+        Some(rc) if rc.w > 0 && rc.h > 0 => (rc.w, rc.h, aspect_bucket_key(rc.w, rc.h)),
+        _ => (0, 0, "16:9".to_string()),
+    };
+    let caps = wgc_capture::query_wgc_capabilities();
+    let now = now_epoch_ms();
+    let backend_str = active_backend.as_str();
+    if let Ok(mut diag) = state.diagnostic.lock() {
+        let stage_meta_changed = diag.stage != stage
+            || diag.active_backend != backend_str
+            || diag.hdr_enabled != hdr_info.hdr_enabled
+            || diag.aspect_bucket != bucket
+            || diag.stage_detail.is_empty();
+        if stage_meta_changed {
+            let (stage_label, stage_detail) =
+                stage_label_and_detail(stage, backend_str, hdr_info.hdr_enabled, &bucket);
+            diag.stage = stage.to_string();
+            diag.stage_label = stage_label.to_string();
+            diag.stage_detail = stage_detail;
+        }
+        if diag.capture_backend_config != capture_backend_cfg {
+            diag.capture_backend_config = capture_backend_cfg.to_string();
+        }
+        if diag.active_backend != backend_str {
+            diag.active_backend = backend_str.to_string();
+        }
+        diag.auto_fallback_reason = fallback_reason;
+        diag.hdr_supported = hdr_info.hdr_supported;
+        diag.hdr_enabled = hdr_info.hdr_enabled;
+        diag.sdr_white_nits = hdr_info.sdr_white_nits;
+        diag.wgc_supported = caps.supported;
+        diag.wgc_borderless_supported = caps.borderless_supported;
+        diag.game_detected = game_title.is_some();
+        diag.game_title = game_title;
+        diag.client_width = cw;
+        diag.client_height = ch;
+        if diag.aspect_bucket != bucket {
+            diag.aspect_bucket = bucket;
+        }
+        if diag.roi_source != roi_source {
+            diag.roi_source = roi_source.to_string();
+        }
+        if let Some(cal) = active_roi {
+            diag.active_roi = cal;
+        }
+        diag.confidence = confidence;
+        diag.capture_ms = capture_ms;
+        diag.match_ms = match_ms;
+        diag.north_up = north_up;
+        if diag.target_kind != target_kind {
+            diag.target_kind = target_kind.to_string();
+        }
+        diag.updated_at_ms = now;
+    }
+}
+
 /// Dedicated low-priority (`THREAD_PRIORITY_BELOW_NORMAL`) adaptive minimap tracker thread.
 /// - Gear 1 (Locked): 125ms (8 Hz) local ZNCC (< 0.35ms CPU) for smooth multi-loop circular trails.
 /// - Gear 2 (Unlocked / Unmapped Room): 750ms -> 1400ms throttled global search + static-frame skip.
-/// - Gear 3 (Occluded / Companion Open / Game Minimized): 0ms image capture & 0 IPC wakeups.
-/// - Reuses a single `RgbaImage` capture buffer (zero per-frame 200KB allocations) and drives the
-///   deterministic room-safe `TrackingAvailabilityTracker` so rooms NEVER emit false toasts.
+/// - Gear 3 (Occluded / Companion Open under GDI / Game Minimized): 0ms image capture & 0 IPC wakeups.
+/// - Unified GDI/WGC capture with automatic Win11 HDR tone-mapping, GDI anomaly failover, and
+///   low-frequency non-16:9 wide-region auto-adaptation.
 fn start_minimap_tracker_loop(app: AppHandle) {
     let _ = std::thread::Builder::new()
         .name("sp-minimap-tracker".to_string())
@@ -1745,6 +2633,10 @@ fn start_minimap_tracker_loop(app: AppHandle) {
             let mut static_skip_count = 0u32;
             let mut last_unmatched_sig: Option<[u8; 64]> = None;
             let mut capture_buf: Option<image::RgbaImage> = None;
+            let mut wide_probe_buf: Option<image::RgbaImage> = None;
+            let mut gdi_flat_streak = 0u32;
+            let mut non_16_9_miss_streak = 0u32;
+            let mut last_wide_probe_ms = 0u64;
 
             loop {
                 let tick_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> u64 {
@@ -1753,19 +2645,77 @@ fn start_minimap_tracker_loop(app: AppHandle) {
                         return 320;
                     }
 
-                    let (live_track, window_minutes) = state
+                    let (live_track, window_minutes, capture_backend_cfg) = state
                         .config
                         .lock()
-                        .map(|c| (c.live_track_player, c.trail_window_minutes))
-                        .unwrap_or((true, 10));
+                        .map(|c| {
+                            (
+                                c.live_track_player,
+                                c.trail_window_minutes,
+                                c.capture_backend.clone(),
+                            )
+                        })
+                        .unwrap_or((true, 10, "auto".to_string()));
                     if !live_track {
+                        wgc_capture::release_thread_wgc_session();
                         let chg = state.availability.lock().ok().and_then(|mut a| a.on_idle());
                         emit_availability_if_changed(&app, chg);
+                        sync_hud_window_and_hotkeys(&app, false);
+                        let hdr_info = screen_capture::cached_monitor_hdr_info(
+                            screen_capture::primary_desktop_rect().unwrap_or(ScreenRect {
+                                x: 0,
+                                y: 0,
+                                w: 1920,
+                                h: 1080,
+                            }),
+                        );
+                        update_diagnostic_state(
+                            &state,
+                            &capture_backend_cfg,
+                            EffectiveCaptureBackend::Gdi,
+                            None,
+                            hdr_info,
+                            None,
+                            None,
+                            "default",
+                            None,
+                            "idle",
+                            0.0,
+                            0.0,
+                            0.0,
+                            None,
+                            "none",
+                        );
                         return 350;
                     }
 
                     let idx_opt = state.vision_index.lock().ok().and_then(|g| g.clone());
                     let Some(idx) = idx_opt else {
+                        let hdr_info = screen_capture::cached_monitor_hdr_info(
+                            screen_capture::primary_desktop_rect().unwrap_or(ScreenRect {
+                                x: 0,
+                                y: 0,
+                                w: 1920,
+                                h: 1080,
+                            }),
+                        );
+                        update_diagnostic_state(
+                            &state,
+                            &capture_backend_cfg,
+                            EffectiveCaptureBackend::Gdi,
+                            None,
+                            hdr_info,
+                            None,
+                            None,
+                            "default",
+                            None,
+                            "index_building",
+                            0.0,
+                            0.0,
+                            0.0,
+                            None,
+                            "none",
+                        );
                         return 350;
                     };
 
@@ -1773,73 +2723,212 @@ fn start_minimap_tracker_loop(app: AppHandle) {
                     let (main_visible, own_main_rect) =
                         query_main_window_visibility_and_rect(main_hwnd_raw);
                     let is_pill = state.mini_pill_mode.lock().map(|g| *g).unwrap_or(false);
-                    let last_client = state.last_game_client_rect.lock().ok().and_then(|g| *g);
 
-                    let gate = detect_unoccluded_game_minimap(own_main_rect, last_client);
-                    let spec = match gate {
-                        MinimapCaptureGate::Ready(spec) => {
-                            if let Ok(mut g) = state.last_game_client_rect.lock() {
-                                *g = Some(spec.client_rect);
-                            }
-                            spec
+                    let detected_opt = inspect_game_window(own_main_rect, |w, h| {
+                        lookup_roi_calibration_for_dims(&state, w, h)
+                    });
+
+                    let Some(game) = detected_opt else {
+                        wgc_capture::release_thread_wgc_session();
+                        if let Ok(mut tr) = state.tracker.lock() {
+                            tr.mark_occluded_gap();
                         }
-                        MinimapCaptureGate::OccludedBySelf(client_rect) => {
-                            if let Ok(mut g) = state.last_game_client_rect.lock() {
-                                *g = Some(client_rect);
-                            }
-                            if let Ok(mut tr) = state.tracker.lock() {
-                                tr.mark_occluded_gap();
-                            }
-                            // If we are currently showing the pose-unavailable Toast while maximized
-                            // over the game and the user closes the game, clear back to idle cleanly.
-                            let is_unavail = state
-                                .availability
-                                .lock()
-                                .map(|a| a.is_unavailable())
-                                .unwrap_or(false);
-                            if is_unavail && find_game_window_hwnd().is_none() {
-                                if let Ok(mut g) = state.last_game_client_rect.lock() {
-                                    *g = None;
-                                }
-                                let chg = state
-                                    .availability
-                                    .lock()
-                                    .ok()
-                                    .and_then(|mut a| a.on_idle());
-                                emit_availability_if_changed(&app, chg);
-                            }
-                            local_miss_streak = 0;
-                            pending_miss_streak = 0;
-                            static_skip_count = 0;
-                            last_unmatched_sig = None;
-                            return 320;
+                        if find_game_window_hwnd().is_none() {
+                            let chg = state.availability.lock().ok().and_then(|mut a| a.on_idle());
+                            emit_availability_if_changed(&app, chg);
                         }
-                        MinimapCaptureGate::OccludedOther(updated_client) => {
-                            if let Ok(mut g) = state.last_game_client_rect.lock() {
-                                *g = updated_client;
-                            }
-                            if let Ok(mut tr) = state.tracker.lock() {
-                                tr.mark_occluded_gap();
-                            }
-                            if find_game_window_hwnd().is_none() {
-                                let chg =
-                                    state.availability.lock().ok().and_then(|mut a| a.on_idle());
-                                emit_availability_if_changed(&app, chg);
-                            }
-                            local_miss_streak = 0;
-                            pending_miss_streak = 0;
-                            static_skip_count = 0;
-                            last_unmatched_sig = None;
-                            return 380;
-                        }
+                        let desk = screen_capture::primary_desktop_rect().unwrap_or(ScreenRect {
+                            x: 0,
+                            y: 0,
+                            w: 1920,
+                            h: 1080,
+                        });
+                        let dec = resolve_capture_decision(
+                            &capture_backend_cfg,
+                            desk,
+                            state.gdi_anomaly_fallback.load(Ordering::Relaxed),
+                        );
+                        update_diagnostic_state(
+                            &state,
+                            &capture_backend_cfg,
+                            dec.backend,
+                            dec.fallback_reason,
+                            dec.hdr_info,
+                            None,
+                            None,
+                            "default",
+                            None,
+                            "no_game",
+                            0.0,
+                            0.0,
+                            0.0,
+                            None,
+                            "none",
+                        );
+                        local_miss_streak = 0;
+                        pending_miss_streak = 0;
+                        static_skip_count = 0;
+                        last_unmatched_sig = None;
+                        gdi_flat_streak = 0;
+                        non_16_9_miss_streak = 0;
+                        sync_hud_window_and_hotkeys(&app, false);
+                        return 380;
                     };
 
-                    if capture_rect_rgba_reuse(spec.capture_rect, &mut capture_buf).is_err() {
-                        return 280;
+                    if let Ok(mut g) = state.last_game_client_rect.lock() {
+                        *g = Some(game.client_rect);
                     }
+                    let (spec, active_roi, roi_source, aspect_bucket) =
+                        resolve_calibrated_roi_spec(&state, game.client_rect);
+                    let gdi_fallback_flag = state.gdi_anomaly_fallback.load(Ordering::Relaxed);
+                    let decision = resolve_capture_decision(
+                        &capture_backend_cfg,
+                        game.client_rect,
+                        gdi_fallback_flag,
+                    );
+
+                    // Under GDI, covering the minimap with our own main window or another window must pause capture.
+                    // Under WGC, capturing the game HWND directly sees through overlapping companion windows!
+                    if game.is_iconic || (!decision.backend.is_wgc() && game.occluded_by_other) {
+                        if game.is_iconic {
+                            wgc_capture::release_thread_wgc_session();
+                        }
+                        if let Ok(mut tr) = state.tracker.lock() {
+                            tr.mark_occluded_gap();
+                        }
+                        update_diagnostic_state(
+                            &state,
+                            &capture_backend_cfg,
+                            decision.backend,
+                            decision.fallback_reason,
+                            decision.hdr_info,
+                            Some(game.title.clone()),
+                            Some(game.client_rect),
+                            roi_source,
+                            Some(active_roi),
+                            "occluded_other",
+                            0.0,
+                            0.0,
+                            0.0,
+                            None,
+                            "none",
+                        );
+                        local_miss_streak = 0;
+                        pending_miss_streak = 0;
+                        static_skip_count = 0;
+                        last_unmatched_sig = None;
+                        sync_hud_window_and_hotkeys(&app, false);
+                        return 380;
+                    }
+
+                    if !decision.backend.is_wgc() && game.occluded_by_self {
+                        if let Ok(mut tr) = state.tracker.lock() {
+                            tr.mark_occluded_gap();
+                        }
+                        let is_unavail = state
+                            .availability
+                            .lock()
+                            .map(|a| a.is_unavailable())
+                            .unwrap_or(false);
+                        if is_unavail && find_game_window_hwnd().is_none() {
+                            if let Ok(mut g) = state.last_game_client_rect.lock() {
+                                *g = None;
+                            }
+                            let chg = state.availability.lock().ok().and_then(|mut a| a.on_idle());
+                            emit_availability_if_changed(&app, chg);
+                        }
+                        update_diagnostic_state(
+                            &state,
+                            &capture_backend_cfg,
+                            decision.backend,
+                            decision.fallback_reason,
+                            decision.hdr_info,
+                            Some(game.title.clone()),
+                            Some(game.client_rect),
+                            roi_source,
+                            Some(active_roi),
+                            "occluded_self",
+                            0.0,
+                            0.0,
+                            0.0,
+                            None,
+                            "none",
+                        );
+                        local_miss_streak = 0;
+                        pending_miss_streak = 0;
+                        static_skip_count = 0;
+                        last_unmatched_sig = None;
+                        sync_hud_window_and_hotkeys(&app, false);
+                        return 320;
+                    }
+
+                    let cap_t0 = std::time::Instant::now();
+                    let cap_res = capture_game_rect_rgba_unified(
+                        Some(game.hwnd),
+                        spec.capture_rect,
+                        &decision,
+                        &mut capture_buf,
+                    );
+                    let capture_ms = cap_t0.elapsed().as_secs_f32() * 1000.0;
+                    let Ok((eff_backend, eff_fallback_reason)) = cap_res else {
+                        update_diagnostic_state(
+                            &state,
+                            &capture_backend_cfg,
+                            decision.backend,
+                            decision.fallback_reason,
+                            decision.hdr_info,
+                            Some(game.title.clone()),
+                            Some(game.client_rect),
+                            roi_source,
+                            Some(active_roi),
+                            "capture_error",
+                            0.0,
+                            capture_ms,
+                            0.0,
+                            None,
+                            "none",
+                        );
+                        return 280;
+                    };
                     let Some(crop_rgba) = capture_buf.as_ref() else {
                         return 280;
                     };
+
+                    // Auto-failover from GDI to WGC ONLY if GDI yields 8 consecutive degenerate black/white frames
+                    // AND a live WGC probe confirms the game window itself actually has non-flat content
+                    // (prevents normal black loading screens from permanently switching SDR users onto WGC!).
+                    if capture_backend_cfg == "auto" && eff_backend == EffectiveCaptureBackend::Gdi {
+                        if is_abnormal_flat_rgba(crop_rgba) {
+                            gdi_flat_streak = gdi_flat_streak.saturating_add(1);
+                            if gdi_flat_streak >= 8
+                                && wgc_capture::query_wgc_capabilities().supported
+                            {
+                                let mut probe_buf = None;
+                                let wgc_sees_real_content = wgc_capture::capture_window_screen_rect_rgba_reuse(
+                                    game.hwnd,
+                                    spec.capture_rect,
+                                    decision.hdr_info,
+                                    &mut probe_buf,
+                                )
+                                .is_ok()
+                                    && probe_buf
+                                        .as_ref()
+                                        .map(|img| !is_abnormal_flat_rgba(img))
+                                        .unwrap_or(false);
+                                if wgc_sees_real_content {
+                                    state.gdi_anomaly_fallback.store(true, Ordering::Relaxed);
+                                } else {
+                                    // Both GDI and WGC see a flat screen (normal loading screen / fade-to-black)
+                                    wgc_capture::release_wgc_session();
+                                    gdi_flat_streak = 0;
+                                }
+                            }
+                        } else {
+                            gdi_flat_streak = 0;
+                        }
+                    } else {
+                        gdi_flat_streak = 0;
+                    }
 
                     let patch = match extract_hud_minimap_patch(
                         crop_rgba,
@@ -1847,22 +2936,113 @@ fn start_minimap_tracker_loop(app: AppHandle) {
                         spec.nominal_cy_local,
                         spec.nominal_r_inner,
                     ) {
-                        Ok(p) => p,
+                        Ok(p) => {
+                            non_16_9_miss_streak = 0;
+                            p
+                        }
                         Err(rej) if rej.indicates_in_room_hud() => {
-                            // Live 3D HUD circular bezel & gold player chevron are present (e.g.
-                            // unmapped dark-void shop/room or partially bright bezel edge):
-                            // strictly classify as `in_room` — NEVER emit an unavailable Toast!
+                            non_16_9_miss_streak = 0;
                             let chg = state
                                 .availability
                                 .lock()
                                 .ok()
                                 .and_then(|mut a| a.on_in_room());
                             emit_availability_if_changed(&app, chg);
+                            update_diagnostic_state(
+                                &state,
+                                &capture_backend_cfg,
+                                eff_backend,
+                                eff_fallback_reason,
+                                decision.hdr_info,
+                                Some(game.title.clone()),
+                                Some(game.client_rect),
+                                roi_source,
+                                Some(active_roi),
+                                "in_room",
+                                0.0,
+                                capture_ms,
+                                0.0,
+                                None,
+                                "none",
+                            );
+                            sync_hud_window_and_hotkeys(&app, false);
                             return 220;
                         }
-                        Err(_) => {
-                            // Top-left circular HUD minimap is absent (menus, cutscenes, story
-                            // scenes, dialogue, gacha, loading, or in-game M big map).
+                        Err(rej) => {
+                            // Background low-frequency auto-adaptation for non-16:9 monitors (21:9 / 16:10 / 32:9)
+                            // when no manual calibration exists yet and default ROI missed repeatedly.
+                            let now_probe = now_epoch_ms();
+                            if aspect_bucket != "16:9" && roi_source == "default" {
+                                non_16_9_miss_streak = non_16_9_miss_streak.saturating_add(1);
+                                if non_16_9_miss_streak >= 4
+                                    && now_probe.saturating_sub(last_wide_probe_ms) >= 3000
+                                {
+                                    last_wide_probe_ms = now_probe;
+                                    let wide_rc = compute_wide_minimap_search_rect(game.client_rect);
+                                    if capture_game_rect_rgba_unified(
+                                        Some(game.hwnd),
+                                        wide_rc,
+                                        &decision,
+                                        &mut wide_probe_buf,
+                                    )
+                                    .is_ok()
+                                    {
+                                        if let Some(wide_img) = wide_probe_buf.as_ref() {
+                                            if let Some(det) = auto_detect_minimap_in_wide_crop(
+                                                wide_img,
+                                                wide_rc.x,
+                                                wide_rc.y,
+                                                game.client_rect.x,
+                                                game.client_rect.y,
+                                                game.client_rect.w,
+                                                game.client_rect.h,
+                                            ) {
+                                                // Verify real map match before caching auto-adapted ROI
+                                                let verified = det
+                                                    .patch
+                                                    .as_ref()
+                                                    .map(|p| idx.match_hud_minimap(p, None, false).matched)
+                                                    .unwrap_or(false);
+                                                if verified {
+                                                    let auto_cal = MinimapRoiCalibration {
+                                                        cx_ratio: det.cx_ratio,
+                                                        cy_ratio: det.cy_ratio,
+                                                        r_ratio: det.r_ratio,
+                                                        manual: false,
+                                                        ref_resolution: format!(
+                                                            "{}x{}",
+                                                            game.client_rect.w, game.client_rect.h
+                                                        ),
+                                                    };
+                                                    if let Ok(mut rm) = state.runtime_auto_roi.lock() {
+                                                        rm.insert(
+                                                            aspect_bucket.clone(),
+                                                            auto_cal.clone(),
+                                                        );
+                                                    }
+                                                    if let Ok(mut cfg) = state.config.lock() {
+                                                        if !cfg
+                                                            .minimap_roi_profiles
+                                                            .get(&aspect_bucket)
+                                                            .map(|c| c.manual)
+                                                            .unwrap_or(false)
+                                                        {
+                                                            cfg.minimap_roi_profiles.insert(
+                                                                aspect_bucket.clone(),
+                                                                auto_cal,
+                                                            );
+                                                            let _ = save_config(&state.data_dir, &cfg);
+                                                        }
+                                                    }
+                                                    non_16_9_miss_streak = 0;
+                                                    return 80;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
                             if let Ok(mut tr) = state.tracker.lock() {
                                 tr.mark_occluded_gap();
                             }
@@ -1874,10 +3054,17 @@ fn start_minimap_tracker_loop(app: AppHandle) {
                                 .unwrap_or(false);
                             if reached_thresh {
                                 // Verify it is NOT the in-game M big map before raising unavailable
-                                let is_mmap = capture_rect_rgba(spec.client_rect)
-                                    .ok()
-                                    .map(|full| idx.match_viewport_rgba(&full).matched)
-                                    .unwrap_or(false);
+                                let mut full_buf = None;
+                                let is_mmap = capture_game_rect_rgba_unified(
+                                    Some(game.hwnd),
+                                    spec.client_rect,
+                                    &decision,
+                                    &mut full_buf,
+                                )
+                                .ok()
+                                .and_then(|_| full_buf)
+                                .map(|full| idx.match_viewport_rgba(&full).matched)
+                                .unwrap_or(false);
                                 let chg = state.availability.lock().ok().and_then(|mut a| {
                                     if is_mmap {
                                         a.on_matched()
@@ -1887,10 +3074,32 @@ fn start_minimap_tracker_loop(app: AppHandle) {
                                 });
                                 emit_availability_if_changed(&app, chg);
                             }
+                            let diag_stage = match rej {
+                                HudGateReject::NoCircularBezel => "no_bezel",
+                                _ => "no_chevron",
+                            };
+                            update_diagnostic_state(
+                                &state,
+                                &capture_backend_cfg,
+                                eff_backend,
+                                eff_fallback_reason,
+                                decision.hdr_info,
+                                Some(game.title.clone()),
+                                Some(game.client_rect),
+                                roi_source,
+                                Some(active_roi),
+                                diag_stage,
+                                0.0,
+                                capture_ms,
+                                0.0,
+                                None,
+                                "none",
+                            );
                             local_miss_streak = 0;
                             pending_miss_streak = 0;
                             static_skip_count = 0;
                             last_unmatched_sig = None;
+                            sync_hud_window_and_hotkeys(&app, false);
                             return 260;
                         }
                     };
@@ -2058,6 +3267,28 @@ fn start_minimap_tracker_loop(app: AppHandle) {
                                 .and_then(|mut a| a.on_matched());
                             emit_availability_if_changed(&app, chg);
                         }
+                        let diag_stage = if match_res.matched {
+                            "tracking"
+                        } else {
+                            "unmatched"
+                        };
+                        update_diagnostic_state(
+                            &state,
+                            &capture_backend_cfg,
+                            eff_backend,
+                            eff_fallback_reason,
+                            decision.hdr_info,
+                            Some(game.title.clone()),
+                            Some(game.client_rect),
+                            roi_source,
+                            Some(active_roi),
+                            diag_stage,
+                            match_res.confidence,
+                            capture_ms,
+                            match_res.elapsed_ms as f32,
+                            Some(north_up_confirmed),
+                            &match_res.target_kind,
+                        );
                         let now = now_epoch_ms();
                         let ui_awake = main_visible && !is_pill;
                         let payload_opt = if let Ok(mut tr) = state.tracker.lock() {
@@ -2090,6 +3321,7 @@ fn start_minimap_tracker_loop(app: AppHandle) {
                         }
                     }
 
+                    sync_hud_window_and_hotkeys(&app, false);
                     next_sleep_ms
                 }));
 
@@ -2197,11 +3429,55 @@ async fn perform_clean_viewport_sync(
         }
     };
 
+    let capture_backend_cfg = state
+        .config
+        .lock()
+        .map(|c| c.capture_backend.clone())
+        .unwrap_or_else(|_| "auto".to_string());
+    let gdi_anomaly_flag = state.gdi_anomaly_fallback.load(Ordering::Relaxed);
+    let last_client = state.last_game_client_rect.lock().ok().and_then(|g| *g);
+
+    // Check if WGC can capture the game HWND directly (works under HDR & needs zero window hide!)
+    let wgc_game_target = tokio::task::spawn_blocking({
+        let cfg_mode = capture_backend_cfg.clone();
+        move || {
+            let game = inspect_game_window(None, |_, _| None)?;
+            if game.is_iconic {
+                return None;
+            }
+            let dec = resolve_capture_decision(&cfg_mode, game.client_rect, gdi_anomaly_flag);
+            if dec.backend.is_wgc() {
+                Some((game.hwnd, game.client_rect, dec))
+            } else {
+                None
+            }
+        }
+    })
+    .await
+    .ok()
+    .flatten();
+
+    // Try WGC direct window capture first when active (works under HDR & needs zero window hide).
+    // Never silently fall back to GDI while our main window is still visible on screen!
+    let wgc_shot_opt: Option<image::RgbaImage> = if let Some((hwnd, client_rect, dec)) = wgc_game_target {
+        tokio::task::spawn_blocking(move || {
+            let mut buf = None;
+            capture_game_rect_rgba_unified_opts(Some(hwnd), client_rect, &dec, &mut buf, false).ok()?;
+            buf
+        })
+        .await
+        .ok()
+        .flatten()
+    } else {
+        None
+    };
+
     let mut did_hide_main = false;
     let mut did_hide_pill = false;
     let mut was_pill = false;
+    let need_hide_for_gdi = hide_window_briefly && wgc_shot_opt.is_none();
 
-    if hide_window_briefly {
+    if need_hide_for_gdi {
         let app_c = app.clone();
         let (hm, hp, wp) = on_main_thread(&app, move || {
             let st = app_c.state::<AppState>();
@@ -2230,27 +3506,37 @@ async fn perform_clean_viewport_sync(
         did_hide_main = hm;
         did_hide_pill = hp;
         was_pill = wp;
+    } else if expand_if_pill {
+        was_pill = state.mini_pill_mode.lock().map(|g| *g).unwrap_or(false);
     }
 
-    let need_flush = did_hide_main || did_hide_pill;
-    let last_client = state.last_game_client_rect.lock().ok().and_then(|g| *g);
-    let shot_res = tokio::task::spawn_blocking(move || {
-        if need_flush {
-            flush_dwm_for_clean_capture();
-        }
-        let target_rect = detect_game_client_or_desktop_rect(last_client)?;
-        capture_rect_rgba(target_rect)
-    })
-    .await
-    .map_err(|e| format!("桌面快照任务异常: {}", e))?;
+    let shot_res = if let Some(img) = wgc_shot_opt {
+        Ok(img)
+    } else {
+        let need_flush = did_hide_main || did_hide_pill;
+        tokio::task::spawn_blocking(move || {
+            if need_flush {
+                flush_dwm_for_clean_capture();
+            }
+            let target_rect = detect_game_client_or_desktop_rect(last_client)?;
+            capture_rect_rgba(target_rect)
+        })
+        .await
+        .map_err(|e| format!("桌面快照任务异常: {}", e))?
+    };
 
-    if hide_window_briefly {
+    let should_expand = was_pill && expand_if_pill;
+    if need_hide_for_gdi || should_expand {
         let app_c = app.clone();
-        let should_expand = was_pill && expand_if_pill;
         let _ = on_main_thread(&app, move || {
             let st = app_c.state::<AppState>();
             let always_on_top = st.config.lock().map(|c| c.always_on_top).unwrap_or(true);
             if should_expand {
+                if let Some(pill_win) = app_c.get_webview_window("pill") {
+                    if pill_win.is_visible().unwrap_or(false) {
+                        save_current_pill_position(&pill_win, &st);
+                    }
+                }
                 if let Some(main_win) = app_c.get_webview_window("main") {
                     show_main_window_cleanly(&app_c, &main_win, &st);
                 }
@@ -2269,6 +3555,7 @@ async fn perform_clean_viewport_sync(
 
         if should_expand {
             let _ = app.emit("pill-mode-changed", false);
+            sync_hud_window_and_hotkeys(&app, false);
         }
     }
 
@@ -2295,12 +3582,12 @@ fn show_main_window_at_zero_alpha(
     main_win: &tauri::WebviewWindow,
     state: &AppState,
 ) -> (bool, f32) {
-    let (was_max, opacity) = state
+    let (was_max, opacity, dual_screen) = state
         .config
         .lock()
         .ok()
-        .map(|cfg| (cfg.was_maximized, cfg.window_opacity))
-        .unwrap_or((true, 0.96));
+        .map(|cfg| (cfg.was_maximized, cfg.window_opacity, cfg.hud_always_show_dual_screen))
+        .unwrap_or((true, 0.96, false));
 
     if let Ok(mut g) = state.mini_pill_mode.lock() {
         *g = false;
@@ -2308,6 +3595,14 @@ fn show_main_window_at_zero_alpha(
     if let Some(pill_win) = app.get_webview_window("pill") {
         if pill_win.is_visible().unwrap_or(false) {
             hide_pill_window_cleanly(&pill_win);
+        }
+    }
+    if !dual_screen {
+        state.hud_visible.store(false, Ordering::SeqCst);
+        if let Some(hud_win) = app.get_webview_window("hud") {
+            if hud_win.is_visible().unwrap_or(false) {
+                hide_hud_window_cleanly(&hud_win);
+            }
         }
     }
     state.minimized_by_anim.store(false, Ordering::SeqCst);
@@ -2403,6 +3698,7 @@ async fn collapse_main_to_pill_inner(app: AppHandle) -> Result<bool, String> {
     let _ = app.emit("pill-appear", true);
     let _ = app.emit("pill-mode-changed", true);
     emit_window_anim(&app, "idle", was_max, 0);
+    sync_hud_window_and_hotkeys(&app, false);
     Ok(true)
 }
 
@@ -2454,17 +3750,53 @@ async fn expand_main_window_smoothly(
     let mut allow_center_on_player = sync_on_expand && live_track;
 
     if sync_on_expand && (auto_sync || live_track) {
-        let last_client = state.last_game_client_rect.lock().ok().and_then(|g| *g);
-        // Verify Z-order occlusion before capturing so another app covering the game (e.g.
-        // Chrome/WeChat/Discord) is NEVER captured and misclassified as a cutscene/menu Toast!
-        let (game_running, unoccluded_spec) = tokio::task::spawn_blocking(move || {
-            match detect_unoccluded_game_minimap(None, last_client) {
-                MinimapCaptureGate::Ready(spec) => (true, Some(spec)),
-                MinimapCaptureGate::OccludedBySelf(rc) => {
-                    (true, Some(compute_minimap_roi_spec(rc)))
-                }
-                MinimapCaptureGate::OccludedOther(_) => (find_game_window_hwnd().is_some(), None),
+        let capture_backend_cfg = state
+            .config
+            .lock()
+            .map(|c| c.capture_backend.clone())
+            .unwrap_or_else(|_| "auto".to_string());
+        let gdi_anomaly_flag = state.gdi_anomaly_fallback.load(Ordering::Relaxed);
+        let saved_rois = state
+            .config
+            .lock()
+            .map(|c| c.minimap_roi_profiles.clone())
+            .unwrap_or_default();
+        let runtime_rois = state
+            .runtime_auto_roi
+            .lock()
+            .map(|m| m.clone())
+            .unwrap_or_default();
+
+        // Inspect game window & resolve capture backend + calibrated ROI cleanly.
+        let (game_running, capture_target) = tokio::task::spawn_blocking(move || {
+            let Some(game) = inspect_game_window(None, |w, h| {
+                let b = aspect_bucket_key(w, h);
+                saved_rois
+                    .get(&b)
+                    .or_else(|| runtime_rois.get(&b))
+                    .filter(|c| c.is_valid())
+                    .map(|c| c.sanitized())
+            }) else {
+                return (find_game_window_hwnd().is_some(), None);
+            };
+            if game.is_iconic {
+                return (true, None);
             }
+            let dec = resolve_capture_decision(
+                &capture_backend_cfg,
+                game.client_rect,
+                gdi_anomaly_flag,
+            );
+            if !dec.backend.is_wgc() && game.occluded_by_other {
+                return (true, None);
+            }
+            let (cal, src, _) = resolve_roi_for_client(game.client_rect, &saved_rois, &runtime_rois);
+            let spec = if src == "default" {
+                compute_minimap_roi_spec_with_calibration(game.client_rect, None)
+            } else {
+                compute_minimap_roi_spec_with_calibration(game.client_rect, Some(&cal))
+            };
+            (true, Some((game.hwnd, spec, dec)))
         })
         .await
         .unwrap_or((false, None));
@@ -2472,11 +3804,12 @@ async fn expand_main_window_smoothly(
         if !game_running {
             let chg = state.availability.lock().ok().and_then(|mut a| a.on_idle());
             emit_availability_if_changed(&app, chg);
-        } else if let Some(spec) = unoccluded_spec {
+        } else if let Some((game_hwnd, spec, dec)) = capture_target {
             let client = spec.client_rect;
-            let pill_overlaps_minimap = pill_rect_opt
-                .map(|pr| pr.intersects(&spec.capture_rect))
-                .unwrap_or(false);
+            let pill_overlaps_minimap = !dec.backend.is_wgc()
+                && pill_rect_opt
+                    .map(|pr| pr.intersects(&spec.capture_rect))
+                    .unwrap_or(false);
 
             if pill_overlaps_minimap {
                 let app_hp = app.clone();
@@ -2489,14 +3822,20 @@ async fn expand_main_window_smoothly(
                 pill_hidden_already = true;
             }
 
+            let dec_for_hud = dec.clone();
             let hud_eval = tokio::task::spawn_blocking(move || {
                 if pill_overlaps_minimap {
                     flush_dwm_brief();
                 }
-                let crop = match capture_rect_rgba(spec.capture_rect) {
-                    Ok(c) => c,
-                    Err(_) => return None,
-                };
+                let mut crop_buf = None;
+                capture_game_rect_rgba_unified(
+                    Some(game_hwnd),
+                    spec.capture_rect,
+                    &dec_for_hud,
+                    &mut crop_buf,
+                )
+                .ok()?;
+                let crop = crop_buf?;
                 Some(extract_hud_minimap_patch(
                     &crop,
                     spec.nominal_cx_local,
@@ -2627,12 +3966,21 @@ async fn expand_main_window_smoothly(
                         .await;
                         pill_hidden_already = true;
                     }
-                    let need_brief_flush = pill_hidden_already;
+                    let need_brief_flush = pill_hidden_already && !dec.backend.is_wgc();
+                    let dec_for_mmap = dec.clone();
                     let shot_opt = tokio::task::spawn_blocking(move || {
                         if need_brief_flush {
                             flush_dwm_brief();
                         }
-                        capture_rect_rgba(client).ok()
+                        let mut full_buf = None;
+                        capture_game_rect_rgba_unified(
+                            Some(game_hwnd),
+                            client,
+                            &dec_for_mmap,
+                            &mut full_buf,
+                        )
+                        .ok()?;
+                        full_buf
                     })
                     .await
                     .ok()
@@ -2772,6 +4120,7 @@ async fn expand_main_window_smoothly(
 
     animate_main_window_alpha(&app, 0.0, target_opacity, 90, BEZIER_STANDARD, false).await;
     emit_window_anim(&app, "idle", is_max_now, 0);
+    sync_hud_window_and_hotkeys(&app, false);
 
     if let Some(job) = deferred_job {
         spawn_deferred_expand_vision_job(app.clone(), job);
@@ -2850,6 +4199,7 @@ fn handle_hotkey_toggle_and_sync(app: &AppHandle) {
             })
             .await;
             emit_window_anim(&app_clone, "idle", is_max, 0);
+            sync_hud_window_and_hotkeys(&app_clone, false);
         }
     });
 }
@@ -2871,7 +4221,11 @@ fn get_initial_state(state: State<'_, AppState>) -> AppBootstrapPayload {
         .lock()
         .map(|g| g.to_summary())
         .unwrap_or_else(|_| ProgressStore::default().to_summary());
-    let pack = state.pack.lock().ok().and_then(|g| g.clone());
+    let pack = state
+        .pack
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|arc| (**arc).clone()));
     let vision_ready = state
         .vision_index
         .lock()
@@ -2883,6 +4237,11 @@ fn get_initial_state(state: State<'_, AppState>) -> AppBootstrapPayload {
         .lock()
         .ok()
         .and_then(|g| g.warning.clone());
+    let hud_hotkey_warning = state
+        .hud_hotkey_warning
+        .lock()
+        .ok()
+        .and_then(|g| g.clone());
     let player_pose = state
         .tracker
         .lock()
@@ -2912,6 +4271,16 @@ fn get_initial_state(state: State<'_, AppState>) -> AppBootstrapPayload {
         .lock()
         .map(|u| u.clone())
         .unwrap_or_else(|_| UpdateStatusPayload::idle());
+    let pack_update_status = state
+        .pack_update_status
+        .lock()
+        .map(|u| u.clone())
+        .unwrap_or_else(|_| {
+            PackUpdateStatusPayload::idle(
+                read_installed_pack_ref(&state.cache_dir),
+                pack.as_ref().map(|p| p.total_markers),
+            )
+        });
 
     AppBootstrapPayload {
         config,
@@ -2920,11 +4289,243 @@ fn get_initial_state(state: State<'_, AppState>) -> AppBootstrapPayload {
         vision_ready,
         mini_pill_mode,
         hotkey_warning,
+        hud_hotkey_warning,
         selftest_mode: state.selftest_mode,
         player_pose,
         tracking_availability,
         update_status,
+        pack_update_status,
     }
+}
+
+fn set_and_emit_pack_update_status(app: &AppHandle, next: PackUpdateStatusPayload) {
+    let state = app.state::<AppState>();
+    if let Ok(mut guard) = state.pack_update_status.lock() {
+        *guard = next.clone();
+    }
+    let _ = app.emit("pack-update-status", next);
+}
+
+fn invalidate_cached_vision_index_files(data_dir: &Path) {
+    let bin = feature_index_cache_path(data_dir);
+    let dense = bin.with_extension("dense");
+    let _ = std::fs::remove_file(&bin);
+    let _ = std::fs::remove_file(&dense);
+}
+
+async fn run_pack_update_check_and_apply(app: AppHandle, silent: bool) -> PackUpdateStatusPayload {
+    let state = app.state::<AppState>();
+    let (online_mode, has_pack, prev_markers, active_dir_matches_cache) = {
+        let cfg = state.config.lock().map(|c| c.clone()).unwrap_or_default();
+        let pack_info = state
+            .pack
+            .lock()
+            .ok()
+            .and_then(|p| p.as_ref().map(|pk| (pk.total_markers, PathBuf::from(&pk.pack_dir))));
+        let matches_cache = pack_info
+            .as_ref()
+            .map(|(_, dir)| dir == &state.cache_dir)
+            .unwrap_or(false);
+        (
+            cfg.online_cache_mode,
+            pack_info.is_some(),
+            pack_info.map(|(n, _)| n),
+            matches_cache,
+        )
+    };
+    let installed_ref = read_installed_pack_ref(&state.cache_dir);
+
+    // Silent background check never overrides an explicitly chosen offline local pack directory
+    // or interrupts first-run setup when no pack is loaded yet.
+    if silent && (!online_mode || !has_pack) {
+        return state
+            .pack_update_status
+            .lock()
+            .map(|u| u.clone())
+            .unwrap_or_else(|_| PackUpdateStatusPayload::idle(installed_ref, prev_markers));
+    }
+
+    if state
+        .pack_update_busy
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return state
+            .pack_update_status
+            .lock()
+            .map(|u| u.clone())
+            .unwrap_or_else(|_| PackUpdateStatusPayload::idle(installed_ref, prev_markers));
+    }
+    struct PackBusyGuard<'a>(&'a AtomicBool);
+    impl Drop for PackBusyGuard<'_> {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::SeqCst);
+        }
+    }
+    let _busy_guard = PackBusyGuard(&state.pack_update_busy);
+
+    let mut st = PackUpdateStatusPayload::idle(installed_ref.clone(), prev_markers);
+    st.state = "checking".to_string();
+    st.stage = Some("正在检测地图数据更新...".to_string());
+    set_and_emit_pack_update_status(&app, st.clone());
+
+    let latest_sha = match check_latest_upstream_sha(false).await {
+        Ok(sha) => sha,
+        Err(err) => {
+            st.checked_at_ms = Some(now_epoch_ms());
+            if silent {
+                st.state = "idle".to_string();
+                st.stage = None;
+                st.error = None;
+            } else {
+                st.state = "error".to_string();
+                st.stage = None;
+                st.error = Some(err);
+            }
+            set_and_emit_pack_update_status(&app, st.clone());
+            return st;
+        }
+    };
+
+    st.checked_at_ms = Some(now_epoch_ms());
+    st.latest_ref = Some(latest_sha.clone());
+
+    let cache_ready = state.cache_dir.join("data.js").is_file()
+        && state.cache_dir.join("assets").join("map.webp").is_file();
+    if installed_ref.as_deref() == Some(latest_sha.as_str())
+        && cache_ready
+        && active_dir_matches_cache
+    {
+        st.state = "upToDate".to_string();
+        st.stage = None;
+        st.error = None;
+        set_and_emit_pack_update_status(&app, st.clone());
+        return st;
+    }
+
+    // Newer map version discovered -> automatically download & apply in background
+    st.state = "downloading".to_string();
+    st.progress_pct = 0;
+    st.stage = Some("发现新版地图数据，正在同步...".to_string());
+    st.error = None;
+    set_and_emit_pack_update_status(&app, st.clone());
+
+    let cache_dir = state.cache_dir.clone();
+    let app_prog = app.clone();
+    let base_st = st.clone();
+    match download_core_pack_for_ref(&cache_dir, Some(&latest_sha), move |prog| {
+        let pct = if prog.total > 0 {
+            ((prog.current.min(prog.total) * 100) / prog.total) as u8
+        } else {
+            0
+        };
+        let mut p = base_st.clone();
+        p.state = "downloading".to_string();
+        p.progress_pct = pct;
+        p.file = Some(prog.file.clone());
+        p.stage = Some(prog.stage.clone());
+        set_and_emit_pack_update_status(&app_prog, p);
+        let _ = app_prog.emit("pack-download-progress", prog);
+    })
+    .await
+    {
+        Ok(outcome) => {
+            let new_markers = outcome.pack.total_markers;
+            let revision = outcome.installed_ref.clone();
+            let prev_count = prev_markers.unwrap_or(new_markers);
+
+            // If cached files already matched upstream byte-for-byte on an initial `.pack_ref` bootstrap,
+            // record the ref silently as `upToDate` without disturbing the active viewport.
+            if !outcome.any_file_changed && active_dir_matches_cache {
+                st.state = "upToDate".to_string();
+                st.current_ref = Some(revision);
+                st.total_markers = Some(new_markers);
+                st.progress_pct = 100;
+                st.stage = None;
+                st.file = None;
+                st.error = None;
+                set_and_emit_pack_update_status(&app, st.clone());
+                return st;
+            }
+
+            let pack_arc = Arc::new(outcome.pack);
+            if let Ok(mut guard) = state.pack.lock() {
+                *guard = Some(pack_arc.clone());
+            }
+            if let Ok(mut cfg) = state.config.lock() {
+                cfg.active_pack_dir = Some(cache_dir.to_string_lossy().to_string());
+                cfg.online_cache_mode = true;
+                let _ = save_config(&state.data_dir, &cfg);
+                refresh_pack_route(&state, &cfg);
+            }
+
+            let images_or_dir_changed = outcome.map_images_changed || !active_dir_matches_cache;
+            let need_vision_rebuild = images_or_dir_changed || !has_pack;
+            if need_vision_rebuild {
+                if outcome.map_images_changed {
+                    invalidate_cached_vision_index_files(&state.data_dir);
+                }
+                if let Ok(mut idx_guard) = state.vision_index.lock() {
+                    *idx_guard = None;
+                }
+                build_vision_index_in_background(app.clone(), pack_arc.clone());
+            }
+
+            st.state = "updated".to_string();
+            st.current_ref = Some(revision.clone());
+            st.total_markers = Some(new_markers);
+            st.previous_markers = Some(prev_count);
+            st.progress_pct = 100;
+            st.stage = None;
+            st.file = None;
+            st.error = None;
+            set_and_emit_pack_update_status(&app, st.clone());
+
+            let _ = app.emit_to("hud", "pack-revision-changed", revision.clone());
+            let _ = app.emit_to(
+                "main",
+                "pack-updated",
+                PackUpdatedPayload {
+                    pack: (*pack_arc).clone(),
+                    revision,
+                    total_markers: new_markers,
+                    previous_markers: prev_count,
+                    map_images_changed: images_or_dir_changed,
+                    silent,
+                },
+            );
+            sync_hud_window_and_hotkeys(&app, false);
+            st
+        }
+        Err(err) => {
+            st.checked_at_ms = Some(now_epoch_ms());
+            if silent {
+                st.state = "idle".to_string();
+                st.error = None;
+            } else {
+                st.state = "error".to_string();
+                st.error = Some(err);
+            }
+            st.stage = None;
+            st.file = None;
+            set_and_emit_pack_update_status(&app, st.clone());
+            st
+        }
+    }
+}
+
+#[tauri::command]
+fn get_pack_update_status(state: State<'_, AppState>) -> PackUpdateStatusPayload {
+    state
+        .pack_update_status
+        .lock()
+        .map(|u| u.clone())
+        .unwrap_or_else(|_| PackUpdateStatusPayload::idle(None, None))
+}
+
+#[tauri::command]
+async fn check_pack_update(app: AppHandle) -> PackUpdateStatusPayload {
+    run_pack_update_check_and_apply(app, false).await
 }
 
 fn set_and_emit_update_status(app: &AppHandle, next: UpdateStatusPayload) {
@@ -3179,15 +4780,39 @@ async fn download_online_pack(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<PackData, String> {
+    if state
+        .pack_update_busy
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Err("地图数据正在后台同步中，请稍候片刻".to_string());
+    }
+    struct PackBusyGuard<'a>(&'a AtomicBool);
+    impl Drop for PackBusyGuard<'_> {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::SeqCst);
+        }
+    }
+    let _busy_guard = PackBusyGuard(&state.pack_update_busy);
+
+    let prev_markers = state
+        .pack
+        .lock()
+        .ok()
+        .and_then(|p| p.as_ref().map(|pk| pk.total_markers));
     let cache_dir = state.cache_dir.clone();
     let app_for_emit = app.clone();
-    let pack = download_core_pack(&cache_dir, move |prog| {
+    let outcome = download_core_pack_for_ref(&cache_dir, None, move |prog| {
         let _ = app_for_emit.emit("pack-download-progress", prog);
     })
     .await?;
 
+    let pack_arc = Arc::new(outcome.pack);
     if let Ok(mut guard) = state.pack.lock() {
-        *guard = Some(pack.clone());
+        *guard = Some(pack_arc.clone());
+    }
+    if outcome.map_images_changed {
+        invalidate_cached_vision_index_files(&state.data_dir);
     }
     if let Ok(mut idx_guard) = state.vision_index.lock() {
         *idx_guard = None;
@@ -3199,8 +4824,20 @@ async fn download_online_pack(
         refresh_pack_route(&state, &cfg);
     }
 
-    build_vision_index_in_background(app, pack.clone());
-    Ok(pack)
+    let mut st = PackUpdateStatusPayload::idle(
+        Some(outcome.installed_ref.clone()),
+        Some(pack_arc.total_markers),
+    );
+    st.state = "updated".to_string();
+    st.latest_ref = Some(outcome.installed_ref.clone());
+    st.previous_markers = prev_markers;
+    st.progress_pct = 100;
+    st.checked_at_ms = Some(now_epoch_ms());
+    set_and_emit_pack_update_status(&app, st);
+    let _ = app.emit_to("hud", "pack-revision-changed", outcome.installed_ref);
+
+    build_vision_index_in_background(app, pack_arc.clone());
+    Ok((*pack_arc).clone())
 }
 
 #[tauri::command]
@@ -3210,12 +4847,14 @@ async fn select_local_pack_dir(
     path: String,
 ) -> Result<PackData, String> {
     let dir = PathBuf::from(&path);
+    let local_ref = read_installed_pack_ref(&dir);
     let pack = tokio::task::spawn_blocking(move || parse_pack_from_dir(&dir))
         .await
         .map_err(|e| format!("解析任务异常: {}", e))??;
 
+    let pack_arc = Arc::new(pack);
     if let Ok(mut guard) = state.pack.lock() {
-        *guard = Some(pack.clone());
+        *guard = Some(pack_arc.clone());
     }
     if let Ok(mut idx_guard) = state.vision_index.lock() {
         *idx_guard = None;
@@ -3227,8 +4866,18 @@ async fn select_local_pack_dir(
         refresh_pack_route(&state, &cfg);
     }
 
-    build_vision_index_in_background(app, pack.clone());
-    Ok(pack)
+    set_and_emit_pack_update_status(
+        &app,
+        PackUpdateStatusPayload::idle(local_ref.clone(), Some(pack_arc.total_markers)),
+    );
+    let _ = app.emit_to(
+        "hud",
+        "pack-revision-changed",
+        local_ref.unwrap_or_else(|| now_epoch_ms().to_string()),
+    );
+
+    build_vision_index_in_background(app, pack_arc.clone());
+    Ok((*pack_arc).clone())
 }
 
 #[tauri::command]
@@ -3252,32 +4901,82 @@ async fn set_mini_pill_mode(
 fn update_config(
     app: AppHandle,
     state: State<'_, AppState>,
-    patch: ConfigPatch,
+    mut patch: ConfigPatch,
 ) -> Result<AppConfig, String> {
     let mut cfg = state
         .config
         .lock()
         .map_err(|_| "配置锁获取失败".to_string())?;
     let hotkeys_changed = patch.hotkey_toggle.is_some() || patch.hotkey_sync.is_some();
+    let hud_hk_changed = patch.hud_hotkey_enabled.is_some() || patch.hud_hotkey_modifier.is_some();
+    let hud_hk_reprobe = hotkeys_changed || hud_hk_changed || patch.hud_max_items.is_some();
+    let capture_backend_changed = patch.capture_backend.is_some();
     let aot_changed = patch.always_on_top;
     let opacity_changed = patch.window_opacity;
     let route_changed = patch.active_pack_dir.is_some() || patch.online_cache_mode.is_some();
     let theme_changed = patch.theme_mode.is_some() || patch.accent_preset.is_some();
     let live_track_turned_off = patch.live_track_player == Some(false);
 
+    let eff_hud_enabled = patch.hud_hotkey_enabled.unwrap_or(cfg.hud_hotkey_enabled);
+    let eff_hud_mod = patch
+        .hud_hotkey_modifier
+        .as_deref()
+        .map(normalize_hud_hotkey_modifier)
+        .unwrap_or_else(|| cfg.hud_hotkey_modifier.clone());
+
+    if let Some(ref raw_toggle) = patch.hotkey_toggle {
+        let (_, canonical) = validate_primary_hotkey_spec(raw_toggle)?;
+        patch.hotkey_toggle = Some(canonical);
+    }
+    if let Some(ref raw_sync) = patch.hotkey_sync {
+        let (_, canonical) = validate_primary_hotkey_spec(raw_sync)?;
+        patch.hotkey_sync = Some(canonical);
+    }
+
+    let next_toggle = patch
+        .hotkey_toggle
+        .as_deref()
+        .unwrap_or(&cfg.hotkey_toggle)
+        .to_string();
+    let next_sync = patch
+        .hotkey_sync
+        .as_deref()
+        .unwrap_or(&cfg.hotkey_sync)
+        .to_string();
+
+    if hotkeys_changed || hud_hk_changed {
+        let p_toggle = parse_hotkey_spec(&next_toggle)?;
+        let p_sync = parse_hotkey_spec(&next_sync)?;
+        if p_toggle == p_sync {
+            return Err("呼出地图与对齐大地图不能设置为同一个快捷键".to_string());
+        }
+        if let Some(msg) =
+            check_primary_vs_hud_hotkey_conflict(&next_toggle, eff_hud_enabled, &eff_hud_mod)
+        {
+            return Err(msg);
+        }
+        if let Some(msg) =
+            check_primary_vs_hud_hotkey_conflict(&next_sync, eff_hud_enabled, &eff_hud_mod)
+        {
+            return Err(msg);
+        }
+    }
+
     if hotkeys_changed {
-        let next_toggle = patch
-            .hotkey_toggle
-            .as_deref()
-            .unwrap_or(&cfg.hotkey_toggle);
-        let next_sync = patch.hotkey_sync.as_deref().unwrap_or(&cfg.hotkey_sync);
         if let Ok(hk) = state.hotkeys.lock() {
             if let Some(ctrl) = hk.as_ref() {
-                let status = ctrl.rebind(next_toggle, next_sync)?;
+                let status = ctrl.rebind(&next_toggle, &next_sync)?;
                 if let Ok(mut st) = state.hotkey_status.lock() {
                     *st = status;
                 }
             }
+        }
+    }
+
+    if capture_backend_changed {
+        state.gdi_anomaly_fallback.store(false, Ordering::Relaxed);
+        if patch.capture_backend.as_deref() == Some("gdi") {
+            wgc_capture::release_wgc_session();
         }
     }
 
@@ -3333,6 +5032,14 @@ fn update_config(
                         configure_pill_window_exstyle(&p, ct, aot);
                     }
                 }
+                if let Some(h) = app_c.get_webview_window("hud") {
+                    #[cfg(not(windows))]
+                    let _ = h.set_always_on_top(aot);
+                    if h.is_visible().unwrap_or(false) {
+                        let ct = st.hud_click_through.load(Ordering::Relaxed);
+                        configure_hud_window_exstyle(&h, ct, aot);
+                    }
+                }
             }
             if let Some(op) = opacity_changed {
                 if let Some(w) = app_c.get_webview_window("main") {
@@ -3344,53 +5051,700 @@ fn update_config(
         });
     }
 
+    let out = cfg.clone();
+    drop(cfg);
+    sync_hud_window_and_hotkeys(&app, false);
+    if hud_hk_reprobe {
+        probe_and_emit_hud_hotkey_warning(&app, &out);
+    }
+    Ok(out)
+}
+
+#[tauri::command]
+fn get_tracking_diagnostics(state: State<'_, AppState>) -> TrackingDiagnosticSnapshot {
+    let mut snap = state
+        .diagnostic
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    if let Ok(cfg) = state.config.lock() {
+        snap.capture_backend_config = cfg.capture_backend.clone();
+    }
+    // If tracker hasn't seen a game yet, refresh HDR/WGC capability live for accurate summary display
+    if !snap.game_detected {
+        let desk = screen_capture::primary_desktop_rect().unwrap_or(ScreenRect {
+            x: 0,
+            y: 0,
+            w: 1920,
+            h: 1080,
+        });
+        let dec = resolve_capture_decision(
+            &snap.capture_backend_config,
+            desk,
+            state.gdi_anomaly_fallback.load(Ordering::Relaxed),
+        );
+        let caps = wgc_capture::query_wgc_capabilities();
+        snap.active_backend = dec.backend.as_str().to_string();
+        snap.auto_fallback_reason = dec.fallback_reason;
+        snap.hdr_supported = dec.hdr_info.hdr_supported;
+        snap.hdr_enabled = dec.hdr_info.hdr_enabled;
+        snap.sdr_white_nits = dec.hdr_info.sdr_white_nits;
+        snap.wgc_supported = caps.supported;
+        snap.wgc_borderless_supported = caps.borderless_supported;
+    }
+    snap
+}
+
+#[tauri::command]
+async fn capture_diagnostic_preview(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    hide_window_briefly: bool,
+) -> Result<DiagnosticPreviewPayload, String> {
+    let capture_backend_cfg = state
+        .config
+        .lock()
+        .map(|c| c.capture_backend.clone())
+        .unwrap_or_else(|_| "auto".to_string());
+    let gdi_anomaly_flag = state.gdi_anomaly_fallback.load(Ordering::Relaxed);
+    let saved_rois = state
+        .config
+        .lock()
+        .map(|c| c.minimap_roi_profiles.clone())
+        .unwrap_or_default();
+    let runtime_rois = state
+        .runtime_auto_roi
+        .lock()
+        .map(|m| m.clone())
+        .unwrap_or_default();
+    let main_hwnd_raw = state.main_hwnd.load(Ordering::Relaxed);
+    let (_, own_main_rect) = query_main_window_visibility_and_rect(main_hwnd_raw);
+
+    let saved_clone = saved_rois.clone();
+    let runtime_clone = runtime_rois.clone();
+    let inspected = tokio::task::spawn_blocking(move || {
+        inspect_game_window(own_main_rect, |w, h| {
+            let b = aspect_bucket_key(w, h);
+            saved_clone
+                .get(&b)
+                .or_else(|| runtime_clone.get(&b))
+                .filter(|c| c.is_valid())
+                .map(|c| c.sanitized())
+        })
+    })
+    .await
+    .map_err(|e| format!("检测游戏窗口失败: {}", e))?;
+
+    let Some(game) = inspected else {
+        let diag = get_tracking_diagnostics(state);
+        let def_roi = compute_default_roi_calibration(ScreenRect {
+            x: 0,
+            y: 0,
+            w: 1920,
+            h: 1080,
+        });
+        return Ok(DiagnosticPreviewPayload {
+            ok: false,
+            message: "未检测到运行中的《白银之城》游戏窗口，请先启动游戏（无边框窗口化或窗口化）".to_string(),
+            occluded_by_self: false,
+            image_data_url: None,
+            preview_width: 0,
+            preview_height: 0,
+            wide_rect: [0, 0, 0, 0],
+            client_rect: [0, 0, 0, 0],
+            aspect_bucket: "16:9".to_string(),
+            roi_source: "default".to_string(),
+            active_roi: def_roi.clone(),
+            default_roi: def_roi,
+            test_result: None,
+            diagnostic: diag,
+        });
+    };
+
+    if game.is_iconic {
+        let diag = get_tracking_diagnostics(state);
+        let (active_roi, roi_source, bucket) =
+            resolve_roi_for_client(game.client_rect, &saved_rois, &runtime_rois);
+        let def_roi = compute_default_roi_calibration(game.client_rect);
+        return Ok(DiagnosticPreviewPayload {
+            ok: false,
+            message: "游戏窗口当前处于最小化状态，请先将游戏恢复显示后再刷新预览".to_string(),
+            occluded_by_self: false,
+            image_data_url: None,
+            preview_width: 0,
+            preview_height: 0,
+            wide_rect: [0, 0, 0, 0],
+            client_rect: [
+                game.client_rect.x,
+                game.client_rect.y,
+                game.client_rect.w as i32,
+                game.client_rect.h as i32,
+            ],
+            aspect_bucket: bucket,
+            roi_source: roi_source.to_string(),
+            active_roi,
+            default_roi: def_roi,
+            test_result: None,
+            diagnostic: diag,
+        });
+    }
+
+    if let Ok(mut g) = state.last_game_client_rect.lock() {
+        *g = Some(game.client_rect);
+    }
+
+    let decision = resolve_capture_decision(&capture_backend_cfg, game.client_rect, gdi_anomaly_flag);
+    let (active_roi, roi_source, bucket) =
+        resolve_roi_for_client(game.client_rect, &saved_rois, &runtime_rois);
+    let def_roi = compute_default_roi_calibration(game.client_rect);
+    let wide_rect = compute_wide_minimap_search_rect(game.client_rect);
+
+    // If GDI and our own main window overlaps the wide top-left area, avoid capturing ourselves
+    // unless the user requested the brief 200ms hide-and-capture snapshot.
+    let wide_occluded_by_self = !decision.backend.is_wgc()
+        && own_main_rect
+            .map(|r| r.intersects(&wide_rect))
+            .unwrap_or(false);
+
+    if wide_occluded_by_self && !hide_window_briefly {
+        update_diagnostic_state(
+            &state,
+            &capture_backend_cfg,
+            decision.backend,
+            decision.fallback_reason.clone(),
+            decision.hdr_info,
+            Some(game.title.clone()),
+            Some(game.client_rect),
+            roi_source,
+            Some(active_roi.clone()),
+            "occluded_self",
+            0.0,
+            0.0,
+            0.0,
+            None,
+            "none",
+        );
+        let diag = state
+            .diagnostic
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        return Ok(DiagnosticPreviewPayload {
+            ok: false,
+            message: "当前为 GDI 截屏且助手主窗挡住了游戏左上角。请点击「暂隐本窗抓一帧画面」进行校准，或切换至 WGC 后端实时穿透预览。".to_string(),
+            occluded_by_self: true,
+            image_data_url: None,
+            preview_width: 0,
+            preview_height: 0,
+            wide_rect: [wide_rect.x, wide_rect.y, wide_rect.w as i32, wide_rect.h as i32],
+            client_rect: [
+                game.client_rect.x,
+                game.client_rect.y,
+                game.client_rect.w as i32,
+                game.client_rect.h as i32,
+            ],
+            aspect_bucket: bucket,
+            roi_source: roi_source.to_string(),
+            active_roi,
+            default_roi: def_roi,
+            test_result: None,
+            diagnostic: diag,
+        });
+    }
+
+    let need_hide = hide_window_briefly && !decision.backend.is_wgc();
+    let _transition_guard = if need_hide {
+        Some(acquire_transition_wait(&state).await?)
+    } else {
+        None
+    };
+    let mut did_hide_main = false;
+    if need_hide {
+        let app_c = app.clone();
+        did_hide_main = on_main_thread(&app, move || {
+            if let Some(main_win) = app_c.get_webview_window("main") {
+                if main_win.is_visible().unwrap_or(false) {
+                    hide_main_window_instant(&main_win);
+                    return true;
+                }
+            }
+            false
+        })
+        .await
+        .unwrap_or(false);
+    }
+
+    let own_covers_wide = own_main_rect
+        .map(|r| r.intersects(&wide_rect))
+        .unwrap_or(false);
+    let allow_gdi_fallback = did_hide_main || !own_covers_wide;
+
+    let dec_c = decision.clone();
+    let hwnd_c = game.hwnd;
+    let cap_t0 = std::time::Instant::now();
+    let cap_outcome = tokio::task::spawn_blocking(move || {
+        if did_hide_main {
+            flush_dwm_for_clean_capture();
+        }
+        let mut buf = None;
+        let (eff_backend, eff_reason) = capture_game_rect_rgba_unified_opts(
+            Some(hwnd_c),
+            wide_rect,
+            &dec_c,
+            &mut buf,
+            allow_gdi_fallback,
+        )?;
+        let img = buf.ok_or_else(|| "捕获宽域预览图为空".to_string())?;
+        Ok::<_, String>((img, eff_backend, eff_reason))
+    })
+    .await
+    .map_err(|e| format!("预览抓图线程异常: {}", e))?;
+    let capture_ms = cap_t0.elapsed().as_secs_f32() * 1000.0;
+
+    if did_hide_main {
+        let app_r = app.clone();
+        let _ = on_main_thread(&app, move || {
+            let st = app_r.state::<AppState>();
+            let (op, aot) = st
+                .config
+                .lock()
+                .map(|c| (c.window_opacity, c.always_on_top))
+                .unwrap_or((0.96, true));
+            if let Some(main_win) = app_r.get_webview_window("main") {
+                let _ = main_win.set_always_on_top(aot);
+                let _ = main_win.show();
+                apply_native_window_opacity(&main_win, op);
+                activate_window_cleanly(&main_win);
+            }
+        })
+        .await;
+    }
+    drop(_transition_guard);
+
+    let (wide_img, eff_backend, eff_reason) = match cap_outcome {
+        Ok(v) => v,
+        Err(err) => {
+            update_diagnostic_state(
+                &state,
+                &capture_backend_cfg,
+                decision.backend,
+                decision.fallback_reason.clone(),
+                decision.hdr_info,
+                Some(game.title.clone()),
+                Some(game.client_rect),
+                roi_source,
+                Some(active_roi.clone()),
+                "capture_error",
+                0.0,
+                capture_ms,
+                0.0,
+                None,
+                "none",
+            );
+            let diag = state
+                .diagnostic
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_default();
+            return Ok(DiagnosticPreviewPayload {
+                ok: false,
+                message: format!("抓取游戏预览图失败：{}", err),
+                occluded_by_self: own_covers_wide && !did_hide_main,
+                image_data_url: None,
+                preview_width: 0,
+                preview_height: 0,
+                wide_rect: [wide_rect.x, wide_rect.y, wide_rect.w as i32, wide_rect.h as i32],
+                client_rect: [
+                    game.client_rect.x,
+                    game.client_rect.y,
+                    game.client_rect.w as i32,
+                    game.client_rect.h as i32,
+                ],
+                aspect_bucket: bucket,
+                roi_source: roi_source.to_string(),
+                active_roi,
+                default_roi: def_roi,
+                test_result: None,
+                diagnostic: diag,
+            });
+        }
+    };
+
+    let idx_opt = state.vision_index.lock().ok().and_then(|g| g.clone());
+    let wide_for_eval = wide_img.clone();
+    let active_roi_eval = active_roi.clone();
+    let client_rect = game.client_rect;
+    let (data_url, pw, ph, test_res) = tokio::task::spawn_blocking(move || {
+        let (url, w, h) = encode_preview_jpeg_data_url(&wide_for_eval, 640)?;
+        let eval = evaluate_roi_on_wide_frame(
+            &wide_for_eval,
+            wide_rect,
+            client_rect,
+            active_roi_eval.cx_ratio,
+            active_roi_eval.cy_ratio,
+            active_roi_eval.r_ratio,
+            idx_opt.as_ref(),
+        );
+        Ok::<_, String>((url, w, h, eval))
+    })
+    .await
+    .map_err(|e| format!("预览图处理异常: {}", e))??;
+
+    // Cache the raw wide snapshot so auto-calibrate and slider tests run instantaneously
+    if let Ok(mut cache) = state.diagnostic_wide_cache.lock() {
+        *cache = Some(CachedWideSnapshot {
+            wide_rgba: wide_img,
+            wide_rect,
+            client_rect,
+            aspect_bucket: bucket.clone(),
+            active_backend: eff_backend,
+            hdr_info: decision.hdr_info,
+            captured_at_ms: now_epoch_ms(),
+        });
+    }
+
+    update_diagnostic_state(
+        &state,
+        &capture_backend_cfg,
+        eff_backend,
+        eff_reason,
+        decision.hdr_info,
+        Some(game.title.clone()),
+        Some(client_rect),
+        roi_source,
+        Some(active_roi.clone()),
+        &test_res.stage,
+        test_res.confidence,
+        capture_ms,
+        0.0,
+        None,
+        &test_res.target_kind,
+    );
+    let diag = state
+        .diagnostic
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+
+    Ok(DiagnosticPreviewPayload {
+        ok: true,
+        message: test_res.message.clone(),
+        occluded_by_self: false,
+        image_data_url: Some(data_url),
+        preview_width: pw,
+        preview_height: ph,
+        wide_rect: [wide_rect.x, wide_rect.y, wide_rect.w as i32, wide_rect.h as i32],
+        client_rect: [
+            client_rect.x,
+            client_rect.y,
+            client_rect.w as i32,
+            client_rect.h as i32,
+        ],
+        aspect_bucket: bucket,
+        roi_source: roi_source.to_string(),
+        active_roi,
+        default_roi: def_roi,
+        test_result: Some(test_res),
+        diagnostic: diag,
+    })
+}
+
+#[tauri::command]
+async fn auto_calibrate_minimap_roi(state: State<'_, AppState>) -> Result<AutoCalibrateResult, String> {
+    let cached = state
+        .diagnostic_wide_cache
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|c| (c.wide_rgba.clone(), c.wide_rect, c.client_rect)));
+    let Some((wide_img, wide_rect, client_rect)) = cached else {
+        return Err("请先抓取一帧游戏画面预览，再执行一键自动侦测".to_string());
+    };
+    let idx_opt = state.vision_index.lock().ok().and_then(|g| g.clone());
+    tokio::task::spawn_blocking(move || {
+        run_auto_calibrate_on_wide_frame(&wide_img, wide_rect, client_rect, idx_opt.as_ref())
+    })
+    .await
+    .map_err(|e| format!("自动侦测任务异常: {}", e))
+}
+
+#[tauri::command]
+async fn test_minimap_roi_calibration(
+    state: State<'_, AppState>,
+    cx_ratio: f32,
+    cy_ratio: f32,
+    r_ratio: f32,
+) -> Result<RoiTestResult, String> {
+    let cached = state
+        .diagnostic_wide_cache
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|c| (c.wide_rgba.clone(), c.wide_rect, c.client_rect)));
+    let Some((wide_img, wide_rect, client_rect)) = cached else {
+        return Err("请先抓取一帧游戏画面预览，再测试圆环校准".to_string());
+    };
+    let idx_opt = state.vision_index.lock().ok().and_then(|g| g.clone());
+    tokio::task::spawn_blocking(move || {
+        evaluate_roi_on_wide_frame(
+            &wide_img,
+            wide_rect,
+            client_rect,
+            cx_ratio,
+            cy_ratio,
+            r_ratio,
+            idx_opt.as_ref(),
+        )
+    })
+    .await
+    .map_err(|e| format!("校验圆环任务异常: {}", e))
+}
+
+#[tauri::command]
+fn save_minimap_roi_calibration(
+    state: State<'_, AppState>,
+    aspect_bucket: String,
+    calibration: MinimapRoiCalibration,
+) -> Result<AppConfig, String> {
+    let bucket = aspect_bucket.trim().to_string();
+    if bucket.is_empty() {
+        return Err("宽高比分组不能为空".to_string());
+    }
+    if !calibration.is_valid() {
+        return Err("小地图校准参数超出合理范围".to_string());
+    }
+    let mut clean = calibration.sanitized();
+    clean.manual = true;
+
+    let mut cfg = state
+        .config
+        .lock()
+        .map_err(|_| "配置锁获取失败".to_string())?;
+    cfg.minimap_roi_profiles.insert(bucket.clone(), clean.clone());
+    save_config(&state.data_dir, &cfg)?;
+    if let Ok(mut rt) = state.runtime_auto_roi.lock() {
+        rt.remove(&bucket);
+    }
+    if let Ok(mut diag) = state.diagnostic.lock() {
+        if diag.aspect_bucket == bucket {
+            diag.roi_source = "manual".to_string();
+            diag.active_roi = clean;
+        }
+    }
     Ok(cfg.clone())
 }
 
 #[tauri::command]
+fn reset_minimap_roi_calibration(
+    state: State<'_, AppState>,
+    aspect_bucket: Option<String>,
+) -> Result<AppConfig, String> {
+    let mut cfg = state
+        .config
+        .lock()
+        .map_err(|_| "配置锁获取失败".to_string())?;
+    let target_bucket = aspect_bucket
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if let Some(ref bucket) = target_bucket {
+        cfg.minimap_roi_profiles.remove(bucket);
+        if let Ok(mut rt) = state.runtime_auto_roi.lock() {
+            rt.remove(bucket);
+        }
+    } else {
+        cfg.minimap_roi_profiles.clear();
+        if let Ok(mut rt) = state.runtime_auto_roi.lock() {
+            rt.clear();
+        }
+    }
+    save_config(&state.data_dir, &cfg)?;
+    if let Ok(mut diag) = state.diagnostic.lock() {
+        let applies = target_bucket
+            .as_deref()
+            .map(|b| diag.aspect_bucket == b)
+            .unwrap_or(true);
+        if applies {
+            let rc = ScreenRect {
+                x: 0,
+                y: 0,
+                w: diag.client_width.max(1920),
+                h: diag.client_height.max(1080),
+            };
+            diag.roi_source = "default".to_string();
+            diag.active_roi = compute_default_roi_calibration(rc);
+        }
+    }
+    Ok(cfg.clone())
+}
+
+#[tauri::command]
+fn clear_diagnostic_preview_cache(state: State<'_, AppState>) {
+    if let Ok(mut cache) = state.diagnostic_wide_cache.lock() {
+        *cache = None;
+    }
+    let live_track = state
+        .config
+        .lock()
+        .map(|c| c.live_track_player)
+        .unwrap_or(true);
+    if !live_track {
+        wgc_capture::release_wgc_session();
+    }
+}
+
+#[tauri::command]
+fn set_hotkey_recording_suspended(state: State<'_, AppState>, suspended: bool) {
+    if let Ok(hk) = state.hotkeys.lock() {
+        if let Some(ctrl) = hk.as_ref() {
+            ctrl.set_suspended(suspended);
+        }
+    }
+}
+
+#[tauri::command]
+fn probe_primary_hotkey(
+    state: State<'_, AppState>,
+    spec: String,
+    role: String,
+    peer_spec: Option<String>,
+) -> HotkeyProbeResult {
+    let (parsed, canonical) = match validate_primary_hotkey_spec(&spec) {
+        Ok(v) => v,
+        Err(msg) => {
+            return HotkeyProbeResult {
+                ok: false,
+                canonical: None,
+                error: Some(msg),
+                conflict_kind: Some("invalid".to_string()),
+            };
+        }
+    };
+
+    let (saved_other_spec, hud_enabled, hud_mod) = state
+        .config
+        .lock()
+        .map(|c| {
+            let other = if role == "sync" {
+                c.hotkey_toggle.clone()
+            } else {
+                c.hotkey_sync.clone()
+            };
+            (other, c.hud_hotkey_enabled, c.hud_hotkey_modifier.clone())
+        })
+        .unwrap_or_else(|_| ("Alt+M".to_string(), true, "Alt".to_string()));
+    let other_spec = peer_spec
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&saved_other_spec);
+
+    if let Ok(other_parsed) = parse_hotkey_spec(&other_spec) {
+        if parsed == other_parsed {
+            let other_label = if role == "sync" {
+                "呼出 / 收起地图"
+            } else {
+                "对齐游戏大地图"
+            };
+            return HotkeyProbeResult {
+                ok: false,
+                canonical: Some(canonical.clone()),
+                error: Some(format!("{} 与「{}」快捷键重复，请换用其他组合键", canonical, other_label)),
+                conflict_kind: Some("peer".to_string()),
+            };
+        }
+    }
+
+    if let Some(msg) = check_primary_vs_hud_hotkey_conflict(&canonical, hud_enabled, &hud_mod) {
+        return HotkeyProbeResult {
+            ok: false,
+            canonical: Some(canonical),
+            error: Some(msg),
+            conflict_kind: Some("hud".to_string()),
+        };
+    }
+
+    let os_free = state
+        .hotkeys
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|c| c.probe_single_hotkey(parsed)))
+        .unwrap_or(true);
+    if !os_free {
+        return HotkeyProbeResult {
+            ok: false,
+            canonical: Some(canonical.clone()),
+            error: Some(format!("热键 {} 已被系统或其他程序占用，请更换组合键", canonical)),
+            conflict_kind: Some("os".to_string()),
+        };
+    }
+
+    HotkeyProbeResult {
+        ok: true,
+        canonical: Some(canonical),
+        error: None,
+        conflict_kind: None,
+    }
+}
+
+#[tauri::command]
 fn set_markers_collected(
+    app: AppHandle,
     state: State<'_, AppState>,
     ids: Vec<String>,
     collected: bool,
     snapshot_reason: Option<String>,
 ) -> Result<ProgressSummary, String> {
-    let mut store = state
-        .progress
-        .lock()
-        .map_err(|_| "进度锁获取失败".to_string())?;
-    store.set_collected(&ids, collected, snapshot_reason.as_deref());
-    save_progress(&state.data_dir, &store)?;
-    Ok(store.to_summary())
+    let summary = {
+        let mut store = state
+            .progress
+            .lock()
+            .map_err(|_| "进度锁获取失败".to_string())?;
+        store.set_collected(&ids, collected, snapshot_reason.as_deref());
+        save_progress(&state.data_dir, &store)?;
+        store.to_summary()
+    };
+    sync_hud_window_and_hotkeys(&app, false);
+    Ok(summary)
 }
 
 #[tauri::command]
 fn save_marker_note(
+    app: AppHandle,
     state: State<'_, AppState>,
     id: String,
     note: String,
 ) -> Result<ProgressSummary, String> {
-    let mut store = state
-        .progress
-        .lock()
-        .map_err(|_| "进度锁获取失败".to_string())?;
-    store.set_note(&id, note);
-    save_progress(&state.data_dir, &store)?;
-    Ok(store.to_summary())
+    let summary = {
+        let mut store = state
+            .progress
+            .lock()
+            .map_err(|_| "进度锁获取失败".to_string())?;
+        store.set_note(&id, note);
+        save_progress(&state.data_dir, &store)?;
+        store.to_summary()
+    };
+    sync_hud_window_and_hotkeys(&app, false);
+    Ok(summary)
 }
 
 #[tauri::command]
 fn save_marker_elevation(
+    app: AppHandle,
     state: State<'_, AppState>,
     id: String,
     level: Option<String>,
 ) -> Result<ProgressSummary, String> {
-    let mut store = state
-        .progress
-        .lock()
-        .map_err(|_| "进度锁获取失败".to_string())?;
-    store.set_elevation_override(&id, level.as_deref())?;
-    save_progress(&state.data_dir, &store)?;
-    Ok(store.to_summary())
+    let summary = {
+        let mut store = state
+            .progress
+            .lock()
+            .map_err(|_| "进度锁获取失败".to_string())?;
+        store.set_elevation_override(&id, level.as_deref())?;
+        save_progress(&state.data_dir, &store)?;
+        store.to_summary()
+    };
+    sync_hud_window_and_hotkeys(&app, false);
+    Ok(summary)
 }
 
 #[tauri::command]
@@ -3419,50 +5773,216 @@ fn export_progress_to_file(state: State<'_, AppState>, path: String) -> Result<(
 
 #[tauri::command]
 fn import_progress_json(
+    app: AppHandle,
     state: State<'_, AppState>,
     raw_json: String,
 ) -> Result<ImportSummary, String> {
-    let mut store = state
-        .progress
-        .lock()
-        .map_err(|_| "进度锁获取失败".to_string())?;
-    let summary = store.import_gucia_json(&raw_json)?;
-    save_progress(&state.data_dir, &store)?;
+    let summary = {
+        let mut store = state
+            .progress
+            .lock()
+            .map_err(|_| "进度锁获取失败".to_string())?;
+        let summary = store.import_gucia_json(&raw_json)?;
+        save_progress(&state.data_dir, &store)?;
+        summary
+    };
+    sync_hud_window_and_hotkeys(&app, false);
     Ok(summary)
 }
 
 #[tauri::command]
 fn import_progress_from_file(
+    app: AppHandle,
     state: State<'_, AppState>,
     path: String,
 ) -> Result<ImportSummary, String> {
     let raw = std::fs::read_to_string(&path).map_err(|e| format!("读取进度文件失败: {}", e))?;
-    import_progress_json(state, raw)
+    import_progress_json(app, state, raw)
 }
 
 #[tauri::command]
 fn restore_backup_snapshot(
+    app: AppHandle,
     state: State<'_, AppState>,
     index: usize,
 ) -> Result<ProgressSummary, String> {
-    let mut store = state
-        .progress
-        .lock()
-        .map_err(|_| "进度锁获取失败".to_string())?;
-    store.restore_snapshot(index)?;
-    save_progress(&state.data_dir, &store)?;
-    Ok(store.to_summary())
+    let summary = {
+        let mut store = state
+            .progress
+            .lock()
+            .map_err(|_| "进度锁获取失败".to_string())?;
+        store.restore_snapshot(index)?;
+        save_progress(&state.data_dir, &store)?;
+        store.to_summary()
+    };
+    sync_hud_window_and_hotkeys(&app, false);
+    Ok(summary)
 }
 
 #[tauri::command]
-fn reset_all_progress(state: State<'_, AppState>) -> Result<ProgressSummary, String> {
-    let mut store = state
-        .progress
-        .lock()
-        .map_err(|_| "进度锁获取失败".to_string())?;
-    store.reset_all();
-    save_progress(&state.data_dir, &store)?;
-    Ok(store.to_summary())
+fn reset_all_progress(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<ProgressSummary, String> {
+    let summary = {
+        let mut store = state
+            .progress
+            .lock()
+            .map_err(|_| "进度锁获取失败".to_string())?;
+        store.reset_all();
+        save_progress(&state.data_dir, &store)?;
+        store.to_summary()
+    };
+    sync_hud_window_and_hotkeys(&app, false);
+    Ok(summary)
+}
+
+#[tauri::command]
+async fn get_hud_initial_state(app: AppHandle) -> Result<HudBootstrapPayload, String> {
+    let app_c = app.clone();
+    on_main_thread(&app, move || -> Result<HudBootstrapPayload, String> {
+        let st = app_c.state::<AppState>();
+        let (theme_mode, accent_preset) = st
+            .config
+            .lock()
+            .map(|c| (c.theme_mode.clone(), c.accent_preset.clone()))
+            .unwrap_or_else(|_| ("dark".to_string(), "cobalt".to_string()));
+        let interactive = !st.hud_click_through.load(Ordering::Relaxed);
+        let snapshot = st
+            .proximity_hud
+            .lock()
+            .map(|e| e.current_snapshot())
+            .unwrap_or_default();
+        let geometry = if let Some(hud_win) = app_c.get_webview_window("hud") {
+            resolve_current_hud_geometry(&hud_win, &st, None).0
+        } else {
+            HudGeometry {
+                x: 1200,
+                y: 120,
+                width: HUD_DEFAULT_WIDTH,
+                max_height: HUD_DEFAULT_MAX_HEIGHT,
+                visible_height: st.hud_visible_height.load(Ordering::Relaxed) as u32,
+                avoided_minimap: false,
+            }
+        };
+        Ok(HudBootstrapPayload {
+            theme_mode,
+            accent_preset,
+            interactive,
+            geometry,
+            snapshot,
+        })
+    })
+    .await?
+}
+
+#[tauri::command]
+fn hud_quick_mark_marker(app: AppHandle, marker_id: String) -> Result<ProgressSummary, String> {
+    perform_hud_quick_mark_marker(&app, &marker_id)
+}
+
+#[tauri::command]
+fn hud_quick_undo(app: AppHandle) -> Result<Option<ProgressSummary>, String> {
+    perform_hud_quick_undo(&app)
+}
+
+#[tauri::command]
+async fn hud_open_marker_in_main(app: AppHandle, marker_id: String) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    let _guard = acquire_transition_wait(&state).await?;
+    let was_pill = state.mini_pill_mode.lock().map(|g| *g).unwrap_or(false);
+
+    let app_q = app.clone();
+    let main_visible = on_main_thread(&app, move || {
+        app_q
+            .get_webview_window("main")
+            .map(|w| w.is_visible().unwrap_or(false) && !w.is_minimized().unwrap_or(false))
+            .unwrap_or(false)
+    })
+    .await
+    .unwrap_or(false);
+
+    if !main_visible || was_pill {
+        let _ = expand_main_window_smoothly(app.clone(), was_pill, false).await;
+    } else {
+        let app_act = app.clone();
+        let _ = on_main_thread(&app, move || {
+            if let Some(main_win) = app_act.get_webview_window("main") {
+                activate_window_cleanly(&main_win);
+            }
+        })
+        .await;
+    }
+
+    let _ = app.emit_to("main", "focus-marker-by-id", marker_id);
+    Ok(())
+}
+
+#[tauri::command]
+async fn hud_set_geometry(
+    app: AppHandle,
+    x: i32,
+    y: i32,
+    width: u32,
+    max_height: u32,
+    visible_height: u32,
+    persist: bool,
+    resizing: Option<bool>,
+) -> Result<HudGeometry, String> {
+    let app_c = app.clone();
+    on_main_thread(&app, move || -> Result<HudGeometry, String> {
+        let st = app_c.state::<AppState>();
+        if let Some(r) = resizing {
+            st.hud_resizing.store(r, Ordering::SeqCst);
+        }
+        let hud_win = app_c
+            .get_webview_window("hud")
+            .ok_or_else(|| "HUD 窗口不存在".to_string())?;
+        let (geom, phys_rect) =
+            compute_hud_geometry_clamped(&hud_win, &st, x, y, width, max_height, visible_height);
+        st.hud_visible_height
+            .store(geom.visible_height as u64, Ordering::SeqCst);
+        let aot = st.config.lock().map(|c| c.always_on_top).unwrap_or(true);
+        apply_hud_window_rect_no_activate(&hud_win, &phys_rect, aot);
+
+        if persist {
+            if let Ok(mut cfg) = st.config.lock() {
+                cfg.hud_bounds = Some(WindowRect {
+                    x: geom.x,
+                    y: geom.y,
+                    width: geom.width,
+                    height: geom.max_height,
+                });
+                let _ = save_config(&st.data_dir, &cfg);
+            }
+        }
+        Ok(geom)
+    })
+    .await?
+}
+
+#[tauri::command]
+async fn hud_reset_geometry(app: AppHandle) -> Result<HudGeometry, String> {
+    let app_c = app.clone();
+    let geom = on_main_thread(&app, move || -> Result<HudGeometry, String> {
+        let st = app_c.state::<AppState>();
+        if let Ok(mut cfg) = st.config.lock() {
+            cfg.hud_bounds = None;
+            let _ = save_config(&st.data_dir, &cfg);
+        }
+        st.hud_visible_height
+            .store(HUD_DEFAULT_MAX_HEIGHT as u64, Ordering::SeqCst);
+        let aot = st.config.lock().map(|c| c.always_on_top).unwrap_or(true);
+        let hud_win = app_c
+            .get_webview_window("hud")
+            .ok_or_else(|| "HUD 窗口不存在".to_string())?;
+        let (geom, phys_rect) = resolve_current_hud_geometry(&hud_win, &st, None);
+        apply_hud_window_rect_no_activate(&hud_win, &phys_rect, aot);
+        Ok(geom)
+    })
+    .await??;
+    let _ = app.emit_to("hud", "hud-geometry-reset", geom.clone());
+    Ok(geom)
 }
 
 #[tauri::command]
@@ -3795,6 +6315,7 @@ async fn hide_to_tray(app: AppHandle) {
     if let Some((_, is_max, _)) = main_info {
         emit_window_anim(&app, "idle", is_max, 0);
     }
+    sync_hud_window_and_hotkeys(&app, false);
 }
 
 #[tauri::command]
@@ -3886,6 +6407,15 @@ pub fn run() {
                             } else {
                                 let _ = window.hide();
                             }
+                        }
+                    }
+                    "hud" => {
+                        api.prevent_close();
+                        let app_handle = window.app_handle();
+                        if let Some(hud_win) = app_handle.get_webview_window("hud") {
+                            hide_hud_window_cleanly(&hud_win);
+                        } else {
+                            let _ = window.hide();
                         }
                     }
                     _ => {}
@@ -4097,6 +6627,18 @@ pub fn run() {
                 move |action| match action {
                     HotkeyAction::ToggleAndSync => handle_hotkey_toggle_and_sync(&handle_for_hk),
                     HotkeyAction::SyncNow => handle_hotkey_sync_now(&handle_for_hk),
+                    HotkeyAction::QuickMarkSlot(idx) => {
+                        let app_q = handle_for_hk.clone();
+                        tauri::async_runtime::spawn(async move {
+                            perform_hud_quick_mark_slot(&app_q, idx);
+                        });
+                    }
+                    HotkeyAction::QuickUndo => {
+                        let app_u = handle_for_hk.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let _ = perform_hud_quick_undo(&app_u);
+                        });
+                    }
                 },
             )
             .ok();
@@ -4109,8 +6651,29 @@ pub fn run() {
                     sync_registered: false,
                     warning: Some("全局快捷键被占用，可在设置中更换或使用边缘小浮球".to_string()),
                 });
+            let init_hud_hk_warning = if cfg.hud_hotkey_enabled {
+                hk_controller.as_ref().and_then(|c| {
+                    let rep = c.probe_hud_hotkeys(&cfg.hud_hotkey_modifier, cfg.hud_max_items as usize);
+                    format_hud_hotkey_warning(
+                        &cfg.hud_hotkey_modifier,
+                        &rep.failed_slots,
+                        rep.undo_failed,
+                    )
+                })
+            } else {
+                None
+            };
 
-            let pack_to_index = initial_pack.clone();
+            let initial_pack_arc = initial_pack.map(Arc::new);
+            let pack_to_index = initial_pack_arc.clone();
+            let init_pack_ref = initial_pack_arc
+                .as_ref()
+                .and_then(|p| read_installed_pack_ref(Path::new(&p.pack_dir)))
+                .or_else(|| read_installed_pack_ref(&cache_dir));
+            let init_pack_update_status = PackUpdateStatusPayload::idle(
+                init_pack_ref,
+                initial_pack_arc.as_ref().map(|p| p.total_markers),
+            );
             let always_on_top = cfg.always_on_top;
             let init_opacity = cfg.window_opacity;
 
@@ -4120,12 +6683,15 @@ pub fn run() {
                 config: Mutex::new(cfg),
                 pack_route: Mutex::new(pack_route),
                 progress: Mutex::new(progress),
-                pack: Mutex::new(initial_pack),
+                pack: Mutex::new(initial_pack_arc),
                 vision_index: Mutex::new(None),
                 tracker: Mutex::new(MinimapTrackerCore::new()),
                 availability: Mutex::new(TrackingAvailabilityTracker::new()),
+                proximity_hud: Mutex::new(ProximityEngine::new()),
                 update_status: Mutex::new(UpdateStatusPayload::idle()),
                 update_busy: AtomicBool::new(false),
+                pack_update_status: Mutex::new(init_pack_update_status),
+                pack_update_busy: AtomicBool::new(false),
                 last_game_client_rect: Mutex::new(None),
                 last_external_hwnd: AtomicIsize::new(0),
                 last_fg_checked_hwnd: AtomicIsize::new(0),
@@ -4133,6 +6699,10 @@ pub fn run() {
                 mini_pill_mode: Mutex::new(false),
                 pill_preferred: AtomicBool::new(true),
                 pill_click_through: AtomicBool::new(true),
+                hud_visible: AtomicBool::new(false),
+                hud_click_through: AtomicBool::new(true),
+                hud_visible_height: AtomicU64::new(180),
+                hud_resizing: AtomicBool::new(false),
                 last_pill_pos_save_ms: AtomicU64::new(0),
                 minimized_by_anim: AtomicBool::new(false),
                 transition_busy: AtomicBool::new(false),
@@ -4140,6 +6710,11 @@ pub fn run() {
                 pending_expand_ack: Mutex::new(None),
                 hotkeys: Mutex::new(hk_controller),
                 hotkey_status: Mutex::new(hk_status),
+                hud_hotkey_warning: Mutex::new(init_hud_hk_warning),
+                gdi_anomaly_fallback: AtomicBool::new(false),
+                runtime_auto_roi: Mutex::new(BTreeMap::new()),
+                diagnostic: Mutex::new(TrackingDiagnosticSnapshot::default()),
+                diagnostic_wide_cache: Mutex::new(None),
                 tray_items: Mutex::new(None),
                 selftest_mode,
             });
@@ -4169,6 +6744,15 @@ pub fn run() {
                 position_pill_window(&pill, &st);
                 configure_pill_window_exstyle(&pill, true, always_on_top);
             }
+            if let Some(hud) = app.get_webview_window("hud") {
+                disable_dwm_transitions(&hud);
+                #[cfg(not(windows))]
+                let _ = hud.set_always_on_top(always_on_top);
+                let st = app.state::<AppState>();
+                let (_, phys_rect) = resolve_current_hud_geometry(&hud, &st, None);
+                apply_hud_window_rect_no_activate(&hud, &phys_rect, always_on_top);
+                configure_hud_window_exstyle(&hud, true, always_on_top);
+            }
 
             start_pill_clickthrough_guard(app.handle().clone());
             start_minimap_tracker_loop(app.handle().clone());
@@ -4179,6 +6763,12 @@ pub fn run() {
                 tauri::async_runtime::spawn(async move {
                     tokio::time::sleep(std::time::Duration::from_secs(2)).await;
                     let _ = run_update_check_and_download(app_upd, true).await;
+                });
+
+                let app_pack_upd = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                    let _ = run_pack_update_check_and_apply(app_pack_upd, true).await;
                 });
             }
 
@@ -4259,15 +6849,32 @@ pub fn run() {
             get_update_status,
             check_app_update,
             install_staged_update,
+            get_pack_update_status,
+            check_pack_update,
             confirm_expand_frame_ready,
             clear_player_trail,
             get_main_window_alpha,
             get_pill_window_metrics,
+            get_hud_initial_state,
+            hud_quick_mark_marker,
+            hud_quick_undo,
+            hud_open_marker_in_main,
+            hud_set_geometry,
+            hud_reset_geometry,
             download_online_pack,
             select_local_pack_dir,
             trigger_viewport_sync,
             set_mini_pill_mode,
             update_config,
+            get_tracking_diagnostics,
+            capture_diagnostic_preview,
+            auto_calibrate_minimap_roi,
+            test_minimap_roi_calibration,
+            save_minimap_roi_calibration,
+            reset_minimap_roi_calibration,
+            clear_diagnostic_preview_cache,
+            set_hotkey_recording_suspended,
+            probe_primary_hotkey,
             set_markers_collected,
             save_marker_note,
             save_marker_elevation,
@@ -4395,6 +7002,7 @@ mod security_audit_tests {
     #[cfg(windows)]
     #[test]
     fn restore_focus_class_filter_and_noactivate_pill_preserve_foreground() {
+        let _gui_guard = crate::screen_capture::test_gui_lock();
         use crate::{is_eligible_restore_target, is_ignored_restore_class};
         use std::ptr;
         use windows_sys::Win32::UI::WindowsAndMessaging::{

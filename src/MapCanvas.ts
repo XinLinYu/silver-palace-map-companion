@@ -622,6 +622,53 @@ export class MapCanvas {
     this.setView({ kind: 'surface' }, true);
   }
 
+  /**
+   * Seamlessly applies an updated map pack without kicking the user out of their current
+   * district, underground floor, zoom level, or active player trail.
+   */
+  public refreshPackInPlace(pack: PackData, mapImagesChanged: boolean): void {
+    const prevPack = this.pack;
+    this.pack = pack;
+    this.searchHaystackById.clear();
+    for (const m of pack.markers) {
+      this.searchHaystackById.set(m.id, buildMarkerStaticHaystack(m));
+    }
+
+    if (!prevPack) {
+      this.setView({ kind: 'surface' }, true);
+      return;
+    }
+
+    if (
+      this.activeView.kind === 'indoor' &&
+      !this.findFloor(this.activeView.sceneId, this.activeView.floorId)
+    ) {
+      this.preloadedFloorUrls.clear();
+      this.setView({ kind: 'surface' }, true);
+      return;
+    }
+
+    if (mapImagesChanged) {
+      const curCenter = this.map.getCenter();
+      const curZoom = this.map.getZoom();
+      this.preloadedFloorUrls.clear();
+      this.setView(this.activeView, false, false, {
+        center: [curCenter.lat, curCenter.lng],
+        zoom: Number.isFinite(curZoom) ? curZoom : 0,
+      });
+      return;
+    }
+
+    if (this.activeView.kind === 'surface') {
+      this.regionLayer.clearLayers();
+      this.entryLayer.clearLayers();
+      this.renderSurfaceDistricts();
+      this.renderSewerEntries();
+    }
+    this.renderMarkers();
+    this.scheduleTrackRedraw();
+  }
+
   public getView(): ActiveMapView {
     return this.activeView;
   }

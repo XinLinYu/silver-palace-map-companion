@@ -25,7 +25,74 @@ pub const VALID_ACCENT_PRESETS: &[&str] = &[
     "violet",
     "rose",
 ];
+pub const VALID_HUD_RADIUS_PRESETS: &[&str] = &["near", "medium", "far"];
+pub const VALID_HUD_HOTKEY_MODIFIERS: &[&str] = &["Alt", "Ctrl+Alt", "Shift+Alt"];
+pub const VALID_ELEVATION_FILTERS: &[&str] = &[
+    "all", "elevated", "indoor", "ground", "low", "unknown",
+];
+pub const VALID_CAPTURE_BACKENDS: &[&str] = &["auto", "gdi", "wgc"];
 const MAX_HISTORY_SNAPSHOTS: usize = 5;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MinimapRoiCalibration {
+    /// Normalized minimap center X relative to game client width (`cx / client_w`).
+    pub cx_ratio: f32,
+    /// Normalized minimap center Y relative to game client height (`cy / client_h`).
+    pub cy_ratio: f32,
+    /// Normalized inner minimap radius relative to `min(client_w, client_h)` (`r_inner / min(w, h)`).
+    pub r_ratio: f32,
+    #[serde(default)]
+    pub manual: bool,
+    #[serde(default)]
+    pub ref_resolution: String,
+}
+
+impl MinimapRoiCalibration {
+    pub fn is_valid(&self) -> bool {
+        self.cx_ratio.is_finite()
+            && self.cy_ratio.is_finite()
+            && self.r_ratio.is_finite()
+            && (0.01..=0.60).contains(&self.cx_ratio)
+            && (0.01..=0.60).contains(&self.cy_ratio)
+            && (0.02..=0.25).contains(&self.r_ratio)
+    }
+
+    pub fn sanitized(&self) -> Self {
+        Self {
+            cx_ratio: self.cx_ratio.clamp(0.015, 0.58),
+            cy_ratio: self.cy_ratio.clamp(0.015, 0.58),
+            r_ratio: self.r_ratio.clamp(0.025, 0.22),
+            manual: self.manual,
+            ref_resolution: self.ref_resolution.chars().take(32).collect(),
+        }
+    }
+}
+
+/// Maps any client resolution `(w, h)` to a stable aspect-ratio bucket key (e.g. `"16:9"`,
+/// `"16:10"`, `"21:9"`, `"32:9"`) so ROI calibrations stay portable across same-aspect resolutions
+/// without bleeding across different monitors.
+pub fn aspect_bucket_key(w: u32, h: u32) -> String {
+    if w == 0 || h == 0 {
+        return "16:9".to_string();
+    }
+    let ratio = w as f64 / h as f64;
+    if (1.72..=1.83).contains(&ratio) {
+        "16:9".to_string()
+    } else if (1.54..=1.66).contains(&ratio) {
+        "16:10".to_string()
+    } else if (2.25..=2.48).contains(&ratio) {
+        "21:9".to_string()
+    } else if (3.40..=3.70).contains(&ratio) {
+        "32:9".to_string()
+    } else if (1.28..=1.39).contains(&ratio) {
+        "4:3".to_string()
+    } else if (1.45..=1.53).contains(&ratio) {
+        "3:2".to_string()
+    } else {
+        format!("{:.2}:1", ratio)
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -57,6 +124,35 @@ fn default_accent_preset() -> String {
     "cobalt".to_string()
 }
 
+fn default_hud_radius_preset() -> String {
+    "medium".to_string()
+}
+
+fn default_hud_max_items() -> u8 {
+    5
+}
+
+fn default_hud_hotkey_modifier() -> String {
+    "Alt".to_string()
+}
+
+fn default_elevation_filter() -> String {
+    "all".to_string()
+}
+
+fn default_capture_backend() -> String {
+    "auto".to_string()
+}
+
+pub fn normalize_capture_backend(raw: &str) -> String {
+    let lower = raw.trim().to_ascii_lowercase();
+    if VALID_CAPTURE_BACKENDS.contains(&lower.as_str()) {
+        lower
+    } else {
+        default_capture_backend()
+    }
+}
+
 pub fn normalize_theme_mode(raw: &str) -> String {
     let lower = raw.trim().to_ascii_lowercase();
     if VALID_THEME_MODES.contains(&lower.as_str()) {
@@ -72,6 +168,38 @@ pub fn normalize_accent_preset(raw: &str) -> String {
         lower
     } else {
         default_accent_preset()
+    }
+}
+
+pub fn normalize_hud_radius_preset(raw: &str) -> String {
+    let lower = raw.trim().to_ascii_lowercase();
+    if VALID_HUD_RADIUS_PRESETS.contains(&lower.as_str()) {
+        lower
+    } else {
+        default_hud_radius_preset()
+    }
+}
+
+pub fn normalize_hud_hotkey_modifier(raw: &str) -> String {
+    let compact: String = raw
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect::<String>()
+        .to_ascii_lowercase();
+    match compact.as_str() {
+        "alt" => "Alt".to_string(),
+        "ctrl+alt" | "control+alt" | "alt+ctrl" | "alt+control" => "Ctrl+Alt".to_string(),
+        "shift+alt" | "alt+shift" => "Shift+Alt".to_string(),
+        _ => default_hud_hotkey_modifier(),
+    }
+}
+
+pub fn normalize_elevation_filter(raw: &str) -> String {
+    let lower = raw.trim().to_ascii_lowercase();
+    if VALID_ELEVATION_FILTERS.contains(&lower.as_str()) {
+        lower
+    } else {
+        default_elevation_filter()
     }
 }
 
@@ -116,6 +244,26 @@ pub struct AppConfig {
     pub theme_mode: String,
     #[serde(default = "default_accent_preset")]
     pub accent_preset: String,
+    #[serde(default = "default_true_bool")]
+    pub hud_enabled: bool,
+    #[serde(default)]
+    pub hud_always_show_dual_screen: bool,
+    #[serde(default = "default_hud_radius_preset")]
+    pub hud_radius_preset: String,
+    #[serde(default = "default_hud_max_items")]
+    pub hud_max_items: u8,
+    #[serde(default = "default_true_bool")]
+    pub hud_hotkey_enabled: bool,
+    #[serde(default = "default_hud_hotkey_modifier")]
+    pub hud_hotkey_modifier: String,
+    #[serde(default)]
+    pub hud_bounds: Option<WindowRect>,
+    #[serde(default = "default_elevation_filter")]
+    pub elevation_filter: String,
+    #[serde(default = "default_capture_backend")]
+    pub capture_backend: String,
+    #[serde(default)]
+    pub minimap_roi_profiles: BTreeMap<String, MinimapRoiCalibration>,
 }
 
 impl Default for AppConfig {
@@ -141,6 +289,16 @@ impl Default for AppConfig {
             was_maximized: true,
             theme_mode: default_theme_mode(),
             accent_preset: default_accent_preset(),
+            hud_enabled: true,
+            hud_always_show_dual_screen: false,
+            hud_radius_preset: default_hud_radius_preset(),
+            hud_max_items: default_hud_max_items(),
+            hud_hotkey_enabled: true,
+            hud_hotkey_modifier: default_hud_hotkey_modifier(),
+            hud_bounds: None,
+            elevation_filter: default_elevation_filter(),
+            capture_backend: default_capture_backend(),
+            minimap_roi_profiles: BTreeMap::new(),
         }
     }
 }
@@ -166,6 +324,16 @@ pub struct ConfigPatch {
     pub pill_position: Option<Option<[i32; 2]>>,
     pub theme_mode: Option<String>,
     pub accent_preset: Option<String>,
+    pub hud_enabled: Option<bool>,
+    pub hud_always_show_dual_screen: Option<bool>,
+    pub hud_radius_preset: Option<String>,
+    pub hud_max_items: Option<u8>,
+    pub hud_hotkey_enabled: Option<bool>,
+    pub hud_hotkey_modifier: Option<String>,
+    pub hud_bounds: Option<Option<WindowRect>>,
+    pub elevation_filter: Option<String>,
+    pub capture_backend: Option<String>,
+    pub minimap_roi_profiles: Option<BTreeMap<String, MinimapRoiCalibration>>,
 }
 
 impl AppConfig {
@@ -223,6 +391,40 @@ impl AppConfig {
         }
         if let Some(v) = patch.accent_preset {
             self.accent_preset = normalize_accent_preset(&v);
+        }
+        if let Some(v) = patch.hud_enabled {
+            self.hud_enabled = v;
+        }
+        if let Some(v) = patch.hud_always_show_dual_screen {
+            self.hud_always_show_dual_screen = v;
+        }
+        if let Some(v) = patch.hud_radius_preset {
+            self.hud_radius_preset = normalize_hud_radius_preset(&v);
+        }
+        if let Some(v) = patch.hud_max_items {
+            self.hud_max_items = v.clamp(1, 5);
+        }
+        if let Some(v) = patch.hud_hotkey_enabled {
+            self.hud_hotkey_enabled = v;
+        }
+        if let Some(v) = patch.hud_hotkey_modifier {
+            self.hud_hotkey_modifier = normalize_hud_hotkey_modifier(&v);
+        }
+        if let Some(v) = patch.hud_bounds {
+            self.hud_bounds = v;
+        }
+        if let Some(v) = patch.elevation_filter {
+            self.elevation_filter = normalize_elevation_filter(&v);
+        }
+        if let Some(v) = patch.capture_backend {
+            self.capture_backend = normalize_capture_backend(&v);
+        }
+        if let Some(map) = patch.minimap_roi_profiles {
+            self.minimap_roi_profiles = map
+                .into_iter()
+                .filter(|(k, v)| !k.trim().is_empty() && v.is_valid())
+                .map(|(k, v)| (k.trim().to_string(), v.sanitized()))
+                .collect();
         }
     }
 }
@@ -528,7 +730,7 @@ pub fn load_config(data_dir: &Path) -> AppConfig {
     let p = config_path(data_dir);
     let parsed = fs::read_to_string(&p)
         .ok()
-        .and_then(|s| serde_json::from_str::<AppConfig>(&s).ok());
+        .and_then(|s| serde_json::from_str::<AppConfig>(s.trim_start_matches('\u{feff}')).ok());
 
     let Some(mut cfg) = parsed else {
         return AppConfig::default();
@@ -547,6 +749,16 @@ pub fn load_config(data_dir: &Path) -> AppConfig {
 
     cfg.theme_mode = normalize_theme_mode(&cfg.theme_mode);
     cfg.accent_preset = normalize_accent_preset(&cfg.accent_preset);
+    cfg.hud_radius_preset = normalize_hud_radius_preset(&cfg.hud_radius_preset);
+    cfg.hud_max_items = cfg.hud_max_items.clamp(1, 5);
+    cfg.hud_hotkey_modifier = normalize_hud_hotkey_modifier(&cfg.hud_hotkey_modifier);
+    cfg.elevation_filter = normalize_elevation_filter(&cfg.elevation_filter);
+    cfg.capture_backend = normalize_capture_backend(&cfg.capture_backend);
+    cfg.minimap_roi_profiles
+        .retain(|k, v| !k.trim().is_empty() && v.is_valid());
+    for cal in cfg.minimap_roi_profiles.values_mut() {
+        *cal = cal.sanitized();
+    }
 
     cfg
 }
@@ -587,7 +799,7 @@ pub fn load_progress(data_dir: &Path) -> ProgressStore {
     let p = progress_path(data_dir);
     fs::read_to_string(&p)
         .ok()
-        .and_then(|s| serde_json::from_str::<ProgressStore>(&s).ok())
+        .and_then(|s| serde_json::from_str::<ProgressStore>(s.trim_start_matches('\u{feff}')).ok())
         .unwrap_or_default()
 }
 
@@ -803,6 +1015,106 @@ mod tests {
         });
         assert_eq!(bad.theme_mode, "dark");
         assert_eq!(bad.accent_preset, "cobalt");
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn hud_config_defaults_and_normalization_work_on_legacy_json() {
+        let tmp_dir = std::env::temp_dir().join(format!("sp_test_hud_cfg_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).unwrap();
+
+        let legacy = r#"{
+            "configVersion": 2,
+            "hotkeyToggle": "Alt+M",
+            "hotkeySync": "Alt+S",
+            "autoSyncViewport": true,
+            "hideCollected": true,
+            "alwaysOnTop": true,
+            "windowOpacity": 0.96,
+            "activePackDir": null,
+            "onlineCacheMode": true,
+            "hiddenItemIds": [],
+            "expandedBounds": null
+        }"#;
+        fs::write(config_path(&tmp_dir), legacy).unwrap();
+        let mut cfg = load_config(&tmp_dir);
+        assert!(cfg.hud_enabled);
+        assert!(!cfg.hud_always_show_dual_screen);
+        assert_eq!(cfg.hud_radius_preset, "medium");
+        assert_eq!(cfg.hud_max_items, 5);
+        assert!(cfg.hud_hotkey_enabled);
+        assert_eq!(cfg.hud_hotkey_modifier, "Alt");
+        assert!(cfg.hud_bounds.is_none());
+        assert_eq!(cfg.elevation_filter, "all");
+
+        cfg.apply_patch(ConfigPatch {
+            hud_radius_preset: Some("far".to_string()),
+            hud_max_items: Some(99),
+            hud_hotkey_modifier: Some("ctrl + alt".to_string()),
+            hud_always_show_dual_screen: Some(true),
+            elevation_filter: Some("elevated".to_string()),
+            hud_bounds: Some(Some(WindowRect {
+                x: 1200,
+                y: 120,
+                width: 300,
+                height: 360,
+            })),
+            ..Default::default()
+        });
+        assert_eq!(cfg.hud_max_items, 5);
+        assert_eq!(cfg.hud_hotkey_modifier, "Ctrl+Alt");
+        assert_eq!(cfg.hud_radius_preset, "far");
+        assert_eq!(cfg.elevation_filter, "elevated");
+        save_config(&tmp_dir, &cfg).unwrap();
+
+        let reloaded = load_config(&tmp_dir);
+        assert!(reloaded.hud_always_show_dual_screen);
+        assert_eq!(reloaded.hud_hotkey_modifier, "Ctrl+Alt");
+        assert_eq!(reloaded.hud_bounds.as_ref().map(|r| r.width), Some(300));
+
+        let mut clamped = reloaded.clone();
+        clamped.apply_patch(ConfigPatch {
+            hud_max_items: Some(0),
+            hud_radius_preset: Some("bogus".to_string()),
+            hud_hotkey_modifier: Some("Win+Alt".to_string()),
+            elevation_filter: Some("invalid".to_string()),
+            ..Default::default()
+        });
+        assert_eq!(clamped.hud_max_items, 1);
+        assert_eq!(clamped.hud_radius_preset, "medium");
+        assert_eq!(clamped.hud_hotkey_modifier, "Alt");
+        assert_eq!(clamped.elevation_filter, "all");
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn load_config_and_progress_handle_utf8_bom() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "sp_storage_bom_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).unwrap();
+
+        let cfg_bom = format!("\u{feff}{}", serde_json::to_string(&AppConfig {
+            theme_mode: "light".to_string(),
+            accent_preset: "emerald".to_string(),
+            ..AppConfig::default()
+        }).unwrap());
+        fs::write(config_path(&tmp_dir), cfg_bom).unwrap();
+        let loaded_cfg = load_config(&tmp_dir);
+        assert_eq!(loaded_cfg.theme_mode, "light");
+        assert_eq!(loaded_cfg.accent_preset, "emerald");
+
+        let mut st = ProgressStore::default();
+        st.set_collected(&["SF0006".to_string()], true, None);
+        let prog_bom = format!("\u{feff}{}", serde_json::to_string(&st).unwrap());
+        fs::write(progress_path(&tmp_dir), prog_bom).unwrap();
+        let loaded_prog = load_progress(&tmp_dir);
+        assert!(loaded_prog.collected_ids.contains("SF0006"));
 
         let _ = fs::remove_dir_all(&tmp_dir);
     }

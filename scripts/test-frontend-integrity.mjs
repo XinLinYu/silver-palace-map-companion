@@ -57,10 +57,22 @@ assert.deepEqual(unmapped, [], `Unmapped itemIds found: ${unmapped.join(', ')}`)
 const medallionsDir = path.join(iconsDir, 'medallions');
 assert.ok(fs.existsSync(medallionsDir), `Missing bundled medallion icons dir at ${medallionsDir}`);
 
+const rootIconFiles = fs
+  .readdirSync(iconsDir, { withFileTypes: true })
+  .filter((entry) => entry.isFile())
+  .map((entry) => entry.name);
+assert.deepEqual(
+  rootIconFiles,
+  [],
+  `Unexpected upstream character/category image files in public/game-icons: ${rootIconFiles.join(', ')}`,
+);
+
 let checkedNativeIcons = 0;
 for (const c of categories) {
-  const catBase = path.posix.basename(c.icon.replace(/^\.\//, ''));
-  assert.ok(fs.existsSync(path.join(iconsDir, catBase)), `Missing bundled category icon ${catBase}`);
+  assert.ok(
+    new RegExp(`\\b${c.id}\\s*:`).test(visualsSrc),
+    `Missing Lucide category icon mapping for ${c.id} in markerVisuals.ts`,
+  );
   for (const it of c.items) {
     const medallionFile = path.join(medallionsDir, `${it.id}.webp`);
     assert.ok(fs.existsSync(medallionFile), `Missing bundled medallion icon ${it.id}.webp`);
@@ -137,6 +149,7 @@ const tsFiles = [
   'src/MapCanvas.ts',
   'src/CanvasMarkerLayer.ts',
   'src/elevation.ts',
+  'src/elevationIcons.ts',
   'src/searchMatch.ts',
   'src/markerVisuals.ts',
   'src/icons.ts',
@@ -146,7 +159,9 @@ const tsFiles = [
   'src/components/SidebarFilter.ts',
   'src/components/DetailPopover.ts',
   'src/components/DataSetupModal.ts',
+  'src/components/DiagnosticCalibrationModal.ts',
   'src/components/MiniPill.ts',
+  'src/components/ProximityHud.ts',
 ];
 const emojiRegex = /[\u{1F300}-\u{1FAFF}]/u;
 for (const rel of tsFiles) {

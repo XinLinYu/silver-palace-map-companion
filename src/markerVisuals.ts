@@ -1,4 +1,5 @@
-import { elevationBadgeSvg } from './elevation';
+import { elevationBadgeSvg } from './elevationIcons';
+import type { UiIconName } from './icons';
 import type { ElevationLevel, GameCategoryId, MarkerVisualSpec } from './types';
 
 export const DEFAULT_HIDDEN_REFRESHABLE_ITEMS: readonly string[] = [
@@ -8,13 +9,13 @@ export const DEFAULT_HIDDEN_REFRESHABLE_ITEMS: readonly string[] = [
   'gather_mistletoe',
 ];
 
-export const CATEGORY_ICON_URLS: Record<string, string> = {
-  chest: '/game-icons/char_chest.png',
-  explore: '/game-icons/char_explore.png',
-  collect: '/game-icons/char_collect.png',
-  errand: '/game-icons/reading.png',
-  anecdote: '/game-icons/thinking.png',
-  gather: '/game-icons/char_gather.png',
+export const CATEGORY_ICON_NAMES: Record<GameCategoryId, UiIconName> = {
+  chest: 'gem',
+  explore: 'compass',
+  collect: 'bookOpen',
+  errand: 'scrollText',
+  anecdote: 'messageCircle',
+  gather: 'leaf',
 };
 
 export const CATEGORY_DISPLAY_ORDER: GameCategoryId[] = [
@@ -179,8 +180,20 @@ export function renderNativeMedallionHtml(
   </span>`;
 }
 
+let activePackAssetRevision = '';
+
+export function setPackAssetRevision(rev: string | null | undefined): void {
+  const clean = (rev ?? '').trim().replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 16);
+  activePackAssetRevision = clean;
+}
+
+export function getPackAssetRevision(): string {
+  return activePackAssetRevision;
+}
+
 export function packAssetUrl(relPath: string): string {
   const clean = relPath.replace(/^\.\//, '').replace(/^\/+/, '');
   const scheme = window.location.protocol === 'https:' ? 'https' : 'http';
-  return `${scheme}://sppack.localhost/${encodeURI(clean)}`;
+  const base = `${scheme}://sppack.localhost/${encodeURI(clean)}`;
+  return activePackAssetRevision ? `${base}?v=${activePackAssetRevision}` : base;
 }

@@ -1,12 +1,12 @@
 import { iconHtml } from '../icons';
 import {
   CATEGORY_DISPLAY_ORDER,
-  CATEGORY_ICON_URLS,
+  CATEGORY_ICON_NAMES,
   DEFAULT_HIDDEN_REFRESHABLE_ITEMS,
   getVisualSpec,
   renderNativeMedallionHtml,
 } from '../markerVisuals';
-import type { PackData } from '../types';
+import type { GameCategoryId, PackData } from '../types';
 
 export type FilterPreset = 'recommended' | 'all' | 'chests_puzzles';
 
@@ -30,6 +30,12 @@ export class SidebarFilter {
   private tabsEl!: HTMLElement;
   private tabIndicatorEl!: HTMLElement;
   private scrollEl!: HTMLElement;
+  private lastOpts: {
+    pack: PackData | null;
+    collectedIds: Set<string>;
+    hiddenItemIds: Set<string>;
+  } | null = null;
+  private lastDistrictUncollected = new Map<string, string[]>();
 
   constructor(container: HTMLElement, callbacks: SidebarFilterCallbacks) {
     this.el = container;
@@ -53,6 +59,92 @@ export class SidebarFilter {
     this.tabsEl = this.el.querySelector('#sidebarTabsHost')!;
     this.tabIndicatorEl = this.el.querySelector('#sidebarTabIndicator')!;
     this.scrollEl = this.el.querySelector('#sidebarScrollHost')!;
+    this.bindDelegatedEvents();
+  }
+
+  private bindDelegatedEvents(): void {
+    this.tabsEl.addEventListener('click', (e) => {
+      const btn = (e.target as HTMLElement | null)?.closest<HTMLButtonElement>('.sidebar-tab');
+      if (!btn || !this.lastOpts) return;
+      const nextTab = btn.dataset.tab === 'legend' ? 'legend' : 'districts';
+      if (nextTab !== this.activeTab) {
+        this.activeTab = nextTab;
+        this.pendingDistrictConfirm = null;
+        this.scrollEl.scrollTop = 0;
+        this.render(this.lastOpts, true);
+      }
+    });
+
+    // Single delegated click listener replaces 60+ per-render closures
+    this.scrollEl.addEventListener('click', (e) => {
+      const target = e.target as HTMLElement | null;
+      if (!target) return;
+
+      const eyeBtn = target.closest<HTMLButtonElement>('[data-group-eye]');
+      if (eyeBtn) {
+        e.stopPropagation();
+        const ids = (eyeBtn.dataset.groupIds ?? '').split(',').filter(Boolean);
+        const showAll = eyeBtn.dataset.showAll === '1';
+        this.callbacks.onToggleGroup(ids, showAll);
+        return;
+      }
+
+      const accordionHdr = target.closest<HTMLElement>('[data-cat-accordion]');
+      if (accordionHdr) {
+        const cid = accordionHdr.dataset.catAccordion;
+        if (!cid) return;
+        const block = accordionHdr.closest<HTMLElement>('.group-block');
+        const willExpand = !this.expandedCategories.has(cid);
+        if (willExpand) {
+          this.expandedCategories.add(cid);
+        } else {
+          this.expandedCategories.delete(cid);
+        }
+        if (block) {
+          block.classList.toggle('is-expanded', willExpand);
+          accordionHdr.setAttribute('aria-expanded', willExpand ? 'true' : 'false');
+        } else if (this.lastOpts) {
+          this.render(this.lastOpts);
+        }
+        return;
+      }
+
+      const itemBtn = target.closest<HTMLButtonElement>('[data-item-toggle]');
+      if (itemBtn) {
+        const id = itemBtn.dataset.itemToggle;
+        if (id) this.callbacks.onToggleItem(id);
+        return;
+      }
+
+      const presetBtn = target.closest<HTMLButtonElement>('[data-preset]');
+      if (presetBtn) {
+        this.callbacks.onApplyPreset(presetBtn.dataset.preset as FilterPreset);
+        return;
+      }
+
+      const jumpBtn = target.closest<HTMLButtonElement>('[data-jump-district]');
+      if (jumpBtn) {
+        const name = jumpBtn.dataset.jumpDistrict;
+        if (name) this.callbacks.onJumpDistrict(name);
+        return;
+      }
+
+      const markBtn = target.closest<HTMLButtonElement>('[data-mark-district]');
+      if (markBtn) {
+        const name = markBtn.dataset.markDistrict;
+        if (!name) return;
+        if (this.pendingDistrictConfirm === name) {
+          this.pendingDistrictConfirm = null;
+          const ids = this.lastDistrictUncollected.get(name) ?? [];
+          if (ids.length > 0) {
+            this.callbacks.onBatchMarkDistrict(name, ids);
+          }
+        } else if (this.lastOpts) {
+          this.pendingDistrictConfirm = name;
+          this.render(this.lastOpts);
+        }
+      }
+    });
   }
 
   public render(
@@ -63,6 +155,7 @@ export class SidebarFilter {
     },
     animateTabReveal = false,
   ): void {
+    this.lastOpts = opts;
     const { pack, collectedIds, hiddenItemIds } = opts;
 
     // Preserve scroll position synchronously across all updates (Bug #8)
@@ -77,15 +170,6 @@ export class SidebarFilter {
         'active',
         (isLegend && this.activeTab === 'legend') || (!isLegend && this.activeTab === 'districts'),
       );
-      btn.onclick = () => {
-        const nextTab = isLegend ? 'legend' : 'districts';
-        if (nextTab !== this.activeTab) {
-          this.activeTab = nextTab;
-          this.pendingDistrictConfirm = null;
-          this.scrollEl.scrollTop = 0;
-          this.render(opts, true);
-        }
-      };
     });
 
     if (!pack) {
@@ -162,75 +246,12 @@ export class SidebarFilter {
           )
         : this.renderDistrictsTab(districtStats, overallPct, regionProgressDone, regionProgressTotal);
 
+    this.lastDistrictUncollected.clear();
+    for (const [dName, dStat] of districtStats) {
+      this.lastDistrictUncollected.set(dName, dStat.uncollectedIds);
+    }
+
     this.scrollEl.innerHTML = `<div class="sidebar-pane ${animateTabReveal ? 'is-entering' : ''}">${contentHtml}</div>`;
-
-    this.scrollEl.querySelectorAll<HTMLButtonElement>('[data-preset]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        this.callbacks.onApplyPreset(btn.dataset.preset as FilterPreset);
-      });
-    });
-
-    // Smooth in-place CSS Grid accordion toggle (zero DOM rebuild, true cubic-bezier expand/collapse)
-    this.scrollEl.querySelectorAll<HTMLElement>('[data-cat-accordion]').forEach((hdr) => {
-      hdr.addEventListener('click', (e) => {
-        if ((e.target as HTMLElement).closest('[data-group-eye]')) return;
-        const cid = hdr.dataset.catAccordion;
-        if (!cid) return;
-        const block = hdr.closest<HTMLElement>('.group-block');
-        const willExpand = !this.expandedCategories.has(cid);
-        if (willExpand) {
-          this.expandedCategories.add(cid);
-        } else {
-          this.expandedCategories.delete(cid);
-        }
-        if (block) {
-          block.classList.toggle('is-expanded', willExpand);
-          hdr.setAttribute('aria-expanded', willExpand ? 'true' : 'false');
-        } else {
-          this.render(opts);
-        }
-      });
-    });
-
-    this.scrollEl.querySelectorAll<HTMLButtonElement>('[data-item-toggle]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const id = btn.dataset.itemToggle;
-        if (id) this.callbacks.onToggleItem(id);
-      });
-    });
-
-    this.scrollEl.querySelectorAll<HTMLButtonElement>('[data-group-eye]').forEach((btn) => {
-      btn.addEventListener('click', (e) => {
-        e.stopPropagation();
-        const ids = (btn.dataset.groupIds ?? '').split(',').filter(Boolean);
-        const showAll = btn.dataset.showAll === '1';
-        this.callbacks.onToggleGroup(ids, showAll);
-      });
-    });
-
-    this.scrollEl.querySelectorAll<HTMLButtonElement>('[data-jump-district]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const name = btn.dataset.jumpDistrict;
-        if (name) this.callbacks.onJumpDistrict(name);
-      });
-    });
-
-    this.scrollEl.querySelectorAll<HTMLButtonElement>('[data-mark-district]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const name = btn.dataset.markDistrict;
-        if (!name) return;
-        if (this.pendingDistrictConfirm === name) {
-          this.pendingDistrictConfirm = null;
-          const ids = districtStats.get(name)?.uncollectedIds ?? [];
-          if (ids.length > 0) {
-            this.callbacks.onBatchMarkDistrict(name, ids);
-          }
-        } else {
-          this.pendingDistrictConfirm = name;
-          this.render(opts);
-        }
-      });
-    });
 
     // Restore scrollTop synchronously after DOM rebuild so scrolling never resets
     this.scrollEl.scrollTop = savedScrollTop;
@@ -271,7 +292,7 @@ export class SidebarFilter {
 
         const allHidden = visibleCount === 0;
         const isExpanded = this.expandedCategories.has(cat.id);
-        const catIconUrl = CATEGORY_ICON_URLS[cat.id];
+        const catIconName = CATEGORY_ICON_NAMES[cat.id as GameCategoryId] ?? 'layers';
         const catSubText =
           cat.id === 'gather'
             ? '可刷新 · 默认收起'
@@ -299,11 +320,7 @@ export class SidebarFilter {
           <div class="group-block ${isExpanded ? 'is-expanded' : ''} ${allHidden ? 'is-muted' : ''}" data-group-id="${escapeHtml(cat.id)}">
             <div class="group-header" data-cat-accordion="${escapeHtml(cat.id)}" role="button" aria-expanded="${isExpanded ? 'true' : 'false'}">
               <span class="group-chevron">${iconHtml('chevronRight', 15)}</span>
-              ${
-                catIconUrl
-                  ? `<img class="cat-icon-img" src="${catIconUrl}" alt="" draggable="false" />`
-                  : ''
-              }
+              <span class="cat-icon-badge is-${escapeHtml(cat.id)}" aria-hidden="true">${iconHtml(catIconName, 15)}</span>
               <div class="group-title">
                 <div class="group-name">${escapeHtml(cat.name)}</div>
                 <div class="group-sub">${escapeHtml(catSubText)}</div>

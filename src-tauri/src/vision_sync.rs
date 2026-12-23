@@ -2391,202 +2391,271 @@ impl MapFeatureIndex {
             );
         }
 
-        let mut best_surface: Option<TargetMatchCand> = None;
-        let mut indoor_cands: Vec<TargetMatchCand> = Vec::new();
+        let q_descs: Vec<[u64; 4]> = q_kps.iter().map(|q| q.desc).collect();
+        let match_level = |t_idx: usize, l_idx: usize| -> Option<TargetMatchCand> {
+            let target = &self.targets[t_idx];
+            let level = &target.levels[l_idx];
+            if level.keypoints.len() < 16 {
+                return None;
+            }
+            let s_expected = q_scale / level.scale;
+            let s_min = s_expected * 0.68;
+            let s_max = s_expected * 1.45;
+            let tol = (4.8 / level.scale).clamp(5.5, 24.0);
+            let tol2 = tol * tol;
 
-        for (t_idx, target) in self.targets.iter().enumerate() {
-            let mut target_best: Option<TargetMatchCand> = None;
-
-            for level in &target.levels {
-                if level.keypoints.len() < 16 {
-                    continue;
-                }
-                let s_expected = q_scale / level.scale;
-                let s_min = s_expected * 0.68;
-                let s_max = s_expected * 1.45;
-                let tol = (4.8 / level.scale).clamp(5.5, 24.0);
-                let tol2 = tol * tol;
-
-                let mut matches = Vec::with_capacity(256);
-                for q in &q_kps {
-                    let mut d1 = u32::MAX;
-                    let mut d2 = u32::MAX;
-                    let mut best_k = 0usize;
-                    for (ki, m) in level.keypoints.iter().enumerate() {
-                        let d = hamming_256(&q.desc, &m.desc);
-                        if d < d1 {
-                            d2 = d1;
-                            d1 = d;
-                            best_k = ki;
-                        } else if d < d2 {
-                            d2 = d;
-                        }
-                    }
-                    if d1 <= 68 && (d1 as f32) < 0.84 * (d2 as f32) {
-                        let m = &level.keypoints[best_k];
-                        matches.push(CandidateMatch {
-                            qx: q.x,
-                            qy: q.y,
-                            mx: m.x,
-                            my: m.y,
-                        });
+            // Pack 32-byte descriptors contiguously (vs 80-byte Keypoint) for L1/L2 cache density.
+            let m_descs: Vec<[u64; 4]> = level.keypoints.iter().map(|m| m.desc).collect();
+            let mut matches = Vec::with_capacity(256);
+            for (qi, qd) in q_descs.iter().enumerate() {
+                let mut d1 = u32::MAX;
+                let mut d2 = u32::MAX;
+                let mut best_k = 0usize;
+                for (ki, md) in m_descs.iter().enumerate() {
+                    let d = hamming_256(qd, md);
+                    if d < d1 {
+                        d2 = d1;
+                        d1 = d;
+                        best_k = ki;
+                    } else if d < d2 {
+                        d2 = d;
                     }
                 }
-
-                if matches.len() < 12 {
-                    continue;
-                }
-
-                let n = matches.len();
-                let mut rng_state: u64 =
-                    0x1337_5A9E_4242_0001 ^ ((t_idx as u64) << 16) ^ (n as u64);
-                let mut level_best_count = 0usize;
-                let mut level_best_params = (s_expected, 0.0f32, 0.0f32);
-
-                let iterations = 1500usize.min(n * n);
-                for _ in 0..iterations {
-                    let i = (splitmix64(&mut rng_state) as usize) % n;
-                    let mut j = (splitmix64(&mut rng_state) as usize) % n;
-                    if i == j {
-                        j = (j + 1) % n;
-                    }
-                    let a = &matches[i];
-                    let b = &matches[j];
-                    let dx_q = b.qx - a.qx;
-                    let dy_q = b.qy - a.qy;
-                    let denom = dx_q * dx_q + dy_q * dy_q;
-                    if denom < 1600.0 {
-                        continue;
-                    }
-
-                    let dx_m = b.mx - a.mx;
-                    let dy_m = b.my - a.my;
-                    let s = (dx_m * dx_q + dy_m * dy_q) / denom;
-                    if !(s >= s_min && s <= s_max) {
-                        continue;
-                    }
-                    let rx = dx_m - s * dx_q;
-                    let ry = dy_m - s * dy_q;
-                    if rx * rx + ry * ry > tol2 * 2.0 {
-                        continue;
-                    }
-
-                    let tx = 0.5 * ((a.mx - s * a.qx) + (b.mx - s * b.qx));
-                    let ty = 0.5 * ((a.my - s * a.qy) + (b.my - s * b.qy));
-
-                    let mut count = 0usize;
-                    for m in &matches {
-                        let ex = s * m.qx + tx - m.mx;
-                        let ey = s * m.qy + ty - m.my;
-                        if ex * ex + ey * ey <= tol2 {
-                            count += 1;
-                        }
-                    }
-
-                    if count > level_best_count {
-                        level_best_count = count;
-                        level_best_params = (s, tx, ty);
-                    }
-                }
-
-                if level_best_count < 11 {
-                    continue;
-                }
-
-                let (mut s, mut tx, mut ty) = level_best_params;
-                let mut inlier_indices = Vec::with_capacity(level_best_count);
-                for (idx, m) in matches.iter().enumerate() {
-                    let ex = s * m.qx + tx - m.mx;
-                    let ey = s * m.qy + ty - m.my;
-                    if ex * ex + ey * ey <= tol2 {
-                        inlier_indices.push(idx);
-                    }
-                }
-
-                if inlier_indices.len() >= 11 {
-                    let inv_n = 1.0 / inlier_indices.len() as f32;
-                    let (mut qmx, mut qmy, mut mmx, mut mmy) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
-                    for &idx in &inlier_indices {
-                        let m = &matches[idx];
-                        qmx += m.qx;
-                        qmy += m.qy;
-                        mmx += m.mx;
-                        mmy += m.my;
-                    }
-                    qmx *= inv_n;
-                    qmy *= inv_n;
-                    mmx *= inv_n;
-                    mmy *= inv_n;
-
-                    let mut num = 0.0f32;
-                    let mut den = 0.0f32;
-                    for &idx in &inlier_indices {
-                        let m = &matches[idx];
-                        let dqx = m.qx - qmx;
-                        let dqy = m.qy - qmy;
-                        num += (m.mx - mmx) * dqx + (m.my - mmy) * dqy;
-                        den += dqx * dqx + dqy * dqy;
-                    }
-                    if den > 1e-3 {
-                        let refined_s = num / den;
-                        if refined_s >= s_min && refined_s <= s_max {
-                            s = refined_s;
-                            tx = mmx - s * qmx;
-                            ty = mmy - s * qmy;
-                        }
-                    }
-                }
-
-                let mut refined_count = 0usize;
-                let (mut qx_min, mut qy_min, mut qx_max, mut qy_max) =
-                    (f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
-                for m in &matches {
-                    let ex = s * m.qx + tx - m.mx;
-                    let ey = s * m.qy + ty - m.my;
-                    if ex * ex + ey * ey <= tol2 {
-                        refined_count += 1;
-                        qx_min = qx_min.min(m.qx);
-                        qy_min = qy_min.min(m.qy);
-                        qx_max = qx_max.max(m.qx);
-                        qy_max = qy_max.max(m.qy);
-                    }
-                }
-                let ratio = refined_count as f32 / matches.len() as f32;
-                let inlier_span_w = (qx_max - qx_min).max(0.0);
-                let inlier_span_h = (qy_max - qy_min).max(0.0);
-                let spread_ok = if target.target_kind == "indoor" {
-                    inlier_span_w >= (scr_w as f32) * 0.08
-                        && inlier_span_h >= (scr_h as f32) * 0.08
-                        && inlier_span_w.max(inlier_span_h) >= (scr_w.min(scr_h) as f32) * 0.16
-                } else {
-                    inlier_span_w >= (scr_w as f32) * 0.14 && inlier_span_h >= (scr_h as f32) * 0.14
-                };
-                if !spread_ok {
-                    continue;
-                }
-
-                let replace = target_best
-                    .as_ref()
-                    .map(|b| refined_count > b.inliers || (refined_count == b.inliers && ratio > b.ratio))
-                    .unwrap_or(true);
-                if replace {
-                    target_best = Some(TargetMatchCand {
-                        t_idx,
-                        inliers: refined_count,
-                        ratio,
-                        s,
-                        tx,
-                        ty,
-                        qx_min,
-                        qy_min,
-                        qx_max,
-                        qy_max,
+                if d1 <= 68 && (d1 as f32) < 0.84 * (d2 as f32) {
+                    let q = &q_kps[qi];
+                    let m = &level.keypoints[best_k];
+                    matches.push(CandidateMatch {
+                        qx: q.x,
+                        qy: q.y,
+                        mx: m.x,
+                        my: m.y,
                     });
                 }
             }
 
-            if let Some(cand) = target_best {
-                if target.target_kind == "surface" {
+            if matches.len() < 12 {
+                return None;
+            }
+
+            let n = matches.len();
+            let mut rng_state: u64 =
+                0x1337_5A9E_4242_0001 ^ ((t_idx as u64) << 16) ^ (n as u64);
+            let mut level_best_count = 0usize;
+            let mut level_best_params = (s_expected, 0.0f32, 0.0f32);
+
+            let iterations = 1500usize.min(n * n);
+            for _ in 0..iterations {
+                let i = (splitmix64(&mut rng_state) as usize) % n;
+                let mut j = (splitmix64(&mut rng_state) as usize) % n;
+                if i == j {
+                    j = (j + 1) % n;
+                }
+                let a = &matches[i];
+                let b = &matches[j];
+                let dx_q = b.qx - a.qx;
+                let dy_q = b.qy - a.qy;
+                let denom = dx_q * dx_q + dy_q * dy_q;
+                if denom < 1600.0 {
+                    continue;
+                }
+
+                let dx_m = b.mx - a.mx;
+                let dy_m = b.my - a.my;
+                let s = (dx_m * dx_q + dy_m * dy_q) / denom;
+                if !(s >= s_min && s <= s_max) {
+                    continue;
+                }
+                let rx = dx_m - s * dx_q;
+                let ry = dy_m - s * dy_q;
+                if rx * rx + ry * ry > tol2 * 2.0 {
+                    continue;
+                }
+
+                let tx = 0.5 * ((a.mx - s * a.qx) + (b.mx - s * b.qx));
+                let ty = 0.5 * ((a.my - s * a.qy) + (b.my - s * b.qy));
+
+                let mut count = 0usize;
+                for m in &matches {
+                    let ex = s * m.qx + tx - m.mx;
+                    let ey = s * m.qy + ty - m.my;
+                    if ex * ex + ey * ey <= tol2 {
+                        count += 1;
+                    }
+                }
+
+                if count > level_best_count {
+                    level_best_count = count;
+                    level_best_params = (s, tx, ty);
+                }
+            }
+
+            if level_best_count < 11 {
+                return None;
+            }
+
+            let (mut s, mut tx, mut ty) = level_best_params;
+            let mut inlier_indices = Vec::with_capacity(level_best_count);
+            for (idx, m) in matches.iter().enumerate() {
+                let ex = s * m.qx + tx - m.mx;
+                let ey = s * m.qy + ty - m.my;
+                if ex * ex + ey * ey <= tol2 {
+                    inlier_indices.push(idx);
+                }
+            }
+
+            if inlier_indices.len() >= 11 {
+                let inv_n = 1.0 / inlier_indices.len() as f32;
+                let (mut qmx, mut qmy, mut mmx, mut mmy) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+                for &idx in &inlier_indices {
+                    let m = &matches[idx];
+                    qmx += m.qx;
+                    qmy += m.qy;
+                    mmx += m.mx;
+                    mmy += m.my;
+                }
+                qmx *= inv_n;
+                qmy *= inv_n;
+                mmx *= inv_n;
+                mmy *= inv_n;
+
+                let mut num = 0.0f32;
+                let mut den = 0.0f32;
+                for &idx in &inlier_indices {
+                    let m = &matches[idx];
+                    let dqx = m.qx - qmx;
+                    let dqy = m.qy - qmy;
+                    num += (m.mx - mmx) * dqx + (m.my - mmy) * dqy;
+                    den += dqx * dqx + dqy * dqy;
+                }
+                if den > 1e-3 {
+                    let refined_s = num / den;
+                    if refined_s >= s_min && refined_s <= s_max {
+                        s = refined_s;
+                        tx = mmx - s * qmx;
+                        ty = mmy - s * qmy;
+                    }
+                }
+            }
+
+            let mut refined_count = 0usize;
+            let (mut qx_min, mut qy_min, mut qx_max, mut qy_max) = (
+                f32::INFINITY,
+                f32::INFINITY,
+                f32::NEG_INFINITY,
+                f32::NEG_INFINITY,
+            );
+            for m in &matches {
+                let ex = s * m.qx + tx - m.mx;
+                let ey = s * m.qy + ty - m.my;
+                if ex * ex + ey * ey <= tol2 {
+                    refined_count += 1;
+                    qx_min = qx_min.min(m.qx);
+                    qy_min = qy_min.min(m.qy);
+                    qx_max = qx_max.max(m.qx);
+                    qy_max = qy_max.max(m.qy);
+                }
+            }
+            let ratio = refined_count as f32 / matches.len() as f32;
+            let inlier_span_w = (qx_max - qx_min).max(0.0);
+            let inlier_span_h = (qy_max - qy_min).max(0.0);
+            let spread_ok = if target.target_kind == "indoor" {
+                inlier_span_w >= (scr_w as f32) * 0.08
+                    && inlier_span_h >= (scr_h as f32) * 0.08
+                    && inlier_span_w.max(inlier_span_h) >= (scr_w.min(scr_h) as f32) * 0.16
+            } else {
+                inlier_span_w >= (scr_w as f32) * 0.14 && inlier_span_h >= (scr_h as f32) * 0.14
+            };
+            if !spread_ok {
+                return None;
+            }
+
+            Some(TargetMatchCand {
+                t_idx,
+                inliers: refined_count,
+                ratio,
+                s,
+                tx,
+                ty,
+                qx_min,
+                qy_min,
+                qx_max,
+                qy_max,
+            })
+        };
+
+        let mut jobs: Vec<(usize, usize, usize)> = Vec::new();
+        for (t_idx, target) in self.targets.iter().enumerate() {
+            for (l_idx, level) in target.levels.iter().enumerate() {
+                if level.keypoints.len() >= 16 {
+                    jobs.push((t_idx, l_idx, level.keypoints.len()));
+                }
+            }
+        }
+        // Longest-Processing-Time order so the densest surface levels start immediately.
+        jobs.sort_by_key(|&(_, _, klen)| std::cmp::Reverse(klen));
+
+        let mut level_hits: Vec<(usize, usize, TargetMatchCand)> = if jobs.len() <= 2 {
+            jobs.iter()
+                .filter_map(|&(t_idx, l_idx, _)| {
+                    match_level(t_idx, l_idx).map(|cand| (t_idx, l_idx, cand))
+                })
+                .collect()
+        } else {
+            let max_threads = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4)
+                .clamp(2, 6);
+            let worker_count = jobs.len().min(max_threads);
+            let next_job = AtomicUsize::new(0);
+            let hits_mutex: Mutex<Vec<(usize, usize, TargetMatchCand)>> =
+                Mutex::new(Vec::with_capacity(16));
+
+            std::thread::scope(|scope| {
+                for _ in 0..worker_count {
+                    scope.spawn(|| {
+                        let mut local_hits = Vec::new();
+                        loop {
+                            let idx = next_job.fetch_add(1, Ordering::Relaxed);
+                            if idx >= jobs.len() {
+                                break;
+                            }
+                            let (t_idx, l_idx, _) = jobs[idx];
+                            if let Some(cand) = match_level(t_idx, l_idx) {
+                                local_hits.push((t_idx, l_idx, cand));
+                            }
+                        }
+                        if !local_hits.is_empty() {
+                            if let Ok(mut guard) = hits_mutex.lock() {
+                                guard.extend(local_hits);
+                            }
+                        }
+                    });
+                }
+            });
+            hits_mutex.into_inner().unwrap_or_default()
+        };
+
+        // Fold in deterministic (t_idx, l_idx) order for bit-exact tie-breaking equivalence.
+        level_hits.sort_by_key(|&(t_idx, l_idx, _)| (t_idx, l_idx));
+        let mut per_target_best: Vec<Option<TargetMatchCand>> = vec![None; self.targets.len()];
+        for (t_idx, _l_idx, cand) in level_hits {
+            let replace = per_target_best[t_idx]
+                .as_ref()
+                .map(|b| {
+                    cand.inliers > b.inliers
+                        || (cand.inliers == b.inliers && cand.ratio > b.ratio)
+                })
+                .unwrap_or(true);
+            if replace {
+                per_target_best[t_idx] = Some(cand);
+            }
+        }
+
+        let mut best_surface: Option<TargetMatchCand> = None;
+        let mut indoor_cands: Vec<TargetMatchCand> = Vec::new();
+        for (t_idx, cand_opt) in per_target_best.into_iter().enumerate() {
+            if let Some(cand) = cand_opt {
+                if self.targets[t_idx].target_kind == "surface" {
                     best_surface = Some(cand);
                 } else {
                     indoor_cands.push(cand);
@@ -4648,6 +4717,270 @@ pub fn extract_hud_minimap_patch(
     })
 }
 
+/// Result of automatically locating the circular HUD minimap inside a wide top-left game capture
+/// (supporting 21:9 ultrawide, 16:10, 32:9, and custom HUD scaling).
+#[derive(Debug, Clone)]
+pub struct MinimapAutoDetectResult {
+    pub cx_client: f32,
+    pub cy_client: f32,
+    pub r_inner: f32,
+    pub cx_ratio: f32,
+    pub cy_ratio: f32,
+    pub r_ratio: f32,
+    pub chevron_score: f32,
+    pub bezel_hit_ratio: f32,
+    pub patch: Option<HudMinimapPatch>,
+}
+
+/// Scans a wide top-left crop of the game client to locate the circular HUD minimap center and
+/// inner radius automatically across 16:9, 16:10, 21:9, 32:9, and non-standard UI scales.
+pub fn auto_detect_minimap_in_wide_crop(
+    wide_rgba: &RgbaImage,
+    wide_x: i32,
+    wide_y: i32,
+    client_x: i32,
+    client_y: i32,
+    client_w: u32,
+    client_h: u32,
+) -> Option<MinimapAutoDetectResult> {
+    let ww = wide_rgba.width() as i32;
+    let wh = wide_rgba.height() as i32;
+    if ww < 120 || wh < 120 || client_w < 320 || client_h < 240 {
+        return None;
+    }
+
+    let cw_f = client_w as f32;
+    let ch_f = client_h as f32;
+    let ui_h = ch_f.min(cw_f * (9.0 / 16.0)).max(240.0);
+    let nominal_r = (0.0711 * ui_h).max(20.0);
+    let min_dim = cw_f.min(ch_f).max(240.0);
+    let off_x = (wide_x - client_x) as f32;
+    let off_y = (wide_y - client_y) as f32;
+
+    // 1. Collect warm-gold chevron candidate pixels across the wide crop (2px stride)
+    let raw = wide_rgba.as_raw();
+    let stride = wide_rgba.width() as usize * 4;
+    let margin = (nominal_r * 0.55).round() as i32;
+    let x_lo = margin.clamp(8, ww.saturating_sub(9));
+    let x_hi = (ww - margin).max(x_lo + 1);
+    let y_lo = margin.clamp(8, wh.saturating_sub(9));
+    let y_hi = (wh - margin).max(y_lo + 1);
+
+    let cluster_r = (nominal_r * 0.34).clamp(14.0, 42.0);
+    let cluster_r2 = cluster_r * cluster_r;
+
+    struct GoldCluster {
+        sum_x: f32,
+        sum_y: f32,
+        cnt: usize,
+        min_x: i32,
+        max_x: i32,
+        min_y: i32,
+        max_y: i32,
+    }
+    let mut clusters: Vec<GoldCluster> = Vec::with_capacity(64);
+
+    let mut y = y_lo;
+    while y < y_hi {
+        let row = y as usize * stride;
+        let mut x = x_lo;
+        while x < x_hi {
+            let off = row + x as usize * 4;
+            let r = raw[off] as i32;
+            let g = raw[off + 1] as i32;
+            let b = raw[off + 2] as i32;
+            if r >= 210 && g >= 192 && b >= 115 && b <= 228 && (r - b) >= 26 && (g - b) >= 14 {
+                let xf = x as f32;
+                let yf = y as f32;
+                let mut merged = false;
+                for cl in &mut clusters {
+                    let cx = cl.sum_x / cl.cnt as f32;
+                    let cy = cl.sum_y / cl.cnt as f32;
+                    let dx = xf - cx;
+                    let dy = yf - cy;
+                    if dx * dx + dy * dy <= cluster_r2 {
+                        cl.sum_x += xf;
+                        cl.sum_y += yf;
+                        cl.cnt += 1;
+                        cl.min_x = cl.min_x.min(x);
+                        cl.max_x = cl.max_x.max(x);
+                        cl.min_y = cl.min_y.min(y);
+                        cl.max_y = cl.max_y.max(y);
+                        merged = true;
+                        break;
+                    }
+                }
+                if !merged && clusters.len() < 512 {
+                    clusters.push(GoldCluster {
+                        sum_x: xf,
+                        sum_y: yf,
+                        cnt: 1,
+                        min_x: x,
+                        max_x: x,
+                        min_y: y,
+                        max_y: y,
+                    });
+                }
+            }
+            x += 2;
+        }
+        y += 2;
+    }
+
+    let area_s = (nominal_r / 80.0).powi(2);
+    let min_cnt = ((6.0 * area_s) as usize).max(4);
+    let max_cnt = ((260.0 * area_s) as usize).max(120);
+    let max_span = (nominal_r * 0.72).max(24.0);
+
+    let mut candidates: Vec<(f32, f32, usize)> = clusters
+        .into_iter()
+        .filter(|cl| {
+            let sx = (cl.max_x - cl.min_x + 1) as f32;
+            let sy = (cl.max_y - cl.min_y + 1) as f32;
+            cl.cnt >= min_cnt && cl.cnt <= max_cnt && sx <= max_span && sy <= max_span
+        })
+        .map(|cl| (cl.sum_x / cl.cnt as f32, cl.sum_y / cl.cnt as f32, cl.cnt))
+        .collect();
+
+    // Sort by proximity to typical chevron cluster pixel count (2px-strided ~ 22..70 pts)
+    let target_cnt = (42.0 * area_s).max(12.0);
+    candidates.sort_by(|a, b| {
+        let da = (a.2 as f32 - target_cnt).abs();
+        let db = (b.2 as f32 - target_cnt).abs();
+        da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+    });
+    candidates.truncate(14);
+
+    // Also include deterministic 16:9 default & 16:9-safe-zone ultrawide anchors as fallbacks
+    let mut seed_pts: Vec<(f32, f32)> = candidates.into_iter().map(|(x, y, _)| (x, y)).collect();
+    let def_x = 0.1769 * ui_h - off_x;
+    let def_y = 0.1316 * ui_h - off_y;
+    if def_x > 20.0 && def_x < (ww - 20) as f32 && def_y > 20.0 && def_y < (wh - 20) as f32 {
+        seed_pts.push((def_x, def_y));
+    }
+    if cw_f / ch_f > 1.85 {
+        let safe_w = ch_f * (16.0 / 9.0);
+        let safe_x = (cw_f - safe_w) * 0.5 + 0.1769 * ch_f - off_x;
+        let safe_y = 0.1316 * ch_f - off_y;
+        if safe_x > 20.0 && safe_x < (ww - 20) as f32 && safe_y > 20.0 && safe_y < (wh - 20) as f32
+        {
+            seed_pts.push((safe_x, safe_y));
+        }
+    }
+
+    // 2. For each candidate center, test chevron template + multi-radius bezel gate
+    let coarse_scales: [f32; 9] = [0.68, 0.78, 0.86, 0.93, 1.00, 1.07, 1.15, 1.25, 1.36];
+    let probe_spans: Vec<f32> = coarse_scales
+        .iter()
+        .map(|&s| (nominal_r * s * 0.42).max(10.0))
+        .collect();
+    let mut best_full: Option<(f32, MinimapAutoDetectResult)> = None;
+    let mut best_room: Option<(f32, MinimapAutoDetectResult)> = None;
+
+    for (cand_x, cand_y) in seed_pts {
+        let Some((chev_zncc, _)) = score_chevron_template_at(wide_rgba, cand_x, cand_y, &probe_spans)
+        else {
+            continue;
+        };
+        if chev_zncc < 0.44 {
+            continue;
+        }
+
+        // Sweep candidate radii and pick the sharpest metallic bezel + valid interior
+        let mut best_r_for_cand: Option<(f32, f32, f32, Option<HudMinimapPatch>)> = None;
+        for &sc in &coarse_scales {
+            let r_try = (nominal_r * sc).clamp(20.0, (min_dim * 0.22).max(24.0));
+            if cand_x - r_try * 1.12 < 0.0
+                || cand_y - r_try * 1.12 < 0.0
+                || cand_x + r_try * 1.12 >= ww as f32
+                || cand_y + r_try * 1.12 >= wh as f32
+            {
+                continue;
+            }
+            match extract_hud_minimap_patch(wide_rgba, cand_x, cand_y, r_try) {
+                Ok(patch) => {
+                    let score = chev_zncc + patch.bezel_hit_ratio * 0.85
+                        + (patch.compass_contrast / 80.0).min(0.45);
+                    if best_r_for_cand
+                        .as_ref()
+                        .map(|b| b.3.is_none() || score > b.0)
+                        .unwrap_or(true)
+                    {
+                        best_r_for_cand = Some((score, r_try, patch.bezel_hit_ratio, Some(patch)));
+                    }
+                }
+                Err(HudGateReject::LowTextureOrOccluded) => {
+                    // Valid chevron + circular bezel confirmed inside a blank/dark room
+                    let score = chev_zncc * 0.9;
+                    if best_r_for_cand
+                        .as_ref()
+                        .map(|b| b.3.is_none() && score > b.0)
+                        .unwrap_or(true)
+                    {
+                        best_r_for_cand = Some((score, r_try, 0.55, None));
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+
+        // Fine +/- 4% radius refinement around best coarse radius
+        if let Some((mut cur_score, mut cur_r, mut cur_bezel, mut cur_patch)) = best_r_for_cand {
+            if cur_patch.is_some() {
+                for delta in [-0.045f32, -0.022, 0.022, 0.045] {
+                    let r_try = (cur_r * (1.0 + delta)).clamp(20.0, (min_dim * 0.22).max(24.0));
+                    if let Ok(patch) = extract_hud_minimap_patch(wide_rgba, cand_x, cand_y, r_try) {
+                        let score = chev_zncc + patch.bezel_hit_ratio * 0.85
+                            + (patch.compass_contrast / 80.0).min(0.45);
+                        if score > cur_score {
+                            cur_score = score;
+                            cur_r = r_try;
+                            cur_bezel = patch.bezel_hit_ratio;
+                            cur_patch = Some(patch);
+                        }
+                    }
+                }
+            }
+
+            let (final_local_x, final_local_y) = cur_patch
+                .as_ref()
+                .map(|p| (p.refined_center[0], p.refined_center[1]))
+                .unwrap_or((cand_x, cand_y));
+            let cx_client = final_local_x + off_x;
+            let cy_client = final_local_y + off_y;
+            let det = MinimapAutoDetectResult {
+                cx_client,
+                cy_client,
+                r_inner: cur_r,
+                cx_ratio: (cx_client / cw_f).clamp(0.015, 0.58),
+                cy_ratio: (cy_client / ch_f).clamp(0.015, 0.58),
+                r_ratio: (cur_r / min_dim).clamp(0.025, 0.22),
+                chevron_score: chev_zncc,
+                bezel_hit_ratio: cur_bezel,
+                patch: cur_patch,
+            };
+
+            if det.patch.is_some() {
+                if best_full
+                    .as_ref()
+                    .map(|(bs, _)| cur_score > *bs)
+                    .unwrap_or(true)
+                {
+                    best_full = Some((cur_score, det));
+                }
+            } else if best_room
+                .as_ref()
+                .map(|(bs, _)| cur_score > *bs)
+                .unwrap_or(true)
+            {
+                best_room = Some((cur_score, det));
+            }
+        }
+    }
+
+    best_full.or(best_room).map(|(_, det)| det)
+}
+
 struct DenseSampleTable {
     offsets: Vec<isize>,
     dx: Vec<i32>,
@@ -6121,5 +6454,86 @@ mod tests {
             surface_ok,
             indoor_ok
         );
+    }
+
+    #[test]
+    fn wide_crop_auto_detect_locates_ultrawide_shifted_minimap() {
+        // Simulate a 3440x1440 (21:9) game client where the minimap sits in a pillarboxed 16:9
+        // safe zone at (cx=695, cy=190, r=102) — far outside the default 16:9 search window!
+        let wide_w = 1200u32;
+        let wide_h = 520u32;
+        let mut img = RgbaImage::from_pixel(wide_w, wide_h, image::Rgba([28, 34, 42, 255]));
+        let cx = 695.0f32;
+        let cy = 190.0f32;
+        let r_inner = 102.0f32;
+
+        // Paint textured minimap interior + metallic circular bezel + outer shadow groove
+        for y in 0..wide_h {
+            for x in 0..wide_w {
+                let dx = x as f32 - cx;
+                let dy = y as f32 - cy;
+                let dist = dx.hypot(dy);
+                if dist < r_inner * 0.96 {
+                    // Street grid texture inside minimap
+                    let grid = if ((x / 12) + (y / 12)) % 2 == 0 { 92 } else { 52 };
+                    let road = if (dx.abs() < 6.0) || (dy.abs() < 6.0) { 145 } else { grid };
+                    img.put_pixel(x, y, image::Rgba([road, road, road.saturating_add(8), 255]));
+                } else if (r_inner * 0.98..=r_inner * 1.07).contains(&dist) {
+                    // Metallic bronze-silver circular rim
+                    img.put_pixel(x, y, image::Rgba([196, 184, 154, 255]));
+                } else if (r_inner * 1.07..=r_inner * 1.13).contains(&dist) {
+                    // Dark outer drop shadow groove
+                    img.put_pixel(x, y, image::Rgba([16, 18, 22, 255]));
+                }
+            }
+        }
+
+        // Paint a crisp warm-gold V-chevron facing North at (cx, cy) using the exact template geometry
+        let half_span = r_inner * 0.21;
+        for dy in -(half_span as i32 + 2)..=(half_span as i32 + 2) {
+            for dx in -(half_span as i32 + 2)..=(half_span as i32 + 2) {
+                let u = dx as f32 / half_span;
+                let v = -dy as f32 / half_span; // +v = North
+                let in_body = v <= 0.92 - 1.25 * u.abs() && v >= -0.25 - 0.55 * u.abs();
+                let in_notch = v < -0.05 && u.abs() < 0.30 * (1.0 - ((-v - 0.05) / 0.5).clamp(0.0, 1.0));
+                if in_body && !in_notch {
+                    let px = (cx + dx as f32).round() as u32;
+                    let py = (cy + dy as f32).round() as u32;
+                    if px < wide_w && py < wide_h {
+                        img.put_pixel(px, py, image::Rgba([244, 218, 134, 255]));
+                    }
+                }
+            }
+        }
+
+        // Add 220 golden sunlit distractor clusters along top rows to verify high-clutter scenes
+        // never starve the real minimap chevron!
+        for i in 0..220u32 {
+            let gx = 10 + (i % 44) * 26;
+            let gy = 8 + (i / 44) * 16;
+            if (gx as f32 - cx).hypot(gy as f32 - cy) > r_inner * 1.35 {
+                for dy in 0..4u32 {
+                    for dx in 0..4u32 {
+                        if gx + dx < wide_w && gy + dy < wide_h {
+                            img.put_pixel(gx + dx, gy + dy, image::Rgba([240, 212, 130, 255]));
+                        }
+                    }
+                }
+            }
+        }
+
+        let det = auto_detect_minimap_in_wide_crop(&img, 0, 0, 0, 0, 3440, 1440)
+            .expect("auto_detect_minimap_in_wide_crop should locate 21:9 shifted minimap");
+        assert!(
+            (det.cx_client - cx).abs() <= 6.0 && (det.cy_client - cy).abs() <= 6.0,
+            "detected center ({:.1}, {:.1}) too far from ({:.1}, {:.1})",
+            det.cx_client, det.cy_client, cx, cy
+        );
+        assert!(
+            (det.r_inner - r_inner).abs() <= 10.0,
+            "detected r={:.1} too far from {:.1}",
+            det.r_inner, r_inner
+        );
+        assert!(det.patch.is_some(), "expected full valid patch");
     }
 }

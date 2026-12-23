@@ -1,7 +1,8 @@
 use image::{imageops::FilterType, GrayImage, Luma, Rgba, RgbaImage};
 use silver_palace_map_companion_lib::minimap_tracker::MinimapTrackerCore;
 use silver_palace_map_companion_lib::pack_loader::{
-    download_core_pack_direct_no_proxy, parse_pack_from_dir,
+    check_latest_upstream_sha, download_core_pack_direct_no_proxy, download_core_pack_for_ref,
+    is_valid_git_sha, parse_pack_from_dir, read_installed_pack_ref,
 };
 use silver_palace_map_companion_lib::vision_sync::{
     extract_hud_minimap_patch, MapFeatureIndex, CANONICAL_HUD_R_INNER,
@@ -133,6 +134,130 @@ fn simulate_rotated_minimap(
         }
     }
     out
+}
+
+#[tokio::test]
+async fn live_upstream_sha_check_and_idempotent_pack_resync() {
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "silver_palace_map_update_matrix_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    // 1. Live SHA check both with default dual clients and pure no-proxy direct mode
+    let sha_dual = check_latest_upstream_sha(false)
+        .await
+        .expect("dual-client check_latest_upstream_sha should resolve 40-char SHA");
+    let sha_direct = check_latest_upstream_sha(true)
+        .await
+        .expect("no-proxy direct check_latest_upstream_sha should resolve 40-char SHA in China");
+    assert!(is_valid_git_sha(&sha_dual), "invalid dual SHA: {}", sha_dual);
+    assert!(is_valid_git_sha(&sha_direct), "invalid direct SHA: {}", sha_direct);
+    assert_eq!(sha_dual, sha_direct, "dual and direct SHA must agree on upstream HEAD");
+
+    // 2. Fresh download pinned to resolved SHA
+    let first = download_core_pack_for_ref(&tmp_dir, Some(&sha_dual), |_| {})
+        .await
+        .expect("initial SHA-pinned pack download should succeed");
+    assert!(first.pack.total_markers >= 1500);
+    assert!(first.any_file_changed);
+    assert!(first.map_images_changed);
+    assert_eq!(
+        read_installed_pack_ref(&tmp_dir).as_deref(),
+        Some(sha_dual.as_str())
+    );
+
+    // 3. Re-sync at identical SHA without `.pack_ref` (first-run migration from legacy v1.1.0 cache)
+    std::fs::remove_file(tmp_dir.join(".pack_ref")).unwrap();
+    let bootstrap = download_core_pack_for_ref(&tmp_dir, Some(&sha_dual), |_| {})
+        .await
+        .expect("legacy bootstrap sync should succeed");
+    assert!(
+        !bootstrap.any_file_changed && !bootstrap.map_images_changed,
+        "identical files must report zero changes (any={}, img={})",
+        bootstrap.any_file_changed,
+        bootstrap.map_images_changed
+    );
+    assert_eq!(
+        read_installed_pack_ref(&tmp_dir).as_deref(),
+        Some(sha_dual.as_str())
+    );
+
+    // 4. Data-only update (tamper data.js + old .pack_ref, keep map.webp & floors untouched)
+    let data_js_path = tmp_dir.join("data.js");
+    let orig_data_js = std::fs::read_to_string(&data_js_path).unwrap();
+    let older_data_js = orig_data_js.replace("密码是3748", "旧版占位备注");
+    assert_ne!(orig_data_js, older_data_js);
+    std::fs::write(&data_js_path, &older_data_js).unwrap();
+    std::fs::write(
+        tmp_dir.join(".pack_ref"),
+        "0000000000000000000000000000000000000001",
+    )
+    .unwrap();
+
+    let data_only = download_core_pack_for_ref(&tmp_dir, Some(&sha_dual), |_| {})
+        .await
+        .expect("data-only update sync should succeed");
+    assert!(data_only.any_file_changed, "data.js change must be detected");
+    assert!(
+        !data_only.map_images_changed,
+        "pure data.js update must NOT trigger map_images_changed or vision rebuild"
+    );
+    let refreshed_sf = data_only
+        .pack
+        .markers
+        .iter()
+        .find(|m| m.id == "SF0006")
+        .expect("SF0006 must exist after update");
+    assert!(
+        refreshed_sf.passwords.contains(&"3748".to_string()),
+        "SF0006 passcode must be restored from upstream data.js"
+    );
+    assert_eq!(
+        read_installed_pack_ref(&tmp_dir).as_deref(),
+        Some(sha_dual.as_str())
+    );
+
+    // 5. Image update (tamper floor_11701.webp + old .pack_ref) -> MUST detect map_images_changed
+    let floor_path = tmp_dir.join("assets").join("floors").join("floor_11701.webp");
+    std::fs::write(&floor_path, b"OLD_FLOOR_BYTES").unwrap();
+    std::fs::write(
+        tmp_dir.join(".pack_ref"),
+        "0000000000000000000000000000000000000002",
+    )
+    .unwrap();
+
+    let img_update = download_core_pack_for_ref(&tmp_dir, Some(&sha_dual), |_| {})
+        .await
+        .expect("floor image update sync should succeed");
+    assert!(img_update.any_file_changed);
+    assert!(
+        img_update.map_images_changed,
+        "changed floor_11701.webp MUST set map_images_changed=true"
+    );
+    let restored_floor = std::fs::read(&floor_path).unwrap();
+    assert!(
+        restored_floor.len() > 1024 && &restored_floor[..4] == b"RIFF",
+        "floor_11701.webp must be restored to valid WebP bytes"
+    );
+
+    // 6. Non-existent/rebased SHA fallback -> MUST cleanly fall back to `main` without error
+    let fallback = download_core_pack_for_ref(
+        &tmp_dir,
+        Some("deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"),
+        |_| {},
+    )
+    .await
+    .expect("invalid SHA must gracefully fall back to main");
+    assert_eq!(fallback.installed_ref, "main");
+    assert!(fallback.pack.total_markers >= 1500);
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    println!(
+        "Comprehensive 6-scenario map update matrix PASSED: sha={}, markers={}",
+        &sha_dual[..7],
+        first.pack.total_markers
+    );
 }
 
 #[tokio::test]

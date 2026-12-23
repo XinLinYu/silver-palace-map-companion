@@ -7,6 +7,7 @@ import type {
   AppConfig,
   ElevationFilter,
   ElevationLevel,
+  HudRadiusPreset,
   MarkerRecord,
   PackData,
   UpdateStatusPayload,
@@ -28,7 +29,10 @@ export interface TopToolbarCallbacks {
   onChangeTrailWindow: (minutes: number) => void;
   onToggleShowElevationBadges: () => void;
   onChangeElevationFilter: (filter: ElevationFilter) => void;
+  onToggleHudEnabled: () => void;
+  onChangeHudRadiusPreset: (preset: HudRadiusPreset) => void;
   onClearTrail: () => void;
+  onOpenDiagnosticModal: () => void;
   onToggleAutoSync: () => void;
   onOpacityChange: (val: number) => void;
   onToggleThemeMode: () => void;
@@ -115,7 +119,7 @@ export class TopToolbar {
 
     window.addEventListener('resize', () => {
       if (this.displayPopoverOpen && this.displayPopoverEl) {
-        this.clampFloatingPopover(this.displayPopoverEl, 520);
+        this.clampFloatingPopover(this.displayPopoverEl, 680);
       }
       if (this.updatePopoverOpen && this.updatePopoverEl) {
         this.clampFloatingPopover(this.updatePopoverEl, 380);
@@ -452,7 +456,7 @@ export class TopToolbar {
     this.displayPopoverEl.hidden = false;
     void this.displayPopoverEl.offsetWidth;
     this.displayPopoverEl.classList.add('is-open');
-    this.clampFloatingPopover(this.displayPopoverEl, 520);
+    this.clampFloatingPopover(this.displayPopoverEl, 680);
   }
 
   private openUpdatePopover(): void {
@@ -975,6 +979,11 @@ export class TopToolbar {
   ): void {
     if (!this.displayPopoverEl) return;
     const windows = [5, 8, 10, 15];
+    const hudRadii: Array<{ id: HudRadiusPreset; label: string }> = [
+      { id: 'near', label: '近' },
+      { id: 'medium', label: '中' },
+      { id: 'far', label: '远' },
+    ];
     const elevFilters: Array<{ id: ElevationFilter; label: string }> = [
       { id: 'all', label: '全部高度' },
       { id: 'elevated', label: isUnderground ? '上层/悬吊' : '高处/空中' },
@@ -996,6 +1005,21 @@ export class TopToolbar {
             .map(
               (f) =>
                 `<button type="button" class="dp-seg-btn ${elevationFilter === f.id ? 'active' : ''}" data-elev-filter="${f.id}">${f.label}</button>`,
+            )
+            .join('')}
+        </div>
+      </div>
+      <label class="dp-toggle-row">
+        <span>靠近自动感应 HUD</span>
+        <input type="checkbox" class="sp-switch" id="chkHudEnabled" ${config.hudEnabled ? 'checked' : ''} />
+      </label>
+      <div class="dp-block">
+        <div class="dp-label">HUD 感应距离</div>
+        <div class="dp-seg-row">
+          ${hudRadii
+            .map(
+              (r) =>
+                `<button type="button" class="dp-seg-btn ${config.hudRadiusPreset === r.id ? 'active' : ''}" data-hud-radius="${r.id}">${r.label}</button>`,
             )
             .join('')}
         </div>
@@ -1031,6 +1055,7 @@ export class TopToolbar {
         <input type="range" class="dp-range" id="rngOpacity" min="35" max="100" value="${Math.round(config.windowOpacity * 100)}" />
       </div>
       <div class="dp-actions">
+        <button type="button" class="tb-btn" id="btnOpenDiagnosticFromMenu">${iconHtml('activity', 14)}<span>定位诊断与校准</span></button>
         <button type="button" class="tb-btn" id="btnClearTrail">${iconHtml('trash2', 14)}<span>清空轨迹</span></button>
         <button type="button" class="tb-btn" id="btnHideTray">${iconHtml('eyeOff', 14)}<span>藏至托盘</span></button>
       </div>
@@ -1044,6 +1069,17 @@ export class TopToolbar {
         const f = btn.dataset.elevFilter as ElevationFilter | undefined;
         if (f) {
           this.callbacks.onChangeElevationFilter(f);
+        }
+      });
+    });
+    this.displayPopoverEl.querySelector('#chkHudEnabled')?.addEventListener('change', () => {
+      this.callbacks.onToggleHudEnabled();
+    });
+    this.displayPopoverEl.querySelectorAll<HTMLButtonElement>('[data-hud-radius]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const preset = btn.dataset.hudRadius as HudRadiusPreset | undefined;
+        if (preset) {
+          this.callbacks.onChangeHudRadiusPreset(preset);
         }
       });
     });
@@ -1086,6 +1122,10 @@ export class TopToolbar {
         this.opacityDebounceTimer = null;
       }
       emitOpacity(Number(rng.value));
+    });
+    this.displayPopoverEl.querySelector('#btnOpenDiagnosticFromMenu')?.addEventListener('click', () => {
+      this.closeDisplayPopover(true);
+      this.callbacks.onOpenDiagnosticModal();
     });
     this.displayPopoverEl.querySelector('#btnClearTrail')?.addEventListener('click', () => {
       this.callbacks.onClearTrail();

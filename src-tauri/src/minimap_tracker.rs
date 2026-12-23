@@ -348,6 +348,20 @@ impl MinimapTrackerCore {
             .unwrap_or(false)
     }
 
+    /// Returns the latest filtered player pose formatted for the proximity HUD engine.
+    pub fn latest_hud_pose(&self, in_room: bool) -> Option<crate::proximity_hud::HudPoseInput> {
+        let f = self.filter.as_ref()?;
+        Some(crate::proximity_hud::HudPoseInput {
+            target_kind: f.target_kind.clone(),
+            scene_id: f.scene_id.clone(),
+            floor_id: f.floor_id.clone(),
+            lat: f.img_h - f.map_y,
+            lng: f.map_x,
+            heading_deg: f.heading_deg as f64,
+            in_room,
+        })
+    }
+
     /// Returns `true` when the filtered pose moved >= 0.4px, rotated >= 2.5°, or split segments
     /// since the last UI emission (avoids redundant IPC redraws while stationary).
     pub fn should_emit_live_update(&mut self) -> bool {

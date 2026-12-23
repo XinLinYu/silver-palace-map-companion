@@ -25,11 +25,11 @@ $readmeText = @"
 ============================================================
 
 【$verTag 更新亮点】
-- 大陆直连自动检测与后台静默更新：启动自动检查并静默下载新版程序，下载就绪后在顶部「开启跟随」左侧亮起醒目更新图标，一键重启即可完成覆盖更新（自动保留本地地图与收集进度）。
-- 商业级统一品牌图标：全面精修几何罗盘徽标，软件 exe、任务栏、托盘与小浮球保持 100% 视觉统一。
-- 暗/亮双模式与 6 套克制强调色预设：顶部「设置」旁可一键切换暗色/亮色模式，设置内采用清爽非卡片扁平布局，支持 6 套精调强调色。
-- 剧情/菜单无法定位常驻提示：当游戏处于菜单、剧情动画或剧情场景导致无法获取定位时，顶部居中常驻提示并柔和暗化底图，隐藏过期坐标；处于普通房间内绝不误报。
-- 零闪烁切出动画与全链路性能优化：双帧就绪同步彻底消除游戏内呼出地图的闪烁与跳帧，密集索引持久化大幅缩短二次启动耗时。
+- 靠近自动感应 HUD：跑图时自动感应附近未收集物，实时显示相对朝向箭头、距离档位、保险箱密码与前置提醒，支持 Alt+1~5 秒标收集、Alt+X 5 秒撤销与自动避让小地图。
+- 上游地图数据自动热更新：启动静默检测 Gucia Library 新点位与攻略更新，自动增量同步并无感原地刷新，无需重启或手动重下。
+- Win11 HDR 检测与 WGC 截屏后端：自动识别显示器 HDR 状态与 SDR 白电平，一键或自动切换 Windows.Graphics.Capture 保色色调映射，彻底告别 HDR 下偏灰过曝与定位失效。
+- 异形屏小地图校准与定位诊断工作台：支持 21:9 带鱼屏、16:10 笔记本等比例自动探测与分组存档，工作台提供实时宽域预览、一键自动侦测及圆环拖拽微调。
+- 快捷键按键录制器与冲突阻断：点击直接录制新组合键，录制期间自动暂挂全局热键，实时校验主键重复、HUD 热键冲突与系统占用。
 
 【安全防封说明】
 本工具纯外部画面识别运行：零 DLL 注入、零内存读取、零游戏进程句柄、零低级键盘钩子，默认普通权限运行，无需管理员权限。
@@ -40,10 +40,11 @@ $readmeText = @"
 3. 默认快捷键：Alt+M 展开/收起地图并居中人物，Alt+S 对齐游戏内 M 大地图（可在设置中修改）。
 4. 操作速览：滚轮缩放 · 左键看密码/截图 · 右键标已收集（5 秒可撤销）· Shift+左键框选批量标完。
 
-【开源署名与致谢】
-收集物坐标、底图、图标与攻略数据来源于开源社区项目 Gucia Library · 白银之城全收集地图 (Hyperlayer)：
+【致谢与许可说明】
+本桌面助手的原创程序代码基于 MIT License 开源，永久免费，严禁任何付费售卖。
+地图点位、底图与攻略截图来源于社区项目 Gucia Library · 白银之城全收集地图 (Hyperlayer)：
 https://github.com/Mercynuonuo/gucia-library-map
-遵循 MulanPSL-1.0 开源许可，永久免费，严禁任何付费售卖。
+注：上游 MulanPSL-1.0 仅适用于其列明的原创程序代码；地图数据不列入该代码许可，游戏底图与实机截图等素材权利归各自权利人所有，不授予转载或商业使用权。
 "@
 
 $exeName = "白银之城全收集地图助手.exe"
@@ -68,7 +69,7 @@ Set-Content -Path (Join-Path $fullRoot "使用说明.txt") -Value $readmeText -E
 if (-not (Test-Path (Join-Path $cacheDir "data.js"))) {
     throw "未找到已缓存的玩家包核心数据: $cacheDir"
 }
-foreach ($f in @("data.js", "indoor-data.js", "LICENSE", "README.md")) {
+foreach ($f in @("data.js", "indoor-data.js", ".pack_ref", "LICENSE", "README.md")) {
     $src = Join-Path $cacheDir $f
     if (Test-Path $src) { Copy-Item $src (Join-Path $fullRoot "pack-data\$f") -Force }
 }
@@ -85,7 +86,7 @@ if (Test-Path $unpackedFull) { Remove-Item $unpackedFull -Recurse -Force }
 New-Item -ItemType Directory -Force -Path "$unpackedFull\pack-data\assets\floors" | Out-Null
 Copy-Item $releaseExe (Join-Path $unpackedFull $exeName) -Force
 Set-Content -Path (Join-Path $unpackedFull "使用说明.txt") -Value $readmeText -Encoding UTF8
-foreach ($f in @("data.js", "indoor-data.js", "LICENSE", "README.md")) {
+foreach ($f in @("data.js", "indoor-data.js", ".pack_ref", "LICENSE", "README.md")) {
     $src = Join-Path $cacheDir $f
     if (Test-Path $src) { Copy-Item $src (Join-Path $unpackedFull "pack-data\$f") -Force }
 }
@@ -111,12 +112,14 @@ Remove-Item $stageLite -Recurse -Force
 
 # 4. Sync repo root update.json with exact version, size, and SHA-256 for China-direct auto-updater
 $updateJsonPath = Join-Path $root "update.json"
-$existingNotes = "1. 大陆直连自动检测并静默下载更新`n2. 统一商业级品牌图标`n3. 暗/亮双模式与 6 套强调色预设`n4. 剧情/菜单无法定位常驻提示（房间绝不误报）`n5. 双帧就绪同步消除切窗闪烁与全面性能优化"
+$existingNotes = "1. 新增靠近自动感应 HUD（实时方位箭头、密码与前置提示、Alt+1~5 秒标与 5 秒撤销）`n2. 上游地图数据自动检测与无感热更新`n3. Win11 HDR 自动检测与 WGC 保色色调映射截屏后端`n4. 异形屏（21:9/16:10）小地图自动适配与定位诊断校准工作台`n5. 快捷键按键录制器与系统/HUD 热键冲突阻断，同步大幅优化追踪与大地图对齐性能"
 $existingMirrors = @()
 if (Test-Path $updateJsonPath) {
     try {
         $oldManifest = Get-Content $updateJsonPath -Raw -Encoding UTF8 | ConvertFrom-Json
-        if ($oldManifest.notes) { $existingNotes = [string]$oldManifest.notes }
+        if ($oldManifest.version -eq $version -and $oldManifest.notes) {
+            $existingNotes = [string]$oldManifest.notes
+        }
         if ($oldManifest.mirrorUrls) { $existingMirrors = @($oldManifest.mirrorUrls) }
     } catch {}
 }
@@ -133,10 +136,11 @@ $manifestObj = [ordered]@{
     proxyPrefixes = @(
         "https://gh-proxy.com/",
         "https://hk.gh-proxy.com/",
-        "https://v6.gh-proxy.com/"
+        "https://v6.gh-proxy.com/",
+        "https://ghfast.top/"
     )
 }
-$manifestJson = ($manifestObj | ConvertTo-Json -Depth 4) + "`n"
+$manifestJson = (($manifestObj | ConvertTo-Json -Depth 4) -replace "`r`n", "`n") + "`n"
 [System.IO.File]::WriteAllText($updateJsonPath, $manifestJson, (New-Object System.Text.UTF8Encoding($false)))
 
 Write-Output "=== Packaged $verTag Release Artifacts ==="
