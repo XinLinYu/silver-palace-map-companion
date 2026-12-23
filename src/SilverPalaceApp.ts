@@ -27,6 +27,7 @@ import {
   type MarkerSearchIndexEntry,
 } from './searchMatch';
 import type {
+  AccentPreset,
   ActiveMapView,
   AppBootstrapPayload,
   AppConfig,
@@ -34,12 +35,17 @@ import type {
   DownloadProgress,
   ElevationFilter,
   ElevationLevel,
+  ExpandPreparePayload,
   ImportSummary,
   MarkerRecord,
   PackData,
   PillWindowMetrics,
   PlayerPosePayload,
   ProgressSummary,
+  ThemeChangedPayload,
+  ThemeMode,
+  TrackingAvailabilityPayload,
+  UpdateStatusPayload,
   ViewportMatchResult,
   WindowAnimEvent,
 } from './types';
@@ -73,6 +79,8 @@ export class SilverPalaceApp {
     hiddenItemIds: [...DEFAULT_HIDDEN_REFRESHABLE_ITEMS],
     expandedBounds: null,
     pillPosition: null,
+    themeMode: 'dark',
+    accentPreset: 'cobalt',
   };
   private progress: ProgressSummary = {
     collectedIds: [],
@@ -93,6 +101,7 @@ export class SilverPalaceApp {
   private searchMatchIdSet = new Set<string>();
   private activeSearchIndex = -1;
   private sidebarCollapsed = false;
+  private sidebarDirty = false;
   private visionReady = false;
   private syncing = false;
   private miniPillMode = false;
@@ -102,6 +111,21 @@ export class SilverPalaceApp {
   private selftestMode = false;
   private followLocked = true;
   private hasPlayerPose = false;
+  private trackingAvailability: TrackingAvailabilityPayload = { status: 'idle', episodeId: 0 };
+  private dismissedUnavailableEpisode = -1;
+  private updateStatus: UpdateStatusPayload = {
+    state: 'idle',
+    currentVersion: '1.1.0',
+    latestVersion: null,
+    notes: null,
+    pubDate: null,
+    progressPct: 0,
+    downloadedBytes: 0,
+    totalBytes: 0,
+    error: null,
+    stagedPath: null,
+    checkedAtMs: null,
+  };
   private modalVisible = false;
   private downloading = false;
   private downloadProgress: DownloadProgress | null = null;
@@ -110,6 +134,7 @@ export class SilverPalaceApp {
   private boxSelectedIds: string[] = [];
 
   private statusTimer: number | null = null;
+  private poseToastCloseTimer: number | null = null;
   private undoTimer: number | null = null;
   private undoCloseTimer: number | null = null;
   private boxCloseTimer: number | null = null;
@@ -120,8 +145,10 @@ export class SilverPalaceApp {
   private visionPollTimer: number | null = null;
 
   private appShell!: HTMLElement;
+  private mapStageEl!: HTMLElement;
   private sidebarEl!: HTMLElement;
   private statusBannerEl!: HTMLElement;
+  private poseUnavailableToastEl!: HTMLElement;
   private floorBarEl!: HTMLElement;
   private recenterFabEl!: HTMLButtonElement;
   private undoToastEl!: HTMLElement;
@@ -151,10 +178,12 @@ export class SilverPalaceApp {
         <header class="top-toolbar" id="topToolbar"></header>
         <div class="main-body">
           <aside class="sidebar" id="sidebar"></aside>
-          <main class="map-stage">
+          <main class="map-stage" id="mapStage">
             <div id="mapCanvas"></div>
+            <div class="map-dim-scrim" id="mapDimScrim"></div>
             <div class="top-hud-stack" id="topHudStack">
               <div class="floor-bar" id="floorBar" hidden></div>
+              <div class="pose-unavailable-toast" id="poseUnavailableToast" hidden></div>
               <div class="map-status-banner" id="statusBanner"></div>
             </div>
             <div class="detail-popover" id="detailPopover" hidden></div>
@@ -174,8 +203,10 @@ export class SilverPalaceApp {
     `;
 
     this.appShell = root.querySelector('#appShell')!;
+    this.mapStageEl = root.querySelector('#mapStage')!;
     this.sidebarEl = root.querySelector('#sidebar')!;
     this.statusBannerEl = root.querySelector('#statusBanner')!;
+    this.poseUnavailableToastEl = root.querySelector('#poseUnavailableToast')!;
     this.floorBarEl = root.querySelector('#floorBar')!;
     this.recenterFabEl = root.querySelector('#btnRecenterFab')!;
     this.undoToastEl = root.querySelector('#undoToast')!;
@@ -229,10 +260,7 @@ export class SilverPalaceApp {
       }
       if (this.selectedMarker) {
         e.preventDefault();
-        this.selectedMarker = null;
-        this.selectedSiblings = [];
-        this.syncMapState();
-        this.renderDetail();
+        this.clearSelectedMarkerFast();
         return;
       }
       if (this.boxSelectedIds.length > 0) {
@@ -296,10 +324,7 @@ export class SilverPalaceApp {
         const nextCollapsed = !this.sidebarCollapsed;
         this.setSidebarCollapsed(nextCollapsed);
         if (!nextCollapsed && window.innerWidth <= 960 && this.selectedMarker) {
-          this.selectedMarker = null;
-          this.selectedSiblings = [];
-          this.syncMapState();
-          this.renderDetail();
+          this.clearSelectedMarkerFast();
         }
       },
       onSelectView: (view) => {
@@ -321,6 +346,9 @@ export class SilverPalaceApp {
         this.renderToolbar();
         const label = marker.title ? `${marker.name} · ${marker.title}` : marker.name;
         this.showStatusBanner(`已定位：${label}（${marker.resolvedRegion}）`);
+      },
+      onInstallUpdate: () => {
+        void this.installStagedAppUpdate();
       },
       onToggleFollowPlayer: () => {
         if (!this.config.liveTrackPlayer) {
@@ -401,6 +429,11 @@ export class SilverPalaceApp {
         document.documentElement.style.setProperty('--app-opacity', String(val));
         void this.patchConfig({ windowOpacity: val }, false);
       },
+      onToggleThemeMode: () => {
+        const nextMode: ThemeMode = this.config.themeMode === 'dark' ? 'light' : 'dark';
+        this.applyTheme(nextMode, this.config.accentPreset);
+        void this.patchConfig({ themeMode: nextMode });
+      },
       onOpenSettings: () => {
         this.modalVisible = true;
         this.modalError = null;
@@ -457,14 +490,11 @@ export class SilverPalaceApp {
 
     this.detailPopover = new DetailPopover(root.querySelector('#detailPopover')!, {
       onClose: () => {
-        this.selectedMarker = null;
-        this.selectedSiblings = [];
-        this.syncMapState();
-        this.renderDetail();
+        this.clearSelectedMarkerFast();
       },
       onSelectSibling: (marker) => {
         this.selectedMarker = marker;
-        this.syncMapState();
+        this.mapCanvas.setSelectedIdOnly(marker.id);
         this.renderDetail();
       },
       onToggleCollected: (marker) => {
@@ -494,6 +524,20 @@ export class SilverPalaceApp {
       },
       onSelectLocalPackDir: async (dirPath) => {
         await this.loadLocalPackDir(dirPath);
+      },
+      onCheckAppUpdate: async () => {
+        await this.checkAppUpdateManually();
+      },
+      onInstallAppUpdate: async () => {
+        await this.installStagedAppUpdate();
+      },
+      onChangeThemeMode: (mode) => {
+        this.applyTheme(mode, this.config.accentPreset);
+        void this.patchConfig({ themeMode: mode });
+      },
+      onChangeAccentPreset: (preset) => {
+        this.applyTheme(this.config.themeMode, preset);
+        void this.patchConfig({ accentPreset: preset });
       },
       onSaveHotkeys: async (hotkeyToggle, hotkeySync, alwaysOnTop) => {
         try {
@@ -569,7 +613,105 @@ export class SilverPalaceApp {
     this.sidebarCollapsed = collapsed;
     this.sidebarEl.classList.toggle('collapsed', collapsed);
     this.appShell.classList.toggle('sidebar-collapsed', collapsed);
+    if (!collapsed && this.sidebarDirty) {
+      this.sidebarDirty = false;
+      this.renderSidebar();
+    }
     this.renderToolbar();
+  }
+
+  private clearSelectedMarkerFast(): void {
+    const prev = this.selectedMarker;
+    this.selectedMarker = null;
+    this.selectedSiblings = [];
+    if (prev && this.config.hideCollected && this.collectedSet.has(prev.id)) {
+      this.syncMapState();
+    } else {
+      this.mapCanvas.setSelectedIdOnly(null);
+    }
+    this.renderDetail();
+  }
+
+  private applyTheme(mode: ThemeMode, preset: AccentPreset): void {
+    document.documentElement.dataset.theme = mode;
+    document.documentElement.dataset.accent = preset;
+  }
+
+  private applyTrackingAvailability(next: TrackingAvailabilityPayload): void {
+    this.trackingAvailability = next;
+    const isUnavailable = next.status === 'unavailable';
+    this.mapCanvas.setPoseUnavailable(isUnavailable);
+
+    const showToast = isUnavailable && next.episodeId !== this.dismissedUnavailableEpisode;
+    this.mapStageEl.classList.toggle('is-pose-unavailable', showToast);
+
+    if (this.poseToastCloseTimer !== null) {
+      window.clearTimeout(this.poseToastCloseTimer);
+      this.poseToastCloseTimer = null;
+    }
+
+    if (showToast) {
+      const wasHidden =
+        this.poseUnavailableToastEl.hidden ||
+        this.poseUnavailableToastEl.classList.contains('is-closing');
+      this.poseUnavailableToastEl.classList.remove('is-closing');
+      this.poseUnavailableToastEl.hidden = false;
+      if (wasHidden || !this.poseUnavailableToastEl.firstElementChild) {
+        this.poseUnavailableToastEl.innerHTML = `
+          <span class="pose-toast-icon">${iconHtml('alertTriangle', 16)}</span>
+          <span class="pose-toast-text">目前无法获取人物定位，可能您正在处于<span class="toast-hl">游戏菜单</span>、<span class="toast-hl">剧情动画</span>、<span class="toast-hl">剧情场景</span>中，请进入到大世界场景中再试。</span>
+          <button type="button" class="pose-toast-close" id="btnClosePoseToast" title="关闭提示">${iconHtml('x', 14)}</button>
+        `;
+        this.poseUnavailableToastEl
+          .querySelector('#btnClosePoseToast')
+          ?.addEventListener('click', () => {
+            this.dismissedUnavailableEpisode = this.trackingAvailability.episodeId;
+            this.applyTrackingAvailability(this.trackingAvailability);
+          });
+      }
+      if (wasHidden) {
+        this.poseUnavailableToastEl.classList.remove('is-open');
+        void this.poseUnavailableToastEl.offsetWidth;
+        this.poseUnavailableToastEl.classList.add('is-open');
+      }
+      return;
+    }
+
+    if (this.poseUnavailableToastEl.hidden) return;
+    if (this.selftestMode) {
+      this.poseUnavailableToastEl.classList.remove('is-open', 'is-closing');
+      this.poseUnavailableToastEl.hidden = true;
+      return;
+    }
+    this.poseUnavailableToastEl.classList.remove('is-open');
+    this.poseUnavailableToastEl.classList.add('is-closing');
+    this.poseToastCloseTimer = window.setTimeout(() => {
+      this.poseUnavailableToastEl.classList.remove('is-closing');
+      this.poseUnavailableToastEl.hidden = true;
+      this.poseToastCloseTimer = null;
+    }, 160);
+  }
+
+  private handleExpandPrepare(ev: ExpandPreparePayload): void {
+    this.miniPillMode = false;
+    this.mapCanvas.setPaused(false);
+    if (this.isMaximized !== ev.isMaximized) {
+      this.isMaximized = ev.isMaximized;
+      this.appShell.classList.toggle('is-maximized', ev.isMaximized);
+      this.renderToolbar();
+    }
+    this.applyTrackingAvailability(ev.trackingAvailability);
+    this.mapCanvas.updatePlayerPose(ev.playerPose, ev.centerOnPlayer);
+    this.mapCanvas.invalidateSize();
+    this.mapCanvas.renderMarkersAndTrackSync();
+
+    // Wait 2 rAFs so WebView2's GPU compositor commits the freshly centered & painted frame
+    // BEFORE Rust raises LWA_ALPHA from 0 -> targetOpacity (zero flash / zero jump).
+    requestAnimationFrame(() => {
+      requestAnimationFrame(() => {
+        void invoke('confirm_expand_frame_ready', { seq: ev.seq });
+      });
+    });
   }
 
   private bindFramelessResizeHandles(): void {
@@ -762,7 +904,47 @@ export class SilverPalaceApp {
   private async bindBackendEvents(): Promise<void> {
     await listen<DownloadProgress>('pack-download-progress', (ev) => {
       this.downloadProgress = ev.payload;
-      this.renderModal();
+      if (!this.setupModal.updatePackProgressInPlace(ev.payload)) {
+        this.renderModal();
+      }
+    });
+
+    await listen<UpdateStatusPayload>('app-update-status', (ev) => {
+      const prevState = this.updateStatus.state;
+      this.updateStatus = ev.payload;
+      if (
+        ev.payload.state === 'downloading' &&
+        prevState === 'downloading' &&
+        this.setupModal.updateAppDownloadInPlace(ev.payload)
+      ) {
+        return;
+      }
+      this.renderToolbar();
+      if (this.modalVisible) {
+        this.renderModal();
+      }
+    });
+
+    await listen<ThemeChangedPayload>('theme-changed', (ev) => {
+      const unchanged =
+        this.config.themeMode === ev.payload.themeMode &&
+        this.config.accentPreset === ev.payload.accentPreset;
+      this.config.themeMode = ev.payload.themeMode;
+      this.config.accentPreset = ev.payload.accentPreset;
+      this.applyTheme(ev.payload.themeMode, ev.payload.accentPreset);
+      if (unchanged) return;
+      this.renderToolbar();
+      if (this.modalVisible) {
+        this.renderModal();
+      }
+    });
+
+    await listen<TrackingAvailabilityPayload>('tracking-availability-changed', (ev) => {
+      this.applyTrackingAvailability(ev.payload);
+    });
+
+    await listen<ExpandPreparePayload>('expand-prepare', (ev) => {
+      this.handleExpandPrepare(ev.payload);
     });
 
     await listen<boolean>('vision-index-ready', () => {
@@ -855,6 +1037,10 @@ export class SilverPalaceApp {
     this.miniPillMode = data.miniPillMode;
     this.hotkeyWarning = data.hotkeyWarning;
     this.selftestMode = data.selftestMode;
+    if (data.updateStatus) {
+      this.updateStatus = data.updateStatus;
+    }
+    this.applyTheme(this.config.themeMode ?? 'dark', this.config.accentPreset ?? 'cobalt');
     this.applyProgress(data.progress);
     document.documentElement.style.setProperty('--app-opacity', String(this.config.windowOpacity));
 
@@ -872,6 +1058,10 @@ export class SilverPalaceApp {
       this.startVisionReadyPoll();
     } else {
       this.modalVisible = true;
+    }
+
+    if (data.trackingAvailability) {
+      this.applyTrackingAvailability(data.trackingAvailability);
     }
 
     if (data.playerPose) {
@@ -919,6 +1109,7 @@ export class SilverPalaceApp {
           'btnSyncNow',
           'btnHideCollected',
           'btnDisplayMenu',
+          'btnThemeMode',
           'btnSettings',
           'btnPill',
           'btnWinMin',
@@ -967,6 +1158,7 @@ export class SilverPalaceApp {
             'btnSyncNow',
             'btnHideCollected',
             'btnDisplayMenu',
+            'btnThemeMode',
             'btnSettings',
             'btnPill',
           ];
@@ -997,13 +1189,13 @@ export class SilverPalaceApp {
         ok: isMaxInit,
         detail: `isMaximized=${isMaxInit}, viewport=${window.innerWidth}x${window.innerHeight}`,
       };
-      checks.framelessToolbarAndWindowControls = checkAllToolbarButtonsVisible(window.innerWidth <= 1520);
+      checks.framelessToolbarAndWindowControls = checkAllToolbarButtonsVisible(window.innerWidth <= 1620);
 
       // Verify animated cubic-bezier unmaximize -> windowed (2-row pinned controls + left-aligned Row 2) -> narrow 680px -> animated maximize
       const animUnmaxRes = await invoke<boolean>('animate_toggle_maximize');
       await new Promise((r) => window.setTimeout(r, 120));
       const isMaxAfterAnimUnmax = await win.isMaximized();
-      const windowedCheck = checkAllToolbarButtonsVisible(window.innerWidth <= 1520);
+      const windowedCheck = checkAllToolbarButtonsVisible(window.innerWidth <= 1620);
 
       await win.setSize(new LogicalSize(680, 460));
       await new Promise((r) => window.setTimeout(r, 200));
@@ -1983,6 +2175,7 @@ export class SilverPalaceApp {
           'topToolbar',
           'sidebar',
           'floorBar',
+          'poseUnavailableToast',
           'detailPopover',
           'boxSelectBar',
           'undoToast',
@@ -2455,8 +2648,17 @@ export class SilverPalaceApp {
           const pm = await invoke<PillWindowMetrics>('get_pill_window_metrics');
           await invoke<boolean>('set_mini_pill_mode', { collapsed: false, syncOnExpand: false });
           await new Promise((r) => window.setTimeout(r, 120));
+          const pmAfter = await invoke<PillWindowMetrics>('get_pill_window_metrics');
           const vis = await win.isVisible();
-          if (pm.logicalWidth > 50 || pm.logicalHeight > 50 || !pm.hasLayered || !vis || this.miniPillMode) {
+          if (
+            pm.logicalWidth > 50 ||
+            pm.logicalHeight > 50 ||
+            !pm.isVisible ||
+            !pm.hasLayered ||
+            pmAfter.isVisible ||
+            !vis ||
+            this.miniPillMode
+          ) {
             allCyclesOk = false;
           }
         }
@@ -2466,6 +2668,398 @@ export class SilverPalaceApp {
         checks.rapidPillRoundTrip3xBenchmark = {
           ok: allCyclesOk && postPillFrameMs < 10.0 && this.mapCanvas.getVisibleMarkerCount() >= 500,
           detail: `3 cycles ok=${allCyclesOk}, avgCycle=${avgCycleMs.toFixed(0)}ms, postPillRedraw=${postPillFrameMs.toFixed(2)}ms`,
+        };
+      }
+
+      // Check 38: Dark/Light Modes + 6 Accents + Update-Ready Icon Left of Follow + Non-Card Flat Settings
+      {
+        const origMode = this.config.themeMode;
+        const origAccent = this.config.accentPreset;
+        const origUpd = { ...this.updateStatus };
+
+        // Simulate downloaded update ready -> verify prominent icon strictly left of Follow button
+        this.updateStatus = {
+          state: 'ready',
+          currentVersion: '1.1.0',
+          latestVersion: '1.2.0',
+          notes: '1. 新增测试更新项\n2. 优化大陆直连更新速度',
+          pubDate: '2026-12-23',
+          progressPct: 100,
+          downloadedBytes: 12_500_000,
+          totalBytes: 12_500_000,
+          error: null,
+          stagedPath: null,
+          checkedAtMs: Date.now(),
+        };
+        this.renderToolbar();
+        await new Promise((r) => requestAnimationFrame(() => r(undefined)));
+        const updWrap = document.getElementById('updateMenuWrap')!;
+        const updBtn = document.getElementById('btnUpdateReady')!;
+        const followBtn = document.getElementById('btnFollowPlayer')!;
+        const updVisible = !updWrap.hidden && updBtn.getBoundingClientRect().width > 20;
+        const updLeftOfFollow =
+          updBtn.getBoundingClientRect().right <= followBtn.getBoundingClientRect().left + 1;
+
+        // Open update popover and verify notes & install CTA render
+        updBtn.click();
+        await new Promise((r) => requestAnimationFrame(() => r(undefined)));
+        const updPop = document.getElementById('updatePopover')!;
+        const updPopOpen = !updPop.hidden && Boolean(updPop.querySelector('#btnPopoverInstallUpdate'));
+        this.toolbar.dismissOpenPopovers();
+
+        // Cycle all 6 accents + light mode and inspect Settings non-card flat layout
+        const accents: AccentPreset[] = ['cobalt', 'silver-teal', 'amber', 'emerald', 'violet', 'rose'];
+        let allAccentsApplied = true;
+        for (const acc of accents) {
+          this.applyTheme('light', acc);
+          if (document.documentElement.dataset.accent !== acc) allAccentsApplied = false;
+        }
+        await this.patchConfig({ themeMode: 'light', accentPreset: 'cobalt' });
+        dismissTransientToastsForCleanShot();
+        await new Promise((r) => window.setTimeout(r, 120));
+        const lightBg = getComputedStyle(document.documentElement).getPropertyValue('--bg-panel').trim();
+        await captureShot('11_light_mode_update_ready');
+
+        // Open Settings modal in dark mode + amber accent to verify non-card flat sections
+        await this.patchConfig({ themeMode: 'dark', accentPreset: 'amber' });
+        this.modalVisible = true;
+        this.renderModal();
+        await new Promise((r) => window.setTimeout(r, 140));
+        const firstSec = document.querySelector<HTMLElement>('.modal-section');
+        const flatSectionNoCard = Boolean(
+          firstSec && getComputedStyle(firstSec).borderRadius === '0px',
+        );
+        await captureShot('12_settings_flat_appearance_update');
+        this.modalVisible = false;
+        this.renderModal();
+
+        // Restore original theme & update state
+        this.updateStatus = origUpd;
+        await this.patchConfig({ themeMode: origMode, accentPreset: origAccent });
+        this.renderToolbar();
+
+        checks.themeModesAccentsUpdaterIconAndFlatSettings = {
+          ok: updVisible && updLeftOfFollow && updPopOpen && allAccentsApplied && lightBg === '#ffffff' && flatSectionNoCard,
+          detail: `updVis=${updVisible}, leftOfFollow=${updLeftOfFollow}, updPop=${updPopOpen}, 6Accents=${allAccentsApplied}, lightPanel=${lightBg}, flatSettings=${flatSectionNoCard}`,
+        };
+      }
+
+      // Check 39: Persistent Pose-Unavailable Toast + Map Dimming Scrim + Room Guard + Manual Close
+      {
+        this.dismissedUnavailableEpisode = -1;
+        this.applyTrackingAvailability({ status: 'unavailable', episodeId: 1 });
+        await new Promise((r) => window.setTimeout(r, 160));
+        const toastEl = this.poseUnavailableToastEl;
+        const toastVisible = !toastEl.hidden && getComputedStyle(toastEl).display !== 'none';
+        const hlNodes = Array.from(toastEl.querySelectorAll('.toast-hl')).map((n) => n.textContent?.trim());
+        const exactHighlights =
+          hlNodes.length === 3 &&
+          hlNodes[0] === '游戏菜单' &&
+          hlNodes[1] === '剧情动画' &&
+          hlNodes[2] === '剧情场景';
+        const mapDimmed = this.mapStageEl.classList.contains('is-pose-unavailable');
+        const fabHiddenWhenUnavailable = this.recenterFabEl.hidden;
+        await captureShot('13_pose_unavailable_dim_toast');
+
+        // Transitioning to `in_room` MUST immediately hide Toast and restore map brightness!
+        this.applyTrackingAvailability({ status: 'in_room', episodeId: 1 });
+        await new Promise((r) => requestAnimationFrame(() => r(undefined)));
+        const clearedInRoom = toastEl.hidden && !this.mapStageEl.classList.contains('is-pose-unavailable');
+
+        // Re-trigger episode 2, then test manual close button
+        this.applyTrackingAvailability({ status: 'unavailable', episodeId: 2 });
+        await new Promise((r) => requestAnimationFrame(() => r(undefined)));
+        toastEl.querySelector<HTMLButtonElement>('#btnClosePoseToast')?.click();
+        await new Promise((r) => requestAnimationFrame(() => r(undefined)));
+        const manualClosed = toastEl.hidden && !this.mapStageEl.classList.contains('is-pose-unavailable');
+
+        // Reset back to idle
+        this.applyTrackingAvailability({ status: 'idle', episodeId: 2 });
+        checks.poseUnavailableToastDimAndRoomClear = {
+          ok: toastVisible && exactHighlights && mapDimmed && fabHiddenWhenUnavailable && clearedInRoom && manualClosed,
+          detail: `vis=${toastVisible}, hl=[${hlNodes.join(',')}], dim=${mapDimmed}, fabHidden=${fabHiddenWhenUnavailable}, clearedInRoom=${clearedInRoom}, manualClose=${manualClosed}`,
+        };
+      }
+
+      // Check 40: O(1) Marker Selection Speed & Deferred Collapsed Sidebar Optimization
+      if (this.pack && this.pack.markers.length > 0) {
+        const sample = this.pack.markers[0];
+        const tSel = performance.now();
+        for (let i = 0; i < 10; i++) {
+          this.mapCanvas.setSelectedIdOnly(i % 2 === 0 ? sample.id : null);
+        }
+        const avgSelMs = (performance.now() - tSel) / 10;
+
+        this.setSidebarCollapsed(true);
+        this.sidebarDirty = false;
+        this.renderSidebar();
+        const deferredWhenCollapsed = this.sidebarDirty;
+        this.setSidebarCollapsed(false);
+        const flushedOnExpand = !this.sidebarDirty;
+
+        checks.fastSelectionAndDeferredSidebarPerf = {
+          ok: avgSelMs < 8.0 && deferredWhenCollapsed && flushedOnExpand,
+          detail: `o1SelectAvg=${avgSelMs.toFixed(2)}ms, deferredWhileCollapsed=${deferredWhenCollapsed}, flushedOnExpand=${flushedOnExpand}`,
+        };
+      }
+
+      // Check 41: Exhaustive Toolbar Alignment Across All Breakpoints WITH Update-Ready Icon Visible + Popover Clamping
+      {
+        const origUpd = { ...this.updateStatus };
+        this.updateStatus = {
+          state: 'ready',
+          currentVersion: '1.1.0',
+          latestVersion: '1.2.0',
+          notes: '1. 支持大陆直连自动更新与热替换重启\n2. 新增暗/亮模式与 6 套强调色\n3. 剧情/菜单无法定位常驻提示（房间绝不误报）',
+          pubDate: '2026-12-23',
+          progressPct: 100,
+          downloadedBytes: 15_800_000,
+          totalBytes: 15_800_000,
+          error: null,
+          stagedPath: null,
+          checkedAtMs: Date.now(),
+        };
+        this.renderToolbar();
+        await new Promise((r) => requestAnimationFrame(() => r(undefined)));
+
+        const verifyRowWithUpdate = (label: string, expectTwoRow: boolean) => {
+          const tb = document.getElementById('topToolbar')!;
+          const tbRect = tb.getBoundingClientRect();
+          const sbRect = document.getElementById('btnToggleSidebar')!.getBoundingClientRect();
+          const actionIds = [
+            'btnUpdateReady',
+            'btnFollowPlayer',
+            'btnSyncNow',
+            'btnHideCollected',
+            'btnDisplayMenu',
+            'btnThemeMode',
+            'btnSettings',
+            'btnPill',
+          ];
+          const rects = actionIds.map((id) => ({ id, r: document.getElementById(id)!.getBoundingClientRect() }));
+          const minTop = Math.min(...rects.map((x) => x.r.top));
+          const maxTop = Math.max(...rects.map((x) => x.r.top));
+          const maxRight = Math.max(...rects.map((x) => x.r.right));
+          const sameLine = maxTop - minTop <= 2;
+          const noClip = maxRight <= window.innerWidth + 1 && rects.every((x) => x.r.width > 0 && x.r.height > 0);
+          const heightOk = expectTwoRow ? tbRect.height <= 98 : tbRect.height <= 54;
+          const leftAligned = !expectTwoRow || Math.abs(rects[0].r.left - sbRect.left) <= 3;
+          const orderOk = rects[0].r.right <= rects[1].r.left + 1;
+          // Ensure no pairwise overlap between adjacent action buttons
+          let pairOverlap = false;
+          for (let i = 0; i < rects.length - 1; i++) {
+            if (rects[i].r.right > rects[i + 1].r.left + 1) pairOverlap = true;
+          }
+          const ok = sameLine && noClip && heightOk && leftAligned && orderOk && !pairOverlap;
+          return {
+            ok,
+            detail: `${label}(w=${window.innerWidth},h=${Math.round(tbRect.height)},span=${Math.round(maxTop - minTop)},r=${Math.round(maxRight)}/${window.innerWidth},ok=${ok})`,
+          };
+        };
+
+        const bpResults: Array<{ ok: boolean; detail: string }> = [];
+        // 1920 maximized: single row + open update popover
+        bpResults.push(verifyRowWithUpdate('max', window.innerWidth <= 1620));
+        document.getElementById('btnUpdateReady')?.click();
+        await new Promise((r) => window.setTimeout(r, 120));
+        const pop1920 = document.getElementById('updatePopover')!.getBoundingClientRect();
+        const pop1920InBounds =
+          pop1920.width > 200 &&
+          pop1920.left >= 8 &&
+          pop1920.right <= window.innerWidth - 8 &&
+          pop1920.bottom <= window.innerHeight - 8;
+        await captureShot('14_update_popover_dark_1920');
+        this.toolbar.dismissOpenPopovers();
+
+        // Test critical transition widths: 1600, 1540, 1240, 860, 680
+        await invoke<boolean>('animate_toggle_maximize');
+        for (const [w, h, lbl] of [
+          [1600, 900, '1600'],
+          [1540, 900, '1540'],
+          [1240, 800, '1240'],
+          [860, 600, '860'],
+          [680, 460, '680'],
+        ] as Array<[number, number, string]>) {
+          await win.setSize(new LogicalSize(w, h));
+          await new Promise((r) => window.setTimeout(r, 150));
+          bpResults.push(verifyRowWithUpdate(lbl, true));
+        }
+
+        // At 680x460 with update ready, open update popover and verify horizontal/vertical clamping
+        document.getElementById('btnUpdateReady')?.click();
+        await new Promise((r) => window.setTimeout(r, 140));
+        const pop680 = document.getElementById('updatePopover')!.getBoundingClientRect();
+        const pop680InBounds =
+          pop680.width > 200 &&
+          pop680.left >= 8 &&
+          pop680.right <= window.innerWidth - 8 &&
+          pop680.bottom <= window.innerHeight - 8;
+        await captureShot('15_narrow_680_update_ready_popover');
+        this.toolbar.dismissOpenPopovers();
+
+        // Restore maximized & update status
+        await invoke<boolean>('animate_toggle_maximize');
+        await new Promise((r) => window.setTimeout(r, 180));
+        this.updateStatus = origUpd;
+        this.renderToolbar();
+
+        checks.toolbarUpdateReadyAllBreakpointsZeroWrap = {
+          ok: bpResults.every((r) => r.ok) && pop1920InBounds && pop680InBounds,
+          detail: `${bpResults.map((r) => r.detail).join(' | ')} | pop1920=${pop1920InBounds}, pop680=${pop680InBounds}`,
+        };
+      }
+
+      // Check 42: Light Mode Complete Visual Audit (Underground Sewer + Detail + Display + Districts + Settings + Draft Preserve + Toast)
+      if (this.pack) {
+        const origMode = this.config.themeMode;
+        const origAccent = this.config.accentPreset;
+        await this.patchConfig({ themeMode: 'light', accentPreset: 'cobalt' });
+        await new Promise((r) => window.setTimeout(r, 140));
+
+        // 1. Light mode + Underground sewer + Safe password DetailPopover
+        const sewerSafe =
+          this.pack.markers.find(
+            (m) => m.indoor?.s === 'current_indoor_116' && m.indoor?.f === 'floor_11601' && m.passwords.length > 0,
+          ) ??
+          this.pack.markers.find((m) => m.indoor?.s === 'current_indoor_116' && m.indoor?.f === 'floor_11601') ??
+          this.pack.markers[0];
+        this.mapCanvas.setView({ kind: 'indoor', sceneId: 'current_indoor_116', floorId: 'floor_11601' }, true);
+        this.selectedMarker = sewerSafe;
+        this.selectedSiblings = [sewerSafe];
+        this.renderDetail();
+        await new Promise((r) => window.setTimeout(r, 180));
+        const mapCanvasBg = getComputedStyle(document.getElementById('mapCanvas')!).backgroundColor;
+        const toolbarBg = getComputedStyle(document.getElementById('topToolbar')!).backgroundColor;
+        const btnBg = getComputedStyle(document.getElementById('btnSettings')!).backgroundColor;
+        const lightToolbarContrastOk = toolbarBg !== btnBg;
+        const darkMapCanvasPreserved = mapCanvasBg.includes('21, 26, 36');
+        await captureShot('16_light_mode_sewer_detail');
+        this.clearSelectedMarkerFast();
+
+        // 2. Light mode + Surface + Display Popover + Districts tab
+        this.mapCanvas.setView({ kind: 'surface' }, true);
+        document.querySelector<HTMLButtonElement>('.sidebar-tab[data-tab="districts"]')?.click();
+        document.getElementById('btnDisplayMenu')?.click();
+        await new Promise((r) => window.setTimeout(r, 160));
+        await captureShot('17_light_mode_display_districts');
+        this.toolbar.dismissOpenPopovers();
+        document.querySelector<HTMLButtonElement>('.sidebar-tab[data-tab="legend"]')?.click();
+
+        // 3. Light mode + Settings Modal scrolled to bottom + draft preservation on live re-render
+        this.modalVisible = true;
+        this.renderModal();
+        await new Promise((r) => window.setTimeout(r, 140));
+        const hkInp = document.getElementById('inpHotkeyToggle') as HTMLInputElement | null;
+        let hotkeyDraftPreserved = false;
+        let historyBtnDistinct = false;
+        if (hkInp) {
+          hkInp.value = 'Ctrl+Shift+M';
+          hkInp.focus();
+          this.renderModal();
+          const hkInpAfter = document.getElementById('inpHotkeyToggle') as HTMLInputElement | null;
+          hotkeyDraftPreserved = Boolean(hkInpAfter && hkInpAfter.value === 'Ctrl+Shift+M');
+        }
+        const histRow = document.querySelector<HTMLElement>('.history-item');
+        const histBtn = histRow?.querySelector<HTMLElement>('.tb-btn');
+        if (histRow && histBtn) {
+          historyBtnDistinct = getComputedStyle(histRow).backgroundColor !== getComputedStyle(histBtn).backgroundColor;
+        } else {
+          historyBtnDistinct = true;
+        }
+        const cardEl = document.querySelector<HTMLElement>('.modal-card');
+        if (cardEl) cardEl.scrollTop = cardEl.scrollHeight;
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r(undefined))));
+        await captureShot('18_light_mode_settings_bottom');
+        this.modalVisible = false;
+        this.renderModal();
+
+        // 4. Light mode + Pose Unavailable Toast
+        this.dismissedUnavailableEpisode = -1;
+        this.applyTrackingAvailability({ status: 'unavailable', episodeId: 10 });
+        await new Promise((r) => window.setTimeout(r, 160));
+        await captureShot('19_light_mode_pose_toast');
+        this.applyTrackingAvailability({ status: 'idle', episodeId: 10 });
+
+        await this.patchConfig({ themeMode: origMode, accentPreset: origAccent });
+
+        checks.lightModeCompleteVisualAudit = {
+          ok: lightToolbarContrastOk && darkMapCanvasPreserved && hotkeyDraftPreserved && historyBtnDistinct,
+          detail: `tbBg=${toolbarBg}, btnBg=${btnBg}, mapBg=${mapCanvasBg}, hkDraft=${hotkeyDraftPreserved}, histBtnDistinct=${historyBtnDistinct}`,
+        };
+      }
+
+      // Check 43: Dark Settings Bottom + Narrow 680x460 Pose-Unavailable Toast Zero HUD Overlap
+      {
+        // Dark Settings bottom (shortcuts + history flat rows)
+        this.modalVisible = true;
+        this.renderModal();
+        await new Promise((r) => window.setTimeout(r, 140));
+        const cardEl = document.querySelector<HTMLElement>('.modal-card');
+        if (cardEl) cardEl.scrollTop = cardEl.scrollHeight;
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r(undefined))));
+        await captureShot('20_dark_settings_bottom');
+        this.modalVisible = false;
+        this.renderModal();
+
+        // 680x460 narrow window with Pose-Unavailable Toast + FloorBar + Sidebar
+        await invoke<boolean>('animate_toggle_maximize');
+        await win.setSize(new LogicalSize(680, 460));
+        await new Promise((r) => window.setTimeout(r, 160));
+        this.mapCanvas.setView({ kind: 'indoor', sceneId: 'current_indoor_116', floorId: 'floor_11601' }, true);
+        this.setSidebarCollapsed(false);
+        this.dismissedUnavailableEpisode = -1;
+        this.applyTrackingAvailability({ status: 'unavailable', episodeId: 11 });
+        await new Promise((r) => window.setTimeout(r, 240));
+        const narrowToastRes = checkNoHudOverlapInCurrentViewport('680x460-pose-toast');
+        await captureShot('21_narrow_680_pose_toast');
+        this.applyTrackingAvailability({ status: 'idle', episodeId: 11 });
+        this.mapCanvas.setView({ kind: 'surface' }, true);
+        await invoke<boolean>('animate_toggle_maximize');
+        await new Promise((r) => window.setTimeout(r, 160));
+
+        checks.darkSettingsBottomAndNarrowPoseToast = narrowToastRes;
+      }
+
+      // Check 44: All 6 Accents x 2 Modes Token Resolution & Adaptive Update Icon Color Contrast
+      {
+        const origMode = this.config.themeMode;
+        const origAccent = this.config.accentPreset;
+        const accents: AccentPreset[] = ['cobalt', 'silver-teal', 'amber', 'emerald', 'violet', 'rose'];
+        const modes: ThemeMode[] = ['dark', 'light'];
+        let tokensOk = true;
+        const badCases: string[] = [];
+        for (const m of modes) {
+          const seenAccents = new Set<string>();
+          for (const a of accents) {
+            this.applyTheme(m, a);
+            const cs = getComputedStyle(document.documentElement);
+            const accCol = cs.getPropertyValue('--accent').trim().toLowerCase();
+            const updCol = cs.getPropertyValue('--update-icon-color').trim().toLowerCase();
+            seenAccents.add(accCol);
+            // Warm accents (amber/rose) must switch update icon to emerald green so it stays distinct
+            if (a === 'amber' || a === 'rose') {
+              const expectedUpd = m === 'dark' ? '#10b981' : '#059669';
+              if (updCol !== expectedUpd) {
+                tokensOk = false;
+                badCases.push(`${m}/${a}:upd=${updCol}`);
+              }
+            } else {
+              const expectedUpd = m === 'dark' ? '#f59e0b' : '#d97706';
+              if (updCol !== expectedUpd) {
+                tokensOk = false;
+                badCases.push(`${m}/${a}:upd=${updCol}`);
+              }
+            }
+          }
+          if (seenAccents.size !== 6) {
+            tokensOk = false;
+            badCases.push(`${m}:uniqueAccents=${seenAccents.size}`);
+          }
+        }
+        this.applyTheme(origMode, origAccent);
+        checks.all6AccentsDarkAndLightContrast = {
+          ok: tokensOk,
+          detail: tokensOk ? '12 theme/accent combinations verified, adaptive update icon contrast OK' : `bad: ${badCases.join(', ')}`,
         };
       }
     } catch (err) {
@@ -2494,6 +3088,7 @@ export class SilverPalaceApp {
   private async patchConfig(patch: ConfigPatch, rerender = true): Promise<void> {
     this.config = await invoke<AppConfig>('update_config', { patch });
     this.hiddenItemSet = new Set(this.config.hiddenItemIds);
+    this.applyTheme(this.config.themeMode ?? 'dark', this.config.accentPreset ?? 'cobalt');
     document.documentElement.style.setProperty('--app-opacity', String(this.config.windowOpacity));
     if (!rerender) return;
 
@@ -2522,6 +3117,33 @@ export class SilverPalaceApp {
     }
     if (this.modalVisible) {
       this.renderModal();
+    }
+  }
+
+  private async checkAppUpdateManually(): Promise<void> {
+    try {
+      const st = await invoke<UpdateStatusPayload>('check_app_update');
+      this.updateStatus = st;
+      this.renderToolbar();
+      if (this.modalVisible) {
+        this.renderModal();
+      }
+      if (st.state === 'upToDate') {
+        this.showStatusBanner(`当前已是最新版本 v${st.currentVersion}`);
+      } else if (st.state === 'ready' && st.latestVersion) {
+        this.showStatusBanner(`新版本 v${st.latestVersion} 已下载就绪`);
+      }
+    } catch (err) {
+      this.showStatusBanner(`检查更新失败：${String(err)}`);
+    }
+  }
+
+  private async installStagedAppUpdate(): Promise<void> {
+    try {
+      this.showStatusBanner('正在应用更新并重启...');
+      await invoke('install_staged_update');
+    } catch (err) {
+      this.showStatusBanner(String(err));
     }
   }
 
@@ -2912,10 +3534,16 @@ export class SilverPalaceApp {
       hasPlayerPose: this.hasPlayerPose,
       isMaximized: this.isMaximized,
       sidebarCollapsed: this.sidebarCollapsed,
+      updateStatus: this.updateStatus,
     });
   }
 
   private renderSidebar(): void {
+    if (this.sidebarCollapsed && this.pack) {
+      this.sidebarDirty = true;
+      return;
+    }
+    this.sidebarDirty = false;
     this.sidebar.render({
       pack: this.pack,
       collectedIds: this.collectedSet,
@@ -2954,6 +3582,7 @@ export class SilverPalaceApp {
       progress: this.progress,
       downloading: this.downloading,
       downloadProgress: this.downloadProgress,
+      updateStatus: this.updateStatus,
       errorMessage: this.modalError,
       hotkeyWarning: this.hotkeyWarning,
       instant: this.selftestMode,

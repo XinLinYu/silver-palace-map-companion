@@ -605,6 +605,7 @@ fn real_pack_hud_minimap_locks_all_7_underground_sewer_floors_and_auto_switches_
     let pack = parse_pack_from_dir(&pack_dir).expect("parse real pack");
     let cache_file = std::env::temp_dir().join("sp_sewer_hud_test_v4.bin");
     let _ = std::fs::remove_file(&cache_file);
+    let _ = std::fs::remove_file(cache_file.with_extension("dense"));
     let index = MapFeatureIndex::load_or_build(&pack, &cache_file).expect("load vision index");
     let surface_gray = image::open(pack_dir.join("assets").join("map.webp"))
         .expect("open map.webp")
@@ -912,6 +913,7 @@ fn real_pack_hud_minimap_locks_all_7_underground_sewer_floors_and_auto_switches_
         "pending_hint() must clear once jump commits"
     );
     let _ = std::fs::remove_file(&cache_file);
+    let _ = std::fs::remove_file(cache_file.with_extension("dense"));
 }
 
 #[test]
@@ -920,6 +922,7 @@ fn performance_benchmarks_vision_and_index_sla() {
     let pack = parse_pack_from_dir(&pack_dir).expect("parse real pack");
     let cache_file = std::env::temp_dir().join("sp_perf_bench_v4.bin");
     let _ = std::fs::remove_file(&cache_file);
+    let _ = std::fs::remove_file(cache_file.with_extension("dense"));
 
     // 0. Measure cold parallel build + compact binary cache size
     let t_cold = std::time::Instant::now();
@@ -1030,6 +1033,7 @@ fn performance_benchmarks_vision_and_index_sla() {
     );
 
     let _ = std::fs::remove_file(&cache_file);
+    let _ = std::fs::remove_file(cache_file.with_extension("dense"));
 
     assert!(cache_bytes < 10_000_000, "Compact binary cache too large: {} bytes", cache_bytes);
     assert!(load_ms < 2200.0, "Cached index reload too slow: {:.1}ms", load_ms);
@@ -1044,6 +1048,7 @@ fn sewer_bright_walls_real_screenshots_and_surface_sewer_roundtrip_stress() {
     let pack = parse_pack_from_dir(&pack_dir).expect("parse real pack");
     let cache_file = std::env::temp_dir().join("sp_sewer_roundtrip_test_v4.bin");
     let _ = std::fs::remove_file(&cache_file);
+    let _ = std::fs::remove_file(cache_file.with_extension("dense"));
     let index = MapFeatureIndex::load_or_build(&pack, &cache_file).expect("load vision index");
 
     let surface_gray = image::open(pack_dir.join("assets").join("map.webp"))
@@ -1299,4 +1304,5 @@ fn sewer_bright_walls_real_screenshots_and_surface_sewer_roundtrip_stress() {
     assert_eq!(final_payload.segments.last().unwrap().target_kind, "surface");
 
     let _ = std::fs::remove_file(&cache_file);
+    let _ = std::fs::remove_file(cache_file.with_extension("dense"));
 }

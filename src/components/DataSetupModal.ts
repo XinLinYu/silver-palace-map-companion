@@ -1,17 +1,38 @@
 import { open, save } from '@tauri-apps/plugin-dialog';
 import { iconHtml } from '../icons';
-import type { AppConfig, DownloadProgress, PackData, ProgressSummary } from '../types';
+import type {
+  AccentPreset,
+  AppConfig,
+  DownloadProgress,
+  PackData,
+  ProgressSummary,
+  ThemeMode,
+  UpdateStatusPayload,
+} from '../types';
 
 export interface DataSetupModalCallbacks {
   onClose: () => void;
   onDownloadOnlinePack: () => Promise<void>;
   onSelectLocalPackDir: (dirPath: string) => Promise<void>;
+  onCheckAppUpdate: () => Promise<void>;
+  onInstallAppUpdate: () => Promise<void>;
+  onChangeThemeMode: (mode: ThemeMode) => void;
+  onChangeAccentPreset: (preset: AccentPreset) => void;
   onSaveHotkeys: (hotkeyToggle: string, hotkeySync: string, alwaysOnTop: boolean) => Promise<void>;
   onExportProgressToFile: (filePath: string) => Promise<void>;
   onImportProgressFromFile: (filePath: string) => Promise<void>;
   onRestoreBackup: (index: number) => Promise<void>;
   onResetProgress: () => Promise<void>;
 }
+
+const ACCENT_PRESETS: Array<{ id: AccentPreset; label: string; swatch: string }> = [
+  { id: 'cobalt', label: '冷钴蓝', swatch: '#3b82f6' },
+  { id: 'silver-teal', label: '白银青', swatch: '#14b8a6' },
+  { id: 'amber', label: '琥珀金', swatch: '#c98a2c' },
+  { id: 'emerald', label: '翡翠绿', swatch: '#10a37f' },
+  { id: 'violet', label: '暮光紫', swatch: '#7c6df0' },
+  { id: 'rose', label: '绯樱红', swatch: '#d95872' },
+];
 
 export class DataSetupModal {
   private el: HTMLElement;
@@ -25,6 +46,34 @@ export class DataSetupModal {
     this.callbacks = callbacks;
   }
 
+  /** Updates map-pack download progress bar in place without rebuilding the modal DOM. */
+  public updatePackProgressInPlace(progress: DownloadProgress | null): boolean {
+    if (!this.wasOpen || this.el.hidden || !progress) return false;
+    const textEl = this.el.querySelector<HTMLElement>('#packDlStageText');
+    const pctEl = this.el.querySelector<HTMLElement>('#packDlPctText');
+    const fillEl = this.el.querySelector<HTMLElement>('#packDlProgressFill');
+    if (!textEl || !pctEl || !fillEl) return false;
+    const pct = progress.total > 0 ? Math.round((progress.current / progress.total) * 100) : 0;
+    textEl.textContent = `${progress.stage} · ${progress.file}`;
+    pctEl.textContent = `${pct}%`;
+    fillEl.style.width = `${pct}%`;
+    return true;
+  }
+
+  /** Updates app-update download progress bar in place without rebuilding the modal DOM. */
+  public updateAppDownloadInPlace(status: UpdateStatusPayload): boolean {
+    if (!this.wasOpen || this.el.hidden || status.state !== 'downloading') return false;
+    const metaEl = this.el.querySelector<HTMLElement>('#appUpdDlText');
+    const pctEl = this.el.querySelector<HTMLElement>('#appUpdDlPct');
+    const fillEl = this.el.querySelector<HTMLElement>('#appUpdDlFill');
+    if (!metaEl || !pctEl || !fillEl) return false;
+    const ver = status.latestVersion ? `v${status.latestVersion.replace(/^v/i, '')}` : '新版本';
+    metaEl.textContent = `正在后台下载 ${ver}...`;
+    pctEl.textContent = `${status.progressPct}%`;
+    fillEl.style.width = `${status.progressPct}%`;
+    return true;
+  }
+
   public render(opts: {
     visible: boolean;
     config: AppConfig;
@@ -32,6 +81,7 @@ export class DataSetupModal {
     progress: ProgressSummary;
     downloading: boolean;
     downloadProgress: DownloadProgress | null;
+    updateStatus: UpdateStatusPayload;
     errorMessage: string | null;
     hotkeyWarning: string | null;
     instant?: boolean;
@@ -43,6 +93,7 @@ export class DataSetupModal {
       progress,
       downloading,
       downloadProgress,
+      updateStatus,
       errorMessage,
       hotkeyWarning,
       instant = false,
@@ -77,6 +128,39 @@ export class DataSetupModal {
     }
     const justOpened = !this.wasOpen || this.el.hidden;
     const savedScrollTop = justOpened ? 0 : (this.el.querySelector('.modal-card')?.scrollTop ?? 0);
+
+    // Preserve unsaved hotkey/alwaysOnTop drafts & focus if a background update/theme event re-renders the open modal
+    let draftToggle = config.hotkeyToggle;
+    let draftSync = config.hotkeySync;
+    let draftAot = config.alwaysOnTop;
+    let focusedInputId: string | null = null;
+    let focusedSelStart: number | null = null;
+    let focusedSelEnd: number | null = null;
+    if (!justOpened) {
+      const prevToggle = this.el.querySelector<HTMLInputElement>('#inpHotkeyToggle');
+      const prevSync = this.el.querySelector<HTMLInputElement>('#inpHotkeySync');
+      const prevAot = this.el.querySelector<HTMLInputElement>('#chkAlwaysOnTop');
+      if (prevToggle) {
+        draftToggle = prevToggle.value;
+        if (document.activeElement === prevToggle) {
+          focusedInputId = 'inpHotkeyToggle';
+          focusedSelStart = prevToggle.selectionStart;
+          focusedSelEnd = prevToggle.selectionEnd;
+        }
+      }
+      if (prevSync) {
+        draftSync = prevSync.value;
+        if (document.activeElement === prevSync) {
+          focusedInputId = 'inpHotkeySync';
+          focusedSelStart = prevSync.selectionStart;
+          focusedSelEnd = prevSync.selectionEnd;
+        }
+      }
+      if (prevAot) {
+        draftAot = prevAot.checked;
+      }
+    }
+
     this.wasOpen = true;
     this.el.hidden = false;
 
@@ -90,10 +174,10 @@ export class DataSetupModal {
         ? `
         <div class="dl-progress-wrap">
           <div class="dl-progress-meta">
-            <span>${escapeHtml(downloadProgress?.stage ?? '正在更新数据...')} · ${escapeHtml(downloadProgress?.file ?? '')}</span>
-            <span>${pct}%</span>
+            <span id="packDlStageText">${escapeHtml(downloadProgress?.stage ?? '正在同步...')} · ${escapeHtml(downloadProgress?.file ?? '')}</span>
+            <span id="packDlPctText">${pct}%</span>
           </div>
-          <div class="progress-track"><div class="progress-fill" style="width:${pct}%"></div></div>
+          <div class="progress-track"><div class="progress-fill" id="packDlProgressFill" style="width:${pct}%"></div></div>
         </div>
       `
         : '';
@@ -115,22 +199,63 @@ export class DataSetupModal {
               return `
                 <div class="history-item">
                   <span>${escapeHtml(reasonLabel(h.reason))} · ${dt} · 已收集 ${h.count} 项</span>
-                  <button type="button" class="tb-btn" data-restore-idx="${h.index}">恢复备份</button>
+                  <button type="button" class="tb-btn" data-restore-idx="${h.index}">恢复</button>
                 </div>
               `;
             })
             .join('')}</div>`
-        : '<div class="modal-desc compact">导入、重置或批量标完前会自动留存最近 5 份进度备份。</div>';
+        : '<div class="modal-desc compact">导入、重置或批量标记前，自动保留最近 5 份备份。</div>';
 
     const hkWarnHtml = hotkeyWarning
       ? `<div class="modal-alert warn">${escapeHtml(hotkeyWarning)}</div>`
       : '';
 
+    const curVer = `v${updateStatus.currentVersion.replace(/^v/i, '')}`;
+    const latestVer = updateStatus.latestVersion
+      ? `v${updateStatus.latestVersion.replace(/^v/i, '')}`
+      : '';
+    const updBusy = updateStatus.state === 'checking' || updateStatus.state === 'downloading';
+    let updSubText = `当前版本 ${curVer} · 支持大陆直连检测与后台静默更新`;
+    if (updateStatus.state === 'checking') {
+      updSubText = `当前版本 ${curVer} · 正在检测新版本...`;
+    } else if (updateStatus.state === 'upToDate') {
+      updSubText = `当前版本 ${curVer} · 已是最新版本`;
+    } else if (updateStatus.state === 'downloading') {
+      updSubText = `发现新版本 ${latestVer}，正在后台静默下载...`;
+    } else if (updateStatus.state === 'ready') {
+      updSubText = `新版本 ${latestVer} 已下载就绪，重启即可完成更新`;
+    } else if (updateStatus.state === 'error') {
+      updSubText = `当前版本 ${curVer} · ${updateStatus.error ?? '检测失败，请稍后重试'}`;
+    }
+
+    const updDlBarHtml =
+      updateStatus.state === 'downloading'
+        ? `
+        <div class="dl-progress-wrap">
+          <div class="dl-progress-meta">
+            <span id="appUpdDlText">正在后台下载 ${escapeHtml(latestVer)}...</span>
+            <span id="appUpdDlPct">${updateStatus.progressPct}%</span>
+          </div>
+          <div class="progress-track"><div class="progress-fill" id="appUpdDlFill" style="width:${updateStatus.progressPct}%"></div></div>
+        </div>
+      `
+        : '';
+
+    const accentSwatchesHtml = ACCENT_PRESETS.map((p) => {
+      const active = config.accentPreset === p.id;
+      return `
+        <button type="button" class="accent-swatch-btn ${active ? 'active' : ''}" data-accent-preset="${p.id}" title="${p.label}">
+          <span class="accent-dot" style="background:${p.swatch}"></span>
+          <span>${p.label}</span>
+        </button>
+      `;
+    }).join('');
+
     this.el.innerHTML = `
       <div class="modal-backdrop ${justOpened ? 'is-open' : ''}" id="modalBackdrop">
         <div class="modal-card">
           <div class="modal-header">
-            <div class="modal-title">${pack ? '地图数据与偏好设置' : '欢迎使用《白银之城 · 寻迹图鉴》'}</div>
+            <div class="modal-title">${pack ? '设置' : '欢迎使用《白银之城 · 寻迹图鉴》'}</div>
             ${
               pack
                 ? `<button type="button" class="tb-btn icon-only" id="btnCloseModal">${iconHtml('x', 16)}</button>`
@@ -139,22 +264,22 @@ export class DataSetupModal {
           </div>
 
           <div class="modal-section">
-            <div class="modal-section-title">地图数据包（支持国内直连更新）</div>
+            <div class="modal-section-title">地图数据</div>
             <div class="modal-desc">
               ${
                 pack
-                  ? `已就绪：共 <b>${pack.totalMarkers}</b> 处收集物，覆盖 ${pack.regions.length} 个地面城区与 ${pack.indoor.scenes.length} 处地下区域。内置多条国内高速镜像，无需科学上网即可更新点位与按需加载实机截图。`
-                  : '点击下方按钮即可通过国内高速线路一键下载《白银之城》全收集底图与点位（约 7 MB），也可直接加载本地解压的 Gucia Library 数据文件夹。'
+                  ? `已载入 <b>${pack.totalMarkers}</b> 处点位（${pack.regions.length} 城区 · ${pack.indoor.scenes.length} 处地下），支持国内直连更新。`
+                  : '一键直连下载全收集底图与点位（约 7 MB），或选用本地数据目录。'
               }
             </div>
             <div class="modal-actions">
               <button type="button" class="tb-btn primary" id="btnDownloadOnline" ${downloading ? 'disabled' : ''}>
                 ${iconHtml('download', 15)}
-                <span>${downloading ? '正在高速同步...' : pack ? '直连更新地图缓存' : '一键下载地图数据'}</span>
+                <span>${downloading ? '正在同步...' : pack ? '更新地图数据' : '下载地图数据'}</span>
               </button>
               <button type="button" class="tb-btn" id="btnPickLocalDir" ${downloading ? 'disabled' : ''}>
                 ${iconHtml('folderOpen', 15)}
-                <span>选择本地数据文件夹</span>
+                <span>选择本地目录</span>
               </button>
             </div>
             ${dlProgressHtml}
@@ -162,35 +287,69 @@ export class DataSetupModal {
           </div>
 
           <div class="modal-section">
-            <div class="modal-section-title">快捷键与置顶设置</div>
+            <div class="modal-section-title">外观与配色</div>
+            <div class="appearance-row">
+              <span class="appearance-label">主题模式</span>
+              <div class="theme-seg">
+                <button type="button" class="dp-seg-btn ${config.themeMode === 'dark' ? 'active' : ''}" data-theme-mode="dark">
+                  ${iconHtml('moon', 13)}<span>暗色</span>
+                </button>
+                <button type="button" class="dp-seg-btn ${config.themeMode === 'light' ? 'active' : ''}" data-theme-mode="light">
+                  ${iconHtml('sun', 13)}<span>亮色</span>
+                </button>
+              </div>
+            </div>
+            <div class="appearance-block">
+              <span class="appearance-label">界面强调色</span>
+              <div class="accent-grid">${accentSwatchesHtml}</div>
+            </div>
+          </div>
+
+          <div class="modal-section">
+            <div class="modal-section-title">软件更新</div>
+            <div class="update-setting-row">
+              <span class="modal-desc compact-inline ${updateStatus.state === 'error' ? 'is-error-text' : ''}">${escapeHtml(updSubText)}</span>
+              <div class="update-setting-actions">
+                ${
+                  updateStatus.state === 'ready'
+                    ? `<button type="button" class="tb-btn primary" id="btnInstallAppUpdate">${iconHtml('arrowDownToLine', 15)}<span>立即重启更新</span></button>`
+                    : `<button type="button" class="tb-btn" id="btnCheckAppUpdate" ${updBusy ? 'disabled' : ''}>${iconHtml('refreshCw', 14)}<span>${updateStatus.state === 'checking' ? '检测中...' : updateStatus.state === 'downloading' ? '下载中...' : '检查更新'}</span></button>`
+                }
+              </div>
+            </div>
+            ${updDlBarHtml}
+          </div>
+
+          <div class="modal-section">
+            <div class="modal-section-title">快捷键与置顶</div>
             ${hkWarnHtml}
             <div class="hotkey-grid">
               <div class="hotkey-field">
-                <label>呼出 / 收起地图快捷键</label>
-                <input class="tb-input" id="inpHotkeyToggle" value="${escapeHtml(config.hotkeyToggle)}" placeholder="例如 Alt+M" />
+                <label>呼出 / 收起地图</label>
+                <input class="tb-input" id="inpHotkeyToggle" value="${escapeHtml(draftToggle)}" placeholder="Alt+M" />
               </div>
               <div class="hotkey-field">
-                <label>快速对齐游戏大地图快捷键</label>
-                <input class="tb-input" id="inpHotkeySync" value="${escapeHtml(config.hotkeySync)}" placeholder="例如 Alt+S" />
+                <label>对齐游戏大地图</label>
+                <input class="tb-input" id="inpHotkeySync" value="${escapeHtml(draftSync)}" placeholder="Alt+S" />
               </div>
             </div>
             <div class="modal-row-between">
               <label class="modal-check">
-                <input type="checkbox" class="sp-switch" id="chkAlwaysOnTop" ${config.alwaysOnTop ? 'checked' : ''} />
-                <span>置顶于游戏画面上方（推荐游戏使用无边框窗口化）</span>
+                <input type="checkbox" class="sp-switch" id="chkAlwaysOnTop" ${draftAot ? 'checked' : ''} />
+                <span>置顶于游戏上方（需无边框或窗口化）</span>
               </label>
               <button type="button" class="tb-btn primary" id="btnSaveHotkeys">保存设置</button>
             </div>
           </div>
 
           <div class="modal-section">
-            <div class="modal-section-title">收集进度存档与备份（与 Gucia Library 互通）</div>
+            <div class="modal-section-title">进度存档（与 Gucia Library 互通）</div>
             <div class="modal-actions">
               <button type="button" class="tb-btn" id="btnExportJson">${iconHtml('download', 15)}<span>导出进度</span></button>
               <button type="button" class="tb-btn" id="btnImportJson">${iconHtml('upload', 15)}<span>导入进度</span></button>
               <button type="button" class="tb-btn danger-outline" id="btnResetProgress">
                 ${iconHtml('trash2', 15)}
-                <span>${this.confirmReset ? '再点一次确认清空' : '重置全部进度'}</span>
+                <span>${this.confirmReset ? '再点一次确认清空' : '重置进度'}</span>
               </button>
             </div>
             ${historyHtml}
@@ -198,12 +357,18 @@ export class DataSetupModal {
 
           <div class="modal-section last">
             <div class="modal-section-title with-icon">
-              ${iconHtml('shieldCheck', 16)}
-              <span>快捷操作与安全说明</span>
+              ${iconHtml('shieldCheck', 15)}
+              <span>快捷操作与说明</span>
+            </div>
+            <div class="shortcut-grid">
+              <div class="shortcut-item"><kbd>滚轮</kbd><span>定点缩放地图</span></div>
+              <div class="shortcut-item"><kbd>左键</kbd><span>看密码与实机截图</span></div>
+              <div class="shortcut-item"><kbd>右键</kbd><span>一秒标为已收集</span></div>
+              <div class="shortcut-item"><kbd>Shift + 拖拽</kbd><span>框选批量标完</span></div>
+              <div class="shortcut-item shortcut-wide"><kbd>小浮球</kbd><span>跑图自动穿透防误触，按 Alt 或出指针后可点</span></div>
             </div>
             <div class="attribution-box">
-              操作提示：滚轮定点缩放 · 左键查看密码与实机截图 · 右键标点秒标已收集 · Shift + 左键拖拽框选批量标完；收为小浮球时正常跑图自动鼠标穿透防误触，按住 Alt 或打开游戏菜单出现指针后即可点击浮球。<br/>
-              账号安全：本工具纯外部画面识别运行，不触碰游戏进程与内存。收集物点位、底图与图标源自开源社区项目 <b>Gucia Library (Hyperlayer)</b>，遵循 MulanPSL-1.0 开源许可并永久免费。
+              纯画面识别运行，不触碰游戏进程与内存。数据源自开源项目 <b>Gucia Library (Hyperlayer)</b>（MulanPSL-1.0），永久免费。
             </div>
           </div>
         </div>
@@ -235,6 +400,32 @@ export class DataSetupModal {
       if (typeof selected === 'string' && selected.length > 0) {
         await this.callbacks.onSelectLocalPackDir(selected);
       }
+    });
+
+    this.el.querySelectorAll<HTMLButtonElement>('[data-theme-mode]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const mode = btn.dataset.themeMode as ThemeMode | undefined;
+        if (mode && mode !== config.themeMode) {
+          this.callbacks.onChangeThemeMode(mode);
+        }
+      });
+    });
+
+    this.el.querySelectorAll<HTMLButtonElement>('[data-accent-preset]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const preset = btn.dataset.accentPreset as AccentPreset | undefined;
+        if (preset && preset !== config.accentPreset) {
+          this.callbacks.onChangeAccentPreset(preset);
+        }
+      });
+    });
+
+    this.el.querySelector('#btnCheckAppUpdate')?.addEventListener('click', () => {
+      void this.callbacks.onCheckAppUpdate();
+    });
+
+    this.el.querySelector('#btnInstallAppUpdate')?.addEventListener('click', () => {
+      void this.callbacks.onInstallAppUpdate();
     });
 
     this.el.querySelector('#btnSaveHotkeys')?.addEventListener('click', () => {
@@ -295,21 +486,34 @@ export class DataSetupModal {
       const cardEl = this.el.querySelector('.modal-card');
       if (cardEl) cardEl.scrollTop = savedScrollTop;
     }
+    if (focusedInputId) {
+      const nextInp = this.el.querySelector<HTMLInputElement>(`#${focusedInputId}`);
+      if (nextInp) {
+        nextInp.focus();
+        if (focusedSelStart !== null && focusedSelEnd !== null) {
+          try {
+            nextInp.setSelectionRange(focusedSelStart, focusedSelEnd);
+          } catch {
+            // ignore
+          }
+        }
+      }
+    }
   }
 }
 
 function reasonLabel(reason: string): string {
   switch (reason) {
     case 'import':
-      return '导入前自动备份';
+      return '导入前备份';
     case 'reset':
-      return '重置前自动备份';
+      return '重置前备份';
     case 'restore':
-      return '恢复前自动备份';
+      return '恢复前备份';
     case 'batch_region':
-      return '城区一键标完前备份';
+      return '城区标完前备份';
     case 'batch_box':
-      return '框选批量标完前备份';
+      return '框选标完前备份';
     default:
       return '历史备份';
   }

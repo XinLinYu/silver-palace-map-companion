@@ -9,6 +9,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
 const INDEX_MAGIC: &[u8; 8] = b"SPVSYNC4";
+const DENSE_CACHE_MAGIC: &[u8; 8] = b"SPDENSE1";
 const BRIEF_RADIUS: i32 = 14;
 const ORIENT_RADIUS: i32 = 11;
 const ANGLE_BINS: usize = 64;
@@ -92,7 +93,19 @@ pub enum HudGateReject {
     InvalidBounds,
     NoPlayerChevron,
     NoCircularBezel,
+    /// Player V-chevron confirmed and partial circular bezel present (e.g. dimly lit room or
+    /// bright background clipping one bezel arc): never treat as cutscene/menu!
+    RoomOrDimHudBezel,
     LowTextureOrOccluded,
+}
+
+impl HudGateReject {
+    /// Returns `true` when the top-left HUD still shows an active in-game minimap frame & chevron
+    /// (typical of unmapped rooms/shops/interiors), so we must NEVER emit an "unavailable" Toast.
+    #[inline]
+    pub fn indicates_in_room_hud(self) -> bool {
+        matches!(self, Self::LowTextureOrOccluded | Self::RoomOrDimHudBezel)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1637,6 +1650,234 @@ impl MapFeatureIndex {
         out
     }
 
+    fn encode_dense_sidecar(&self, surface_len: u64) -> Vec<u8> {
+        let mut out = Vec::with_capacity(20 * 1024 * 1024);
+        out.extend_from_slice(DENSE_CACHE_MAGIC);
+        let dir_bytes = self.pack_dir.as_bytes();
+        out.extend_from_slice(&(dir_bytes.len() as u32).to_le_bytes());
+        out.extend_from_slice(dir_bytes);
+        out.extend_from_slice(&surface_len.to_le_bytes());
+        out.extend_from_slice(&(self.targets.len() as u32).to_le_bytes());
+
+        let push_dense = |buf: &mut Vec<u8>, dm_opt: &Option<DensePyramidMap>| match dm_opt {
+            Some(dm) => {
+                buf.push(1);
+                buf.extend_from_slice(&dm.scale.to_le_bytes());
+                buf.extend_from_slice(&dm.w.to_le_bytes());
+                buf.extend_from_slice(&dm.h.to_le_bytes());
+                buf.push(if dm.has_mask { 1 } else { 0 });
+                if dm.has_mask {
+                    // Sparse void-RLE for indoor pyramids (~85% pixels are [0, 18] empty void)
+                    let len_pos = buf.len();
+                    buf.extend_from_slice(&0u32.to_le_bytes());
+                    let data_start = buf.len();
+                    let gl = &dm.gl;
+                    let mut i = 0usize;
+                    while i < gl.len() {
+                        if gl[i] == [0, 18] {
+                            let mut run = 1usize;
+                            while run < 128 && i + run < gl.len() && gl[i + run] == [0, 18] {
+                                run += 1;
+                            }
+                            buf.push(0x80 | ((run - 1) as u8));
+                            i += run;
+                        } else {
+                            let lit_start = i;
+                            let mut run = 1usize;
+                            while run < 128 && i + run < gl.len() && gl[i + run] != [0, 18] {
+                                run += 1;
+                            }
+                            buf.push((run - 1) as u8);
+                            for &[g, l] in &gl[lit_start..lit_start + run] {
+                                buf.push(g);
+                                buf.push(l);
+                            }
+                            i += run;
+                        }
+                    }
+                    let encoded_len = (buf.len() - data_start) as u32;
+                    buf[len_pos..len_pos + 4].copy_from_slice(&encoded_len.to_le_bytes());
+
+                    let packed_len = (dm.center_mask.len() + 7) / 8;
+                    buf.extend_from_slice(&(packed_len as u32).to_le_bytes());
+                    let m_start = buf.len();
+                    buf.resize(m_start + packed_len, 0u8);
+                    for (idx, &v) in dm.center_mask.iter().enumerate() {
+                        if v != 0 {
+                            buf[m_start + (idx >> 3)] |= 1u8 << (idx & 7);
+                        }
+                    }
+                } else {
+                    let gl_len = (dm.gl.len() * 2) as u32;
+                    buf.extend_from_slice(&gl_len.to_le_bytes());
+                    buf.reserve(dm.gl.len() * 2);
+                    for &[g, l] in &dm.gl {
+                        buf.push(g);
+                        buf.push(l);
+                    }
+                }
+            }
+            None => buf.push(0),
+        };
+
+        for t in &self.targets {
+            out.extend_from_slice(&t.file_len.to_le_bytes());
+            push_dense(&mut out, &t.coarse_dense);
+            push_dense(&mut out, &t.fine_dense);
+        }
+        out
+    }
+
+    fn try_load_dense_sidecar(&mut self, sidecar_path: &Path, expected_surface_len: u64) -> bool {
+        let Ok(raw) = fs::read(sidecar_path) else {
+            return false;
+        };
+        if raw.len() < DENSE_CACHE_MAGIC.len() || &raw[..DENSE_CACHE_MAGIC.len()] != DENSE_CACHE_MAGIC
+        {
+            return false;
+        }
+        let mut pos = DENSE_CACHE_MAGIC.len();
+        let take = |pos: &mut usize, n: usize| -> Option<&[u8]> {
+            let end = pos.checked_add(n)?;
+            if end > raw.len() {
+                return None;
+            }
+            let sl = &raw[*pos..end];
+            *pos = end;
+            Some(sl)
+        };
+        let read_u8 = |pos: &mut usize| -> Option<u8> { Some(take(pos, 1)?[0]) };
+        let read_u32 = |pos: &mut usize| -> Option<u32> {
+            let b = take(pos, 4)?;
+            Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        };
+        let read_u64 = |pos: &mut usize| -> Option<u64> {
+            let b = take(pos, 8)?;
+            Some(u64::from_le_bytes([
+                b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+            ]))
+        };
+        let read_f32 = |pos: &mut usize| -> Option<f32> {
+            let b = take(pos, 4)?;
+            Some(f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        };
+
+        let Some(dir_len) = read_u32(&mut pos) else {
+            return false;
+        };
+        let Some(dir_bytes) = take(&mut pos, dir_len as usize) else {
+            return false;
+        };
+        if dir_bytes != self.pack_dir.as_bytes() {
+            return false;
+        }
+        if read_u64(&mut pos) != Some(expected_surface_len) {
+            return false;
+        }
+        if read_u32(&mut pos) != Some(self.targets.len() as u32) {
+            return false;
+        }
+
+        let read_dense =
+            |pos: &mut usize, build_scan_coords: bool| -> Option<Option<DensePyramidMap>> {
+                match read_u8(pos)? {
+                    0 => Some(None),
+                    1 => {
+                        let scale = read_f32(pos)?;
+                        let w = read_u32(pos)?;
+                        let h = read_u32(pos)?;
+                        let has_mask = read_u8(pos)? != 0;
+                        let pix_cnt = (w as usize).checked_mul(h as usize)?;
+                        let (gl, center_mask) = if has_mask {
+                            let enc_len = read_u32(pos)? as usize;
+                            let enc = take(pos, enc_len)?;
+                            let mut gl = Vec::with_capacity(pix_cnt);
+                            let mut ep = 0usize;
+                            while ep < enc.len() {
+                                let tag = enc[ep];
+                                ep += 1;
+                                let cnt = ((tag & 0x7F) as usize) + 1;
+                                if (tag & 0x80) != 0 {
+                                    gl.resize(gl.len() + cnt, [0u8, 18u8]);
+                                } else {
+                                    let need = cnt * 2;
+                                    if ep + need > enc.len() {
+                                        return None;
+                                    }
+                                    for chunk in enc[ep..ep + need].chunks_exact(2) {
+                                        gl.push([chunk[0], chunk[1]]);
+                                    }
+                                    ep += need;
+                                }
+                            }
+                            if gl.len() != pix_cnt {
+                                return None;
+                            }
+                            let packed_len = read_u32(pos)? as usize;
+                            if packed_len != (pix_cnt + 7) / 8 {
+                                return None;
+                            }
+                            let packed = take(pos, packed_len)?;
+                            let mut mask = vec![0u8; pix_cnt];
+                            for i in 0..pix_cnt {
+                                if (packed[i >> 3] & (1u8 << (i & 7))) != 0 {
+                                    mask[i] = 255;
+                                }
+                            }
+                            (gl, mask)
+                        } else {
+                            let gl_byte_len = read_u32(pos)? as usize;
+                            if gl_byte_len != pix_cnt.checked_mul(2)? {
+                                return None;
+                            }
+                            let gl_raw = take(pos, gl_byte_len)?;
+                            let mut gl = Vec::with_capacity(pix_cnt);
+                            for chunk in gl_raw.chunks_exact(2) {
+                                gl.push([chunk[0], chunk[1]]);
+                            }
+                            (gl, Vec::new())
+                        };
+                        let mut dm = DensePyramidMap {
+                            scale,
+                            w,
+                            h,
+                            gl,
+                            center_mask,
+                            has_mask,
+                            scan_coords_step2: Vec::new(),
+                        };
+                        if build_scan_coords && scale < 0.45 {
+                            dm.rebuild_scan_coords();
+                        }
+                        Some(Some(dm))
+                    }
+                    _ => None,
+                }
+            };
+
+        let mut loaded: Vec<(Option<DensePyramidMap>, Option<DensePyramidMap>)> =
+            Vec::with_capacity(self.targets.len());
+        for t in &self.targets {
+            if read_u64(&mut pos) != Some(t.file_len) {
+                return false;
+            }
+            let (Some(c), Some(f)) = (read_dense(&mut pos, true), read_dense(&mut pos, false))
+            else {
+                return false;
+            };
+            if c.is_none() || f.is_none() {
+                return false;
+            }
+            loaded.push((c, f));
+        }
+
+        for (t, (c, f)) in self.targets.iter_mut().zip(loaded.into_iter()) {
+            t.coarse_dense = c;
+            t.fine_dense = f;
+        }
+        true
+    }
+
     fn decode_binary(raw: &[u8]) -> Option<Self> {
         if raw.len() < INDEX_MAGIC.len() || &raw[..INDEX_MAGIC.len()] != INDEX_MAGIC {
             return None;
@@ -1765,6 +2006,7 @@ impl MapFeatureIndex {
         let surface_len = fs::metadata(&surface_path)
             .map_err(|e| format!("无法读取底图元数据: {}", e))?
             .len();
+        let dense_sidecar = cache_file.with_extension("dense");
 
         if let Ok(raw) = fs::read(cache_file) {
             if let Some(mut cached) = Self::decode_binary(&raw) {
@@ -1774,7 +2016,14 @@ impl MapFeatureIndex {
                     .map(|t| t.file_len == surface_len && t.target_kind == "surface")
                     .unwrap_or(false);
                 if cached.pack_dir == pack.pack_dir && surface_ok {
-                    cached.populate_edge_maps(pack);
+                    if !cached.try_load_dense_sidecar(&dense_sidecar, surface_len) {
+                        cached.populate_edge_maps(pack);
+                        let dense_blob = cached.encode_dense_sidecar(surface_len);
+                        let dtmp = dense_sidecar.with_extension("dense.tmp");
+                        if fs::write(&dtmp, dense_blob).is_ok() {
+                            let _ = fs::rename(&dtmp, &dense_sidecar);
+                        }
+                    }
                     cached.populate_playable_bounds(pack);
                     return Ok(cached);
                 }
@@ -1880,6 +2129,11 @@ impl MapFeatureIndex {
         let tmp = cache_file.with_extension("tmp");
         if fs::write(&tmp, blob).is_ok() {
             let _ = fs::rename(&tmp, cache_file);
+        }
+        let dense_blob = index.encode_dense_sidecar(surface_len);
+        let dtmp = dense_sidecar.with_extension("dense.tmp");
+        if fs::write(&dtmp, dense_blob).is_ok() {
+            let _ = fs::rename(&dtmp, &dense_sidecar);
         }
 
         Ok(index)
@@ -4210,6 +4464,16 @@ pub fn extract_hud_minimap_patch(
         && (bezel_hit_ratio >= 0.55 || compass_contrast >= 22.0)
         && bezel_hit_ratio >= 0.38)
     {
+        // Stage A already verified the exact V-chevron template at the minimap center.
+        // If at least 2 bezel quadrants still show a circular rim (e.g. brightly lit room window
+        // or doorway washing out one bezel arc), report RoomOrDimHudBezel so the tracker never
+        // falsely treats a real in-game room as a cutscene/menu!
+        let quads_ok = (0..4)
+            .filter(|&q| quad_totals[q] > 0 && quad_hits[q] * 4 >= quad_totals[q])
+            .count();
+        if bezel_hit_ratio >= 0.24 && quads_ok >= 2 {
+            return Err(HudGateReject::RoomOrDimHudBezel);
+        }
         return Err(HudGateReject::NoCircularBezel);
     }
 

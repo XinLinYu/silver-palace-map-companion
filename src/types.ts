@@ -2,6 +2,10 @@ export type ElevationLevel = 'air' | 'high' | 'indoor' | 'ground' | 'low' | 'unk
 
 export type ElevationFilter = 'all' | 'elevated' | 'indoor' | 'ground' | 'low' | 'unknown';
 
+export type ThemeMode = 'dark' | 'light';
+
+export type AccentPreset = 'cobalt' | 'silver-teal' | 'amber' | 'emerald' | 'violet' | 'rose';
+
 export interface WindowRect {
   x: number;
   y: number;
@@ -27,6 +31,8 @@ export interface AppConfig {
   hiddenItemIds: string[];
   expandedBounds: WindowRect | null;
   pillPosition: [number, number] | null;
+  themeMode: ThemeMode;
+  accentPreset: AccentPreset;
 }
 
 export interface ConfigPatch {
@@ -46,6 +52,51 @@ export interface ConfigPatch {
   hiddenItemIds?: string[];
   expandedBounds?: WindowRect | null;
   pillPosition?: [number, number] | null;
+  themeMode?: ThemeMode;
+  accentPreset?: AccentPreset;
+}
+
+export type TrackingAvailabilityStatus = 'idle' | 'tracking' | 'in_room' | 'unavailable';
+
+export interface TrackingAvailabilityPayload {
+  status: TrackingAvailabilityStatus;
+  episodeId: number;
+}
+
+export type AppUpdateState =
+  | 'idle'
+  | 'checking'
+  | 'upToDate'
+  | 'downloading'
+  | 'ready'
+  | 'error';
+
+export interface UpdateStatusPayload {
+  state: AppUpdateState;
+  currentVersion: string;
+  latestVersion: string | null;
+  notes: string | null;
+  pubDate: string | null;
+  progressPct: number;
+  downloadedBytes: number;
+  totalBytes: number;
+  error: string | null;
+  stagedPath: string | null;
+  checkedAtMs: number | null;
+}
+
+export interface ExpandPreparePayload {
+  seq: number;
+  wasPill: boolean;
+  isMaximized: boolean;
+  centerOnPlayer: boolean;
+  playerPose: PlayerPosePayload;
+  trackingAvailability: TrackingAvailabilityPayload;
+}
+
+export interface ThemeChangedPayload {
+  themeMode: ThemeMode;
+  accentPreset: AccentPreset;
 }
 
 export interface TrailPoint {
@@ -79,6 +130,7 @@ export interface PlayerPosePayload {
 export interface PillWindowMetrics {
   logicalWidth: number;
   logicalHeight: number;
+  isVisible: boolean;
   hasLayered: boolean;
   hasTransparentFlag: boolean;
   hasNoactivate: boolean;
@@ -232,6 +284,8 @@ export interface AppBootstrapPayload {
   hotkeyWarning: string | null;
   selftestMode: boolean;
   playerPose: PlayerPosePayload;
+  trackingAvailability: TrackingAvailabilityPayload;
+  updateStatus: UpdateStatusPayload;
 }
 
 export type GameCategoryId =

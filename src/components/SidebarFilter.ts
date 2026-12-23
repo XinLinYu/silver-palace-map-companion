@@ -91,8 +91,8 @@ export class SidebarFilter {
     if (!pack) {
       this.scrollEl.innerHTML = `
         <div class="summary-card">
-          <div class="modal-section-title">还没有加载地图数据</div>
-          <div class="modal-desc">点击弹窗里的“一键下载地图数据”，国内直连几秒即可就绪。</div>
+          <div class="modal-section-title">暂未加载地图数据</div>
+          <div class="modal-desc">点击「下载地图数据」即可直连就绪。</div>
         </div>
       `;
       return;
@@ -274,8 +274,8 @@ export class SidebarFilter {
         const catIconUrl = CATEGORY_ICON_URLS[cat.id];
         const catSubText =
           cat.id === 'gather'
-            ? '可刷新材料 · 默认收起'
-            : `${activeItems.length} 类 · ${visibleCount === ids.length ? '全部显示' : visibleCount === 0 ? '已隐藏' : `已显 ${visibleCount} 类`}`;
+            ? '可刷新 · 默认收起'
+            : `${activeItems.length} 类 · ${visibleCount === ids.length ? '全显' : visibleCount === 0 ? '隐藏' : `显 ${visibleCount} 类`}`;
 
         const chipsHtml = activeItems
           .map((it) => {

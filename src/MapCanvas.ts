@@ -69,7 +69,6 @@ export class MapCanvas {
   private searchMatchIdSet: ReadonlySet<string> | null = null;
   private selectedId: string | null = null;
   private paused = false;
-  private trackPauseEvictTimer: number | null = null;
 
   private activeImgW = 6144;
   private activeImgH = 4096;
@@ -81,6 +80,7 @@ export class MapCanvas {
 
   // Player live tracking & trail state
   private playerPose: PlayerPosePayload | null = null;
+  private poseUnavailable = false;
   private showPlayerTrail = true;
   private trailWindowMinutes = 10;
   private followLocked = true;
@@ -89,6 +89,8 @@ export class MapCanvas {
   private lastNotifiedHasPose: boolean | null = null;
   private trackCanvasDirty = false;
   private lastTrackRenderMs = 0;
+  private trackBuckets: Array<Array<{ pts: Array<{ x: number; y: number }>; idx: number }>> =
+    Array.from({ length: 16 }, () => []);
 
   private visibleMarkersMap = new Map<string, { marker: MarkerRecord; latLng: L.LatLng }>();
 
@@ -177,17 +179,22 @@ export class MapCanvas {
     this.markerCanvas = new CanvasMarkerLayer(this.map, 'markerCanvasPane', {
       onSelectStack: (rep, siblings) => {
         this.selectedId = rep.id;
+        this.markerCanvas.setSelectedId(rep.id);
         this.callbacks.onSelectMarker(rep, siblings);
-        this.renderMarkers();
       },
       onQuickToggleCollected: (rep) => {
         this.callbacks.onQuickToggleCollected(rep);
       },
       onClearSelection: () => {
         if (this.selectedId) {
+          const prevCollected = this.hideCollected && this.collectedSet.has(this.selectedId);
           this.selectedId = null;
           this.callbacks.onSelectMarker(null, []);
-          this.renderMarkers();
+          if (prevCollected) {
+            this.renderMarkers();
+          } else {
+            this.markerCanvas.setSelectedId(null);
+          }
         }
       },
     });
@@ -217,7 +224,7 @@ export class MapCanvas {
   }
 
   private notifyFollowState(): void {
-    const hasPose = Boolean(this.playerPose?.matched);
+    const hasPose = Boolean(this.playerPose?.matched && !this.poseUnavailable);
     if (
       this.followLocked === this.lastNotifiedFollowLocked &&
       hasPose === this.lastNotifiedHasPose
@@ -227,6 +234,26 @@ export class MapCanvas {
     this.lastNotifiedFollowLocked = this.followLocked;
     this.lastNotifiedHasPose = hasPose;
     this.callbacks.onFollowLockChange(this.followLocked, hasPose);
+  }
+
+  public setPoseUnavailable(unavailable: boolean): void {
+    if (this.poseUnavailable === unavailable) return;
+    this.poseUnavailable = unavailable;
+    this.notifyFollowState();
+    this.scheduleTrackRedraw();
+  }
+
+  /** Fast O(1) marker selection update without re-clustering 1,629 markers. */
+  public setSelectedIdOnly(selectedId: string | null): void {
+    this.selectedId = selectedId;
+    this.markerCanvas.setSelectedId(selectedId);
+  }
+
+  /** Synchronously repaints both marker and track canvases (used during flicker-free expand handshake). */
+  public renderMarkersAndTrackSync(): void {
+    if (this.paused) return;
+    this.markerCanvas.renderNow();
+    this.renderPlayerTrackNow();
   }
 
   private unlockFollowByUser(): void {
@@ -262,21 +289,7 @@ export class MapCanvas {
         cancelAnimationFrame(this.trackRafId);
         this.trackRafId = null;
       }
-      if (this.trackPauseEvictTimer !== null) {
-        window.clearTimeout(this.trackPauseEvictTimer);
-      }
-      this.trackPauseEvictTimer = window.setTimeout(() => {
-        this.trackPauseEvictTimer = null;
-        if (!this.paused) return;
-        this.trackCanvas.width = 1;
-        this.trackCanvas.height = 1;
-        this.trackCanvasDirty = false;
-      }, 35_000);
     } else {
-      if (this.trackPauseEvictTimer !== null) {
-        window.clearTimeout(this.trackPauseEvictTimer);
-        this.trackPauseEvictTimer = null;
-      }
       this.scheduleTrackRedraw();
     }
   }
@@ -399,7 +412,7 @@ export class MapCanvas {
     }
     this.notifyFollowState();
 
-    if (pose.matched && pose.latLng && (forceCenter || this.followLocked)) {
+    if (pose.matched && pose.latLng && !this.poseUnavailable && (forceCenter || this.followLocked)) {
       this.centerOnPlayerNow(forceCenter || isFirstLock);
     } else {
       this.scheduleTrackRedraw();
@@ -408,7 +421,7 @@ export class MapCanvas {
 
   public centerOnPlayerNow(adjustZoom = true, smooth = false): boolean {
     const pose = this.playerPose;
-    if (!this.pack || !pose || !this.isPlayablePose(pose) || !pose.latLng) {
+    if (!this.pack || this.poseUnavailable || !pose || !this.isPlayablePose(pose) || !pose.latLng) {
       return false;
     }
 
@@ -1224,13 +1237,15 @@ export class MapCanvas {
 
     const pose = this.playerPose;
     const poseOnActiveView = Boolean(
-      pose &&
+      !this.poseUnavailable &&
+        pose &&
         pose.matched &&
         pose.latLng &&
         this.segmentMatchesActiveView(pose.targetKind, pose.sceneId, pose.floorId),
     );
     const hasActiveSegments = Boolean(
-      pose &&
+      !this.poseUnavailable &&
+        pose &&
         this.showPlayerTrail &&
         pose.segments.some((s) => this.segmentMatchesActiveView(s.targetKind, s.sceneId, s.floorId)),
     );
@@ -1303,10 +1318,12 @@ export class MapCanvas {
         (ay >= -cullMargin || by >= -cullMargin) &&
         (ay <= maxYBound || by <= maxYBound);
 
-      // 16 age buckets (0 = oldest, 15 = newest) collecting curve spans across all visible segments
+      // 16 age buckets (0 = oldest, 15 = newest) reused across frames to eliminate GC churn
       const BUCKETS = 16;
-      const bucketCurveIndices: Array<Array<{ pts: Array<{ x: number; y: number }>; idx: number }>> =
-        Array.from({ length: BUCKETS }, () => []);
+      const bucketCurveIndices = this.trackBuckets;
+      for (let b = 0; b < BUCKETS; b++) {
+        bucketCurveIndices[b].length = 0;
+      }
 
       // Pass 1: Single batched dark grounding outline for all visible segments
       ctx.strokeStyle = 'rgba(10, 14, 22, 0.72)';
@@ -1442,6 +1459,7 @@ export class MapCanvas {
 
     // 2. Draw live player compass cursor & directional FOV cone
     if (
+      !this.poseUnavailable &&
       pose.matched &&
       pose.latLng &&
       this.segmentMatchesActiveView(pose.targetKind, pose.sceneId, pose.floorId)

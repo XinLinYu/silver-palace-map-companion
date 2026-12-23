@@ -1,5 +1,7 @@
 use image::{Rgba, RgbaImage};
-use silver_palace_map_companion_lib::minimap_tracker::MinimapTrackerCore;
+use silver_palace_map_companion_lib::minimap_tracker::{
+    MinimapTrackerCore, TrackingAvailabilityTracker, NO_HUD_UNAVAILABLE_STREAK,
+};
 use silver_palace_map_companion_lib::pack_loader::{parse_pack_from_dir, sanitize_rel_path};
 use silver_palace_map_companion_lib::screen_capture::{compute_minimap_roi_spec, ScreenRect};
 use silver_palace_map_companion_lib::storage::{load_config, load_progress, AppConfig, ProgressStore};
@@ -775,4 +777,214 @@ fn trajectory_7200_point_stress_benchmark() {
     );
     assert!(total_pts <= 7200);
     assert!(total_pts >= 500);
+}
+
+#[test]
+fn room_never_triggers_unavailable_while_menus_and_cutscenes_do() {
+    let Some((pack_dir, cache_file)) = cached_pack_paths() else {
+        println!("Skipping room_never_triggers_unavailable_while_menus_and_cutscenes_do (no cached pack)");
+        return;
+    };
+    let pack = parse_pack_from_dir(&pack_dir).expect("parse cached pack");
+    let t0 = Instant::now();
+    let index = MapFeatureIndex::load_or_build(&pack, &cache_file).expect("load vision index");
+    let t_first = t0.elapsed().as_secs_f64() * 1000.0;
+    let t1 = Instant::now();
+    let _index2 = MapFeatureIndex::load_or_build(&pack, &cache_file).expect("reload dense-cached index");
+    let t_cached = t1.elapsed().as_secs_f64() * 1000.0;
+    println!(
+        "BENCH SPVSYNC5 dense-cached index reload: first={:.1}ms, warm_reload={:.1}ms",
+        t_first, t_cached
+    );
+
+    let surface_rgba = image::open(pack_dir.join("assets").join("map.webp"))
+        .expect("open map.webp")
+        .to_rgba8();
+    let r1080 = 76.79f32;
+    let mut av = TrackingAvailabilityTracker::new();
+
+    // Helper simulating one tracker tick on a minimap ROI crop + optional full-screen M-map check
+    let run_tick = |av: &mut TrackingAvailabilityTracker,
+                    crop: &RgbaImage,
+                    full_screen_opt: Option<&RgbaImage>| {
+        let h = crop.width() as f32 * 0.5;
+        match extract_hud_minimap_patch(crop, h, h, r1080) {
+            Ok(patch) => {
+                let _ = av.on_hud_present_transient();
+                let res = index.match_hud_minimap(&patch, None, false);
+                if res.matched {
+                    let _ = av.on_matched();
+                } else {
+                    let _ = av.on_in_room();
+                }
+            }
+            Err(rej) if rej.indicates_in_room_hud() => {
+                let _ = av.on_in_room();
+            }
+            Err(_) => {
+                if av.record_no_hud_frame() {
+                    let is_mmap = full_screen_opt
+                        .map(|fs| index.match_viewport_rgba(fs).matched)
+                        .unwrap_or(false);
+                    if is_mmap {
+                        let _ = av.on_matched();
+                    } else {
+                        let _ = av.confirm_unavailable();
+                    }
+                }
+            }
+        }
+    };
+
+    // 1. Start in overworld -> tracking
+    let overworld = render_hud_crop_from_real_map(&surface_rgba, false, 3400.0, 1600.0, 0.0, 90.0, r1080, 1.0);
+    run_tick(&mut av, &overworld, None);
+    assert_eq!(av.payload().status, "tracking");
+
+    // 2. Test 6 distinct indoor ROOM scenarios -> MUST NEVER trigger `unavailable`!
+    // (a) Dark-void unmapped shop/apartment room (real bezel + chevron, dark blank interior)
+    let void_map = RgbaImage::from_pixel(256, 256, Rgba([18, 19, 22, 255]));
+    let room_void = render_hud_crop_from_real_map(&void_map, false, 128.0, 128.0, 0.0, 45.0, r1080, 1.0);
+
+    // (b) Textured unmapped custom room floorplan (octagonal boutique interior with warm tiles
+    //     and circular rug NOT matching map.webp or any sewer chamber)
+    let mut custom_room_map = RgbaImage::from_pixel(256, 256, Rgba([22, 24, 28, 255]));
+    for y in 0..256u32 {
+        for x in 0..256u32 {
+            let dx = (x as f32 - 128.0).abs();
+            let dy = (y as f32 - 128.0).abs();
+            let oct = dx.max(dy).max((dx + dy) * 0.72);
+            if oct <= 76.0 {
+                let d_rug = ((x as f32 - 128.0).hypot(y as f32 - 128.0) - 34.0).abs();
+                let checker = ((x / 10 + y / 10) % 2) == 0;
+                let px = if oct >= 71.0 {
+                    [204, 194, 174, 255]
+                } else if d_rug <= 4.5 {
+                    [156, 98, 86, 255]
+                } else if checker {
+                    [92, 84, 72, 255]
+                } else {
+                    [68, 62, 54, 255]
+                };
+                custom_room_map.put_pixel(x, y, Rgba(px));
+            }
+        }
+    }
+    let room_custom_north = render_hud_crop_from_real_map(&custom_room_map, false, 128.0, 128.0, 0.0, 120.0, r1080, 1.0);
+    let room_custom_rot = render_hud_crop_from_real_map(&custom_room_map, false, 128.0, 128.0, 42.0, 120.0, r1080, 1.0);
+
+    // (c) Sunlit room where bright outdoor window washes out 1 quadrant of the bezel
+    let mut room_bright_quad = room_void.clone();
+    let half_u = room_bright_quad.width() / 2;
+    for y in 0..half_u {
+        for x in half_u..room_bright_quad.width() {
+            let d = (x as f32 - half_u as f32).hypot(y as f32 - half_u as f32);
+            if d > r1080 * 0.82 {
+                room_bright_quad.put_pixel(x, y, Rgba([170, 166, 152, 255]));
+            }
+        }
+    }
+
+    // (d) Room with bright NPC/doorway POI markers filling much of interior
+    let mut room_busy_poi = room_void.clone();
+    let cx_i = room_busy_poi.width() as i32 / 2;
+    let cy_i = room_busy_poi.height() as i32 / 2;
+    for &(ox, oy) in &[(-28i32, -24i32), (28, -22), (-26, 26), (26, 28), (0, -34)] {
+        for dy in -7..=7i32 {
+            for dx in -7..=7i32 {
+                let px = (cx_i + ox + dx) as u32;
+                let py = (cy_i + oy + dy) as u32;
+                room_busy_poi.put_pixel(px, py, Rgba([235, 236, 238, 255]));
+            }
+        }
+    }
+
+    for (name, crop) in [
+        ("room_dark_void", &room_void),
+        ("room_custom_floorplan_north", &room_custom_north),
+        ("room_custom_floorplan_rotated", &room_custom_rot),
+        ("room_bright_quadrant_bezel", &room_bright_quad),
+        ("room_dense_poi_icons", &room_busy_poi),
+    ] {
+        for tick in 0..10 {
+            run_tick(&mut av, crop, None);
+            assert!(
+                !av.is_unavailable(),
+                "CRITICAL REGRESSION: room '{}' falsely triggered unavailable Toast on tick {}! (state={:?})",
+                name,
+                tick,
+                av.payload()
+            );
+        }
+        assert_eq!(
+            av.payload().status,
+            "in_room",
+            "Room '{}' should settle cleanly in in_room state",
+            name
+        );
+    }
+
+    // 3. Test 5 real non-map cutscene/menu screens -> MUST trigger `unavailable` cleanly!
+    let side = 224u32;
+    let black_cutscene = RgbaImage::from_pixel(side, side, Rgba([8, 9, 12, 255]));
+    let white_transition = RgbaImage::from_pixel(side, side, Rgba([248, 246, 240, 255]));
+    let dimmed_pause_menu =
+        render_hud_crop_from_real_map(&surface_rgba, false, 3400.0, 1600.0, 0.0, 90.0, r1080, 0.52);
+    let mut dialogue_cutscene = RgbaImage::from_pixel(side, side, Rgba([18, 20, 26, 255]));
+    for y in 0..side {
+        for x in 0..side {
+            let d = (x as f32 - side as f32 * 0.5).hypot(y as f32 - side as f32 * 0.5);
+            if d < r1080 * 0.95 {
+                let tone = ((x * 3 + y * 5) % 120 + 60) as u8;
+                dialogue_cutscene.put_pixel(x, y, Rgba([tone, tone.saturating_sub(15), tone.saturating_sub(20), 255]));
+            }
+        }
+    }
+
+    for (name, crop) in [
+        ("black_cutscene", &black_cutscene),
+        ("white_transition", &white_transition),
+        ("dimmed_pause_menu", &dimmed_pause_menu),
+        ("dialogue_cutscene", &dialogue_cutscene),
+    ] {
+        // Start from overworld tracking
+        run_tick(&mut av, &overworld, None);
+        assert_eq!(av.payload().status, "tracking");
+
+        for _ in 0..NO_HUD_UNAVAILABLE_STREAK {
+            run_tick(&mut av, crop, None);
+        }
+        assert!(
+            av.is_unavailable(),
+            "Non-map screen '{}' MUST trigger unavailable Toast after {} frames!",
+            name,
+            NO_HUD_UNAVAILABLE_STREAK
+        );
+
+        // Returning to a room OR overworld MUST immediately clear unavailable Toast!
+        run_tick(&mut av, &room_void, None);
+        assert!(
+            !av.is_unavailable(),
+            "Entering room after '{}' must immediately clear unavailable Toast!",
+            name
+        );
+    }
+
+    // 4. Test in-game M big map -> must NOT trigger unavailable Toast!
+    run_tick(&mut av, &overworld, None);
+    let mut mmap_screen = RgbaImage::new(1280, 720);
+    for y in 0..720u32 {
+        for x in 0..1280u32 {
+            let p = surface_rgba.get_pixel(2200 + x, 1300 + y);
+            mmap_screen.put_pixel(x, y, *p);
+        }
+    }
+    for _ in 0..NO_HUD_UNAVAILABLE_STREAK {
+        run_tick(&mut av, &black_cutscene, Some(&mmap_screen));
+    }
+    assert!(
+        !av.is_unavailable(),
+        "In-game M big map must NOT trigger unavailable Toast!"
+    );
+    assert_eq!(av.payload().status, "tracking");
 }

@@ -38,7 +38,6 @@ type SpriteElevationBadge = 'none' | 'air' | 'high' | 'indoor' | 'low' | 'low_bl
 const GRID_CELL = 64;
 const MAX_CANVAS_DPR = 2.0;
 const MAX_SPRITE_CACHE_ENTRIES = 320;
-const PAUSE_VRAM_EVICT_MS = 35_000;
 const SPRITE_PAD = 16;
 
 /**
@@ -66,10 +65,12 @@ export class CanvasMarkerLayer {
   private grid = new Map<number, ScreenEntry[]>();
   private screenEntries: ScreenEntry[] = [];
   private gridDirty = true;
-  private pauseEvictTimer: number | null = null;
   private rafId: number | null = null;
   private lastRenderMs = 0;
   private suppressClickUntil = 0;
+  private cachedContainerRect: DOMRect | null = null;
+  private lastTooltipKey: string | null = null;
+  private lastTooltipText = '';
 
   constructor(map: L.Map, paneName: string, callbacks: CanvasMarkerCallbacks) {
     this.map = map;
@@ -109,6 +110,12 @@ export class CanvasMarkerLayer {
     this.spriteLoadPromise = this.preloadAllNativeIcons();
 
     this.map.on('move zoom viewreset resize', this.scheduleRedraw);
+    this.map.on('resize', () => {
+      this.cachedContainerRect = null;
+    });
+    window.addEventListener('resize', () => {
+      this.cachedContainerRect = null;
+    });
     this.bindPointerEvents();
   }
 
@@ -202,25 +209,21 @@ export class CanvasMarkerLayer {
         this.rafId = null;
       }
       this.hideTooltip();
-      // Keep hot baked sprites alive across quick Alt+M / pill peeks (< 35s) for 0ms reopen,
-      // then evict GPU backing stores on prolonged idle so VRAM returns to the 3D game.
-      if (this.pauseEvictTimer !== null) {
-        window.clearTimeout(this.pauseEvictTimer);
-      }
-      this.pauseEvictTimer = window.setTimeout(() => {
-        this.pauseEvictTimer = null;
-        if (!this.paused) return;
-        this.clearSpriteCache();
-        this.canvas.width = 1;
-        this.canvas.height = 1;
-      }, PAUSE_VRAM_EVICT_MS);
+      // Keep the lightweight (~2.5 MB) baked sprite atlas & canvas backing store warm across
+      // pill peeks so reopening via Alt+M renders full markers on frame 0 with zero blink/re-bake.
     } else {
-      if (this.pauseEvictTimer !== null) {
-        window.clearTimeout(this.pauseEvictTimer);
-        this.pauseEvictTimer = null;
-      }
+      this.cachedContainerRect = null;
       this.ensureNativeIconsHealthy();
       this.scheduleRedraw();
+    }
+  }
+
+  /** O(1) selection highlight update without re-filtering or re-clustering 1,629 markers. */
+  public setSelectedId(selectedId: string | null): void {
+    if (this.selectedId === selectedId) return;
+    this.selectedId = selectedId;
+    if (!this.paused) {
+      this.renderNow();
     }
   }
 
@@ -608,7 +611,10 @@ export class CanvasMarkerLayer {
 
   private hitTest(clientX: number, clientY: number): ScreenEntry | null {
     this.ensureHitGrid();
-    const rect = this.map.getContainer().getBoundingClientRect();
+    if (!this.cachedContainerRect) {
+      this.cachedContainerRect = this.map.getContainer().getBoundingClientRect();
+    }
+    const rect = this.cachedContainerRect;
     const x = clientX - rect.left;
     const y = clientY - rect.top;
     const gx = Math.floor(x / GRID_CELL);
@@ -664,11 +670,13 @@ export class CanvasMarkerLayer {
         this.hoverAnimStart = performance.now();
         container.style.cursor = hit ? 'pointer' : '';
         this.scheduleRedraw();
-      }
-      if (hit) {
+        if (hit) {
+          this.showTooltip(hit);
+        } else {
+          this.hideTooltip();
+        }
+      } else if (hit && this.tooltipEl.hidden) {
         this.showTooltip(hit);
-      } else {
-        this.hideTooltip();
       }
     });
 
@@ -724,7 +732,14 @@ export class CanvasMarkerLayer {
             rep.title ? `${rep.name} · ${rep.title}` : rep.name
           }（右键标已收集）`;
     const wasHidden = this.tooltipEl.hidden;
-    this.tooltipEl.textContent = text;
+    if (this.lastTooltipKey === entry.stack.key && this.lastTooltipText === text && !wasHidden) {
+      return;
+    }
+    this.lastTooltipKey = entry.stack.key;
+    this.lastTooltipText = text;
+    if (this.tooltipEl.textContent !== text) {
+      this.tooltipEl.textContent = text;
+    }
     this.tooltipEl.hidden = false;
 
     const mapSize = this.map.getSize();
@@ -749,12 +764,12 @@ export class CanvasMarkerLayer {
 
     if (wasHidden) {
       this.tooltipEl.classList.remove('is-visible');
-      void this.tooltipEl.offsetWidth;
       this.tooltipEl.classList.add('is-visible');
     }
   }
 
   private hideTooltip(): void {
+    this.lastTooltipKey = null;
     if (!this.tooltipEl.hidden) {
       this.tooltipEl.classList.remove('is-visible');
       this.tooltipEl.hidden = true;

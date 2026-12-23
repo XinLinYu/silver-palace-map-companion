@@ -1,4 +1,6 @@
 import {
+  AlertTriangle,
+  ArrowDownToLine,
   Check,
   ChevronDown,
   ChevronLeft,
@@ -15,8 +17,10 @@ import {
   MapPin,
   Minimize2,
   Minus,
+  Moon,
   Navigation,
   PanelLeft,
+  RefreshCw,
   RotateCcw,
   Route,
   ScanEye,
@@ -25,6 +29,7 @@ import {
   ShieldCheck,
   SlidersHorizontal,
   Square,
+  Sun,
   Trash2,
   Upload,
   X,
@@ -33,6 +38,8 @@ import {
 } from 'lucide';
 
 export const UI_ICONS = {
+  alertTriangle: AlertTriangle,
+  arrowDownToLine: ArrowDownToLine,
   check: Check,
   chevronDown: ChevronDown,
   chevronLeft: ChevronLeft,
@@ -49,8 +56,10 @@ export const UI_ICONS = {
   mapPin: MapPin,
   minimize2: Minimize2,
   minus: Minus,
+  moon: Moon,
   navigation: Navigation,
   panelLeft: PanelLeft,
+  refreshCw: RefreshCw,
   rotateCcw: RotateCcw,
   route: Route,
   scanEye: ScanEye,
@@ -59,6 +68,7 @@ export const UI_ICONS = {
   shieldCheck: ShieldCheck,
   sliders: SlidersHorizontal,
   square: Square,
+  sun: Sun,
   trash2: Trash2,
   upload: Upload,
   x: X,
@@ -75,16 +85,54 @@ export function iconHtml(name: UiIconName, size = 15): string {
   return el.outerHTML;
 }
 
-/** Minimalist flat geometric compass emblem SVG */
+/** Commercial-grade geometric compass emblem SVG (exact match with app icon.png / icon.ico & floating orb) */
 export function brandEmblemSvg(size = 24): string {
   return `<svg xmlns="http://www.w3.org/2000/svg" width="${size}" height="${size}" viewBox="0 0 64 64" fill="none" class="brand-emblem-svg">
-    <circle cx="32" cy="32" r="29" fill="#1b2130" stroke="rgba(241,245,249,0.18)" stroke-width="2"/>
-    <circle cx="32" cy="32" r="21" stroke="rgba(148,163,184,0.22)" stroke-width="1.2"/>
-    <path d="M32 13L37.5 32L32 51L26.5 32Z" fill="#3b82f6"/>
-    <path d="M32 13L37.5 32L32 32Z" fill="#93c5fd"/>
-    <path d="M15 32L32 27.5L49 32L32 36.5Z" fill="#e2e8f0" fill-opacity="0.22"/>
-    <circle cx="32" cy="32" r="4.2" fill="#141821" stroke="#f8fafc" stroke-width="1.6"/>
-    <circle cx="32" cy="32" r="1.8" fill="#2dd4bf"/>
+    <defs>
+      <radialGradient id="spEmblemDial" cx="22" cy="18" r="46" gradientUnits="userSpaceOnUse">
+        <stop offset="0%" stop-color="#2a3650"/>
+        <stop offset="50%" stop-color="#171f31"/>
+        <stop offset="100%" stop-color="#0d121d"/>
+      </radialGradient>
+      <linearGradient id="spEmblemRim" x1="10" y1="8" x2="54" y2="56" gradientUnits="userSpaceOnUse">
+        <stop offset="0%" stop-color="#e2e8f0" stop-opacity="0.52"/>
+        <stop offset="46%" stop-color="#94a3b8" stop-opacity="0.22"/>
+        <stop offset="100%" stop-color="#64748b" stop-opacity="0.40"/>
+      </linearGradient>
+      <linearGradient id="spEmblemNorthLit" x1="32" y1="12" x2="38" y2="32" gradientUnits="userSpaceOnUse">
+        <stop offset="0%" stop-color="#dbeafe"/>
+        <stop offset="45%" stop-color="#93c5fd"/>
+        <stop offset="100%" stop-color="#60a5fa"/>
+      </linearGradient>
+      <linearGradient id="spEmblemNorthShade" x1="26" y1="12" x2="32" y2="32" gradientUnits="userSpaceOnUse">
+        <stop offset="0%" stop-color="#60a5fa"/>
+        <stop offset="100%" stop-color="#2563eb"/>
+      </linearGradient>
+      <linearGradient id="spEmblemSouthLit" x1="32" y1="32" x2="37.5" y2="52" gradientUnits="userSpaceOnUse">
+        <stop offset="0%" stop-color="#3b82f6"/>
+        <stop offset="100%" stop-color="#1d4ed8"/>
+      </linearGradient>
+      <linearGradient id="spEmblemSouthShade" x1="26.5" y1="32" x2="32" y2="52" gradientUnits="userSpaceOnUse">
+        <stop offset="0%" stop-color="#1e40af"/>
+        <stop offset="100%" stop-color="#172554"/>
+      </linearGradient>
+    </defs>
+    <circle cx="32" cy="32" r="29.6" fill="url(#spEmblemDial)" stroke="url(#spEmblemRim)" stroke-width="1.5"/>
+    <circle cx="32" cy="32" r="22.4" stroke="#94a3b8" stroke-opacity="0.20" stroke-width="1.05"/>
+    <path d="M32 5.4V8.5" stroke="#93c5fd" stroke-width="1.8" stroke-linecap="round"/>
+    <path d="M32 55.5V58.6M5.4 32H8.5M55.5 32H58.6" stroke="#cbd5e1" stroke-opacity="0.42" stroke-width="1.4" stroke-linecap="round"/>
+    <path d="M14.4 14.4L16.3 16.3M49.6 14.4L47.7 16.3M14.4 49.6L16.3 47.7M49.6 49.6L47.7 47.7" stroke="#94a3b8" stroke-opacity="0.26" stroke-width="1.1" stroke-linecap="round"/>
+    <path d="M14.2 32L32 27.6L49.8 32H14.2Z" fill="#cbd5e1" fill-opacity="0.34"/>
+    <path d="M14.2 32H49.8L32 36.4L14.2 32Z" fill="#64748b" fill-opacity="0.34"/>
+    <path d="M32 13.4L38.1 32.8L32 52.8L25.9 32.8Z" fill="#050811" fill-opacity="0.40"/>
+    <path d="M32 12.2L37.5 32H32V12.2Z" fill="url(#spEmblemNorthLit)"/>
+    <path d="M32 12.2V32H26.5L32 12.2Z" fill="url(#spEmblemNorthShade)"/>
+    <path d="M32 32H37.5L32 51.8V32Z" fill="url(#spEmblemSouthLit)"/>
+    <path d="M26.5 32H32V51.8L26.5 32Z" fill="url(#spEmblemSouthShade)"/>
+    <circle cx="32" cy="32" r="5.4" fill="#0e1420"/>
+    <circle cx="32" cy="32" r="4.3" fill="#131b29" stroke="#f8fafc" stroke-width="1.25"/>
+    <circle cx="32" cy="32" r="2.2" fill="#2dd4bf"/>
+    <circle cx="31.25" cy="31.25" r="0.75" fill="#ccfbf1"/>
   </svg>`;
 }
 

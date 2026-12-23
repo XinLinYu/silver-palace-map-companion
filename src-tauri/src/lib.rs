@@ -3,17 +3,22 @@ pub mod minimap_tracker;
 pub mod pack_loader;
 pub mod screen_capture;
 pub mod storage;
+pub mod updater;
 pub mod vision_sync;
 
 use hotkey_win32::{HotkeyAction, HotkeyController, HotkeyStatus};
-use minimap_tracker::{now_epoch_ms, MinimapTrackerCore, PlayerPosePayload};
+use minimap_tracker::{
+    now_epoch_ms, MinimapTrackerCore, PlayerPosePayload, TrackingAvailabilityPayload,
+    TrackingAvailabilityTracker,
+};
 use pack_loader::{
     download_core_pack, parse_pack_from_dir, resolve_or_fetch_pack_asset,
     try_resolve_local_pack_asset, PackData,
 };
 use screen_capture::{
-    capture_rect_rgba, compute_minimap_roi_spec, detect_game_client_or_desktop_rect,
-    detect_unoccluded_game_minimap, find_game_window_hwnd, MinimapCaptureGate, ScreenRect,
+    capture_rect_rgba, capture_rect_rgba_reuse, compute_minimap_roi_spec,
+    detect_game_client_or_desktop_rect, detect_unoccluded_game_minimap, find_game_window_hwnd,
+    MinimapCaptureGate, ScreenRect,
 };
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -26,18 +31,52 @@ use storage::{
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
+use updater::{
+    cleanup_previous_update_artifacts, download_and_verify_update, fetch_latest_manifest,
+    is_newer_version, launch_staged_update_installer, UpdateStatusPayload, CURRENT_APP_VERSION,
+};
 use vision_sync::{extract_hud_minimap_patch, MapFeatureIndex, ViewportMatchResult};
+
+#[derive(Debug, Clone)]
+pub struct PackRouteSnapshot {
+    pub active_dir: PathBuf,
+    pub cache_dir: PathBuf,
+    pub allow_cdn: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExpandPreparePayload {
+    pub seq: u64,
+    pub was_pill: bool,
+    pub is_maximized: bool,
+    pub center_on_player: bool,
+    pub player_pose: PlayerPosePayload,
+    pub tracking_availability: TrackingAvailabilityPayload,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThemeChangedPayload {
+    pub theme_mode: String,
+    pub accent_preset: String,
+}
 
 pub struct AppState {
     pub data_dir: PathBuf,
     pub cache_dir: PathBuf,
     pub config: Mutex<AppConfig>,
+    pub pack_route: Mutex<PackRouteSnapshot>,
     pub progress: Mutex<ProgressStore>,
     pub pack: Mutex<Option<PackData>>,
     pub vision_index: Mutex<Option<Arc<MapFeatureIndex>>>,
     pub tracker: Mutex<MinimapTrackerCore>,
+    pub availability: Mutex<TrackingAvailabilityTracker>,
+    pub update_status: Mutex<UpdateStatusPayload>,
+    pub update_busy: AtomicBool,
     pub last_game_client_rect: Mutex<Option<ScreenRect>>,
     pub last_external_hwnd: AtomicIsize,
+    pub last_fg_checked_hwnd: AtomicIsize,
     pub main_hwnd: AtomicIsize,
     pub mini_pill_mode: Mutex<bool>,
     pub pill_preferred: AtomicBool,
@@ -45,6 +84,8 @@ pub struct AppState {
     pub last_pill_pos_save_ms: AtomicU64,
     pub minimized_by_anim: AtomicBool,
     pub transition_busy: AtomicBool,
+    pub expand_seq: AtomicU64,
+    pub pending_expand_ack: Mutex<Option<(u64, tokio::sync::oneshot::Sender<()>)>>,
     pub hotkeys: Mutex<Option<HotkeyController>>,
     pub hotkey_status: Mutex<HotkeyStatus>,
     pub tray_items: Mutex<Option<(MenuItem<tauri::Wry>, MenuItem<tauri::Wry>)>>,
@@ -64,6 +105,7 @@ pub struct WindowAnimEvent {
 pub struct PillWindowMetrics {
     pub logical_width: f64,
     pub logical_height: f64,
+    pub is_visible: bool,
     pub has_layered: bool,
     pub has_transparent_flag: bool,
     pub has_noactivate: bool,
@@ -213,7 +255,62 @@ pub struct AppBootstrapPayload {
     pub hotkey_warning: Option<String>,
     pub selftest_mode: bool,
     pub player_pose: PlayerPosePayload,
+    pub tracking_availability: TrackingAvailabilityPayload,
+    pub update_status: UpdateStatusPayload,
 }
+
+fn resolve_pack_route_snapshot(cfg: &AppConfig, cache_dir: &Path) -> PackRouteSnapshot {
+    let active_dir = cfg
+        .active_pack_dir
+        .as_deref()
+        .map(PathBuf::from)
+        .filter(|p| p.join("data.js").is_file())
+        .or_else(bundled_pack_dir)
+        .unwrap_or_else(|| cache_dir.to_path_buf());
+    PackRouteSnapshot {
+        active_dir,
+        cache_dir: cache_dir.to_path_buf(),
+        allow_cdn: cfg.online_cache_mode,
+    }
+}
+
+fn refresh_pack_route(state: &AppState, cfg: &AppConfig) {
+    let snap = resolve_pack_route_snapshot(cfg, &state.cache_dir);
+    if let Ok(mut guard) = state.pack_route.lock() {
+        *guard = snap;
+    }
+}
+
+fn theme_window_bg_color(theme_mode: &str) -> tauri::window::Color {
+    if theme_mode == "light" {
+        tauri::window::Color(248, 250, 252, 255)
+    } else {
+        tauri::window::Color(14, 16, 21, 255)
+    }
+}
+
+#[cfg(windows)]
+fn set_window_cloaked(window: &tauri::WebviewWindow, cloaked: bool) {
+    use std::ffi::c_void;
+    use windows_sys::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_CLOAK};
+
+    let Ok(hwnd) = window.hwnd() else {
+        return;
+    };
+    let raw_hwnd = hwnd.0 as windows_sys::Win32::Foundation::HWND;
+    let val: i32 = if cloaked { 1 } else { 0 };
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            raw_hwnd,
+            DWMWA_CLOAK as u32,
+            &val as *const i32 as *const c_void,
+            std::mem::size_of::<i32>() as u32,
+        );
+    }
+}
+
+#[cfg(not(windows))]
+fn set_window_cloaked(_window: &tauri::WebviewWindow, _cloaked: bool) {}
 
 fn feature_index_cache_path(data_dir: &Path) -> PathBuf {
     data_dir.join("feature_index_v3.bin")
@@ -978,6 +1075,10 @@ fn record_current_external_foreground(state: &AppState) {
 
     let fg = unsafe { GetForegroundWindow() };
     let raw = fg as isize;
+    if raw == 0 || raw == state.last_fg_checked_hwnd.load(Ordering::Relaxed) {
+        return;
+    }
+    state.last_fg_checked_hwnd.store(raw, Ordering::Relaxed);
     if is_eligible_restore_target(raw, std::process::id()) {
         state.last_external_hwnd.store(raw, Ordering::SeqCst);
     }
@@ -1534,7 +1635,7 @@ fn start_pill_clickthrough_guard(app: AppHandle) {
             let is_pill = state.mini_pill_mode.lock().map(|g| *g).unwrap_or(false);
             if !is_pill {
                 watchdog_ticks = 0;
-                tokio::time::sleep(std::time::Duration::from_millis(220)).await;
+                tokio::time::sleep(std::time::Duration::from_millis(400)).await;
                 continue;
             }
 
@@ -1616,12 +1717,21 @@ fn start_pill_clickthrough_guard(app: AppHandle) {
     });
 }
 
+fn emit_availability_if_changed(
+    app: &AppHandle,
+    change: Option<TrackingAvailabilityPayload>,
+) {
+    if let Some(payload) = change {
+        let _ = app.emit("tracking-availability-changed", payload);
+    }
+}
+
 /// Dedicated low-priority (`THREAD_PRIORITY_BELOW_NORMAL`) adaptive minimap tracker thread.
 /// - Gear 1 (Locked): 125ms (8 Hz) local ZNCC (< 0.35ms CPU) for smooth multi-loop circular trails.
-/// - Gear 2 (Unlocked / Unmapped Room): 950ms -> 1800ms throttled global search + static-frame skip.
+/// - Gear 2 (Unlocked / Unmapped Room): 750ms -> 1400ms throttled global search + static-frame skip.
 /// - Gear 3 (Occluded / Companion Open / Game Minimized): 0ms image capture & 0 IPC wakeups.
-/// - While `main` window is hidden or collapsed to floating pill, silently records trail in Rust
-///   with zero JSON serialization and zero WebView2 wakeups; flushes instantaneously on expand.
+/// - Reuses a single `RgbaImage` capture buffer (zero per-frame 200KB allocations) and drives the
+///   deterministic room-safe `TrackingAvailabilityTracker` so rooms NEVER emit false toasts.
 fn start_minimap_tracker_loop(app: AppHandle) {
     let _ = std::thread::Builder::new()
         .name("sp-minimap-tracker".to_string())
@@ -1634,6 +1744,7 @@ fn start_minimap_tracker_loop(app: AppHandle) {
             let mut consecutive_global_misses = 0u32;
             let mut static_skip_count = 0u32;
             let mut last_unmatched_sig: Option<[u8; 64]> = None;
+            let mut capture_buf: Option<image::RgbaImage> = None;
 
             loop {
                 let tick_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> u64 {
@@ -1648,6 +1759,8 @@ fn start_minimap_tracker_loop(app: AppHandle) {
                         .map(|c| (c.live_track_player, c.trail_window_minutes))
                         .unwrap_or((true, 10));
                     if !live_track {
+                        let chg = state.availability.lock().ok().and_then(|mut a| a.on_idle());
+                        emit_availability_if_changed(&app, chg);
                         return 350;
                     }
 
@@ -1670,12 +1783,30 @@ fn start_minimap_tracker_loop(app: AppHandle) {
                             }
                             spec
                         }
-                        MinimapCaptureGate::Occluded(updated_client) => {
+                        MinimapCaptureGate::OccludedBySelf(client_rect) => {
                             if let Ok(mut g) = state.last_game_client_rect.lock() {
-                                *g = updated_client;
+                                *g = Some(client_rect);
                             }
                             if let Ok(mut tr) = state.tracker.lock() {
                                 tr.mark_occluded_gap();
+                            }
+                            // If we are currently showing the pose-unavailable Toast while maximized
+                            // over the game and the user closes the game, clear back to idle cleanly.
+                            let is_unavail = state
+                                .availability
+                                .lock()
+                                .map(|a| a.is_unavailable())
+                                .unwrap_or(false);
+                            if is_unavail && find_game_window_hwnd().is_none() {
+                                if let Ok(mut g) = state.last_game_client_rect.lock() {
+                                    *g = None;
+                                }
+                                let chg = state
+                                    .availability
+                                    .lock()
+                                    .ok()
+                                    .and_then(|mut a| a.on_idle());
+                                emit_availability_if_changed(&app, chg);
                             }
                             local_miss_streak = 0;
                             pending_miss_streak = 0;
@@ -1683,28 +1814,78 @@ fn start_minimap_tracker_loop(app: AppHandle) {
                             last_unmatched_sig = None;
                             return 320;
                         }
+                        MinimapCaptureGate::OccludedOther(updated_client) => {
+                            if let Ok(mut g) = state.last_game_client_rect.lock() {
+                                *g = updated_client;
+                            }
+                            if let Ok(mut tr) = state.tracker.lock() {
+                                tr.mark_occluded_gap();
+                            }
+                            if find_game_window_hwnd().is_none() {
+                                let chg =
+                                    state.availability.lock().ok().and_then(|mut a| a.on_idle());
+                                emit_availability_if_changed(&app, chg);
+                            }
+                            local_miss_streak = 0;
+                            pending_miss_streak = 0;
+                            static_skip_count = 0;
+                            last_unmatched_sig = None;
+                            return 380;
+                        }
                     };
 
-                    let Ok(crop_rgba) = capture_rect_rgba(spec.capture_rect) else {
+                    if capture_rect_rgba_reuse(spec.capture_rect, &mut capture_buf).is_err() {
+                        return 280;
+                    }
+                    let Some(crop_rgba) = capture_buf.as_ref() else {
                         return 280;
                     };
 
                     let patch = match extract_hud_minimap_patch(
-                        &crop_rgba,
+                        crop_rgba,
                         spec.nominal_cx_local,
                         spec.nominal_cy_local,
                         spec.nominal_r_inner,
                     ) {
                         Ok(p) => p,
-                        Err(crate::vision_sync::HudGateReject::LowTextureOrOccluded) => {
-                            // 3D HUD bezel & player chevron are visible, just standing on a flat featureless arena floor;
-                            // preserve active lock without triggering an erroneous occlusion segment break.
-                            return 200;
+                        Err(rej) if rej.indicates_in_room_hud() => {
+                            // Live 3D HUD circular bezel & gold player chevron are present (e.g.
+                            // unmapped dark-void shop/room or partially bright bezel edge):
+                            // strictly classify as `in_room` — NEVER emit an unavailable Toast!
+                            let chg = state
+                                .availability
+                                .lock()
+                                .ok()
+                                .and_then(|mut a| a.on_in_room());
+                            emit_availability_if_changed(&app, chg);
+                            return 220;
                         }
                         Err(_) => {
-                            // In-game M big map, pause menu, dialogue, or loading screen
+                            // Top-left circular HUD minimap is absent (menus, cutscenes, story
+                            // scenes, dialogue, gacha, loading, or in-game M big map).
                             if let Ok(mut tr) = state.tracker.lock() {
                                 tr.mark_occluded_gap();
+                            }
+                            let reached_thresh = state
+                                .availability
+                                .lock()
+                                .ok()
+                                .map(|mut a| a.record_no_hud_frame())
+                                .unwrap_or(false);
+                            if reached_thresh {
+                                // Verify it is NOT the in-game M big map before raising unavailable
+                                let is_mmap = capture_rect_rgba(spec.client_rect)
+                                    .ok()
+                                    .map(|full| idx.match_viewport_rgba(&full).matched)
+                                    .unwrap_or(false);
+                                let chg = state.availability.lock().ok().and_then(|mut a| {
+                                    if is_mmap {
+                                        a.on_matched()
+                                    } else {
+                                        a.confirm_unavailable()
+                                    }
+                                });
+                                emit_availability_if_changed(&app, chg);
                             }
                             local_miss_streak = 0;
                             pending_miss_streak = 0;
@@ -1713,6 +1894,15 @@ fn start_minimap_tracker_loop(app: AppHandle) {
                             return 260;
                         }
                     };
+
+                    // Live HUD minimap with circular bezel + player chevron confirmed:
+                    // immediately exit `unavailable` if we were previously in a menu/cutscene.
+                    let hud_clear_chg = state
+                        .availability
+                        .lock()
+                        .ok()
+                        .and_then(|mut a| a.on_hud_present_transient());
+                    emit_availability_if_changed(&app, hud_clear_chg);
 
                     let now_before = now_epoch_ms();
                     let (hint, pending_hint, has_recent_lock, north_up_confirmed) = state
@@ -1802,6 +1992,12 @@ fn start_minimap_tracker_loop(app: AppHandle) {
 
                         if static_unmapped {
                             static_skip_count = static_skip_count.saturating_add(1);
+                            let chg = state
+                                .availability
+                                .lock()
+                                .ok()
+                                .and_then(|mut a| a.on_in_room());
+                            emit_availability_if_changed(&app, chg);
                             next_sleep_ms = 900;
                             None
                         } else {
@@ -1836,6 +2032,13 @@ fn start_minimap_tracker_loop(app: AppHandle) {
                                 consecutive_global_misses =
                                     consecutive_global_misses.saturating_add(1);
                                 last_unmatched_sig = Some(patch.signature_64);
+                                // Live HUD bezel + chevron present, but floorplan is unmapped -> Room!
+                                let chg = state
+                                    .availability
+                                    .lock()
+                                    .ok()
+                                    .and_then(|mut a| a.on_in_room());
+                                emit_availability_if_changed(&app, chg);
                                 next_sleep_ms = if consecutive_global_misses >= 3 {
                                     1400
                                 } else {
@@ -1847,6 +2050,14 @@ fn start_minimap_tracker_loop(app: AppHandle) {
                     };
 
                     if let Some(match_res) = match_res_opt {
+                        if match_res.matched {
+                            let chg = state
+                                .availability
+                                .lock()
+                                .ok()
+                                .and_then(|mut a| a.on_matched());
+                            emit_availability_if_changed(&app, chg);
+                        }
                         let now = now_epoch_ms();
                         let ui_awake = main_visible && !is_pill;
                         let payload_opt = if let Ok(mut tr) = state.tracker.lock() {
@@ -1917,8 +2128,12 @@ fn spawn_deferred_expand_vision_job(app: AppHandle, job: DeferredExpandVisionJob
                     };
                     let mm_res = idx.match_hud_minimap(&patch, None, false);
                     if !mm_res.matched {
+                        let chg = state.availability.lock().ok().and_then(|mut a| a.on_in_room());
+                        emit_availability_if_changed(&app, chg);
                         return;
                     }
+                    let chg = state.availability.lock().ok().and_then(|mut a| a.on_matched());
+                    emit_availability_if_changed(&app, chg);
                     let now = now_epoch_ms();
                     let pose_opt = if let Ok(mut tr) = state.tracker.lock() {
                         tr.ingest_expand_snapshot_observation(&mm_res, now);
@@ -1938,26 +2153,25 @@ fn spawn_deferred_expand_vision_job(app: AppHandle, job: DeferredExpandVisionJob
                     allow_m_map_sync,
                     allow_player_center,
                 } => {
-                    if allow_m_map_sync {
-                        if let Some(idx) = idx_opt.as_ref() {
-                            let vp_res = idx.match_viewport_rgba(&screenshot);
-                            if vp_res.matched {
-                                apply_viewport_player_calibration(&app, &vp_res);
+                    if let Some(idx) = idx_opt.as_ref() {
+                        let vp_res = idx.match_viewport_rgba(&screenshot);
+                        if vp_res.matched {
+                            let chg = state.availability.lock().ok().and_then(|mut a| a.on_matched());
+                            emit_availability_if_changed(&app, chg);
+                            apply_viewport_player_calibration(&app, &vp_res);
+                            if allow_m_map_sync {
                                 let _ = app.emit("viewport-synced", vp_res);
-                                return;
                             }
+                            return;
                         }
                     }
                     if allow_player_center {
-                        let now = now_epoch_ms();
-                        let pose = state
-                            .tracker
+                        let chg = state
+                            .availability
                             .lock()
                             .ok()
-                            .map(|tr| tr.build_payload(true, window_minutes, now));
-                        if let Some(p) = pose {
-                            let _ = app.emit("center-on-player", p);
-                        }
+                            .and_then(|mut a| a.confirm_unavailable());
+                        emit_availability_if_changed(&app, chg);
                     }
                 }
             }
@@ -2063,6 +2277,14 @@ async fn perform_clean_viewport_sync(
         .await
         .map_err(|e| format!("视野匹配线程异常: {}", e))?;
 
+    if result.matched {
+        let chg = state
+            .availability
+            .lock()
+            .ok()
+            .and_then(|mut a| a.on_matched());
+        emit_availability_if_changed(&app, chg);
+    }
     apply_viewport_player_calibration(&app, &result);
     let _ = app.emit("viewport-synced", result.clone());
     Ok(result)
@@ -2090,6 +2312,10 @@ fn show_main_window_at_zero_alpha(
     }
     state.minimized_by_anim.store(false, Ordering::SeqCst);
     strip_main_transparent_exstyle(main_win);
+    // Momentarily cloak during ShowWindow + activation so DWM never flashes a 1-frame
+    // non-client shadow or stale WebView2 backbuffer, then immediately uncloak while
+    // LWA_ALPHA == 0 so Chromium's WindowOcclusionTracker runs rAF at full framerate.
+    set_window_cloaked(main_win, true);
     apply_raw_window_alpha(main_win, 0, false);
     if main_win.is_minimized().unwrap_or(false) {
         let _ = main_win.unminimize();
@@ -2099,6 +2325,8 @@ fn show_main_window_at_zero_alpha(
     }
     let _ = main_win.show();
     activate_window_cleanly(main_win);
+    apply_raw_window_alpha(main_win, 0, false);
+    set_window_cloaked(main_win, false);
     let is_max_now = main_win.is_maximized().unwrap_or(was_max);
     (is_max_now, opacity)
 }
@@ -2134,8 +2362,8 @@ async fn collapse_main_to_pill_inner(app: AppHandle) -> Result<bool, String> {
     .await?;
 
     if was_vis {
-        emit_window_anim(&app, "to-pill", was_max, 95);
-        animate_main_window_alpha(&app, base_opacity, 0.0, 95, BEZIER_EXIT, false).await;
+        emit_window_anim(&app, "to-pill", was_max, 80);
+        animate_main_window_alpha(&app, base_opacity, 0.0, 80, BEZIER_EXIT, false).await;
     }
 
     let app_c = app.clone();
@@ -2178,13 +2406,15 @@ async fn collapse_main_to_pill_inner(app: AppHandle) -> Result<bool, String> {
     Ok(true)
 }
 
-/// Shared smooth expand implementation used by both floating pill click and `Alt+M` hotkey
+/// Shared flicker-free expand implementation used by both floating pill click and `Alt+M` hotkey
 /// (caller must already hold `TransitionGuard`):
-/// 1. In live 3D gameplay, captures ONLY the 224x224 top-left HUD minimap ROI (< 1ms) without
-///    full-screen capture or 45ms DWM flush, updating the player pose BEFORE showing `main`.
-/// 2. Shows `main` at `LWA_ALPHA = 0`, emits `pill-mode-changed(false)` + pose + `center-on-player`
-///    and lets WebView2 settle invisibly for 22ms so there is ZERO scale/recenter twitch.
-/// 3. Runs a pure 150ms direct-HWND hardware alpha fade completely decoupled from GPU load.
+/// 1. Captures the top-left HUD minimap ROI (< 1ms) when the game is running to update position
+///    or classify `in_room` vs `unavailable` (cutscene/menu, excluding in-game `M` big map).
+/// 2. Reveals `main` completely invisibly (`LWA_ALPHA = 0` with momentary `DWMWA_CLOAK`), sends a
+///    single atomic `expand-prepare` event, and awaits the frontend's `confirm_expand_frame_ready`
+///    ACK after synchronous canvas repaint + 2× `requestAnimationFrame` (bounded at 140ms).
+/// 3. Runs a crisp 90ms direct-HWND hardware alpha fade with zero white flash, zero empty-canvas
+///    pop-in, and zero post-fade camera jump.
 async fn expand_main_window_smoothly(
     app: AppHandle,
     was_pill: bool,
@@ -2197,21 +2427,6 @@ async fn expand_main_window_smoothly(
         .lock()
         .map(|g| (g.auto_sync_viewport, g.live_track_player, g.trail_window_minutes))
         .unwrap_or((true, true, 10));
-    let has_fresh_live_pose = live_track
-        && state
-            .tracker
-            .lock()
-            .ok()
-            .map(|t| {
-                let now = now_epoch_ms();
-                t.has_recent_pose(now, 320)
-                    && !t.has_occlusion_gap()
-                    && t.pending_hint().is_none()
-            })
-            .unwrap_or(false);
-    // Skip redundant pre-expand desktop capture when M-map auto-sync is off and the 8 Hz
-    // live tracker already delivered a fresh (< 320ms) unoccluded pose!
-    let need_capture = sync_on_expand && (auto_sync || (live_track && !has_fresh_live_pose));
 
     let app_p = app.clone();
     let pill_rect_opt: Option<ScreenRect> = on_main_thread(&app, move || {
@@ -2235,18 +2450,30 @@ async fn expand_main_window_smoothly(
 
     let mut pill_hidden_already = false;
     let mut deferred_job: Option<DeferredExpandVisionJob> = None;
+    let mut ready_viewport_sync: Option<ViewportMatchResult> = None;
+    let mut allow_center_on_player = sync_on_expand && live_track;
 
-    if need_capture {
+    if sync_on_expand && (auto_sync || live_track) {
         let last_client = state.last_game_client_rect.lock().ok().and_then(|g| *g);
-        let client_opt = tokio::task::spawn_blocking(move || {
-            detect_game_client_or_desktop_rect(last_client).ok()
+        // Verify Z-order occlusion before capturing so another app covering the game (e.g.
+        // Chrome/WeChat/Discord) is NEVER captured and misclassified as a cutscene/menu Toast!
+        let (game_running, unoccluded_spec) = tokio::task::spawn_blocking(move || {
+            match detect_unoccluded_game_minimap(None, last_client) {
+                MinimapCaptureGate::Ready(spec) => (true, Some(spec)),
+                MinimapCaptureGate::OccludedBySelf(rc) => {
+                    (true, Some(compute_minimap_roi_spec(rc)))
+                }
+                MinimapCaptureGate::OccludedOther(_) => (find_game_window_hwnd().is_some(), None),
+            }
         })
         .await
-        .ok()
-        .flatten();
+        .unwrap_or((false, None));
 
-        if let Some(client) = client_opt {
-            let spec = compute_minimap_roi_spec(client);
+        if !game_running {
+            let chg = state.availability.lock().ok().and_then(|mut a| a.on_idle());
+            emit_availability_if_changed(&app, chg);
+        } else if let Some(spec) = unoccluded_spec {
+            let client = spec.client_rect;
             let pill_overlaps_minimap = pill_rect_opt
                 .map(|pr| pr.intersects(&spec.capture_rect))
                 .unwrap_or(false);
@@ -2262,105 +2489,210 @@ async fn expand_main_window_smoothly(
                 pill_hidden_already = true;
             }
 
-            let hud_patch_opt = tokio::task::spawn_blocking(move || {
+            let hud_eval = tokio::task::spawn_blocking(move || {
                 if pill_overlaps_minimap {
                     flush_dwm_brief();
                 }
-                let crop = capture_rect_rgba(spec.capture_rect).ok()?;
-                extract_hud_minimap_patch(
+                let crop = match capture_rect_rgba(spec.capture_rect) {
+                    Ok(c) => c,
+                    Err(_) => return None,
+                };
+                Some(extract_hud_minimap_patch(
                     &crop,
                     spec.nominal_cx_local,
                     spec.nominal_cy_local,
                     spec.nominal_r_inner,
-                )
-                .ok()
+                ))
             })
             .await
             .ok()
             .flatten();
 
-            if let Some(patch) = hud_patch_opt {
-                // Live 3D HUD detected -> skip full-screen capture completely!
-                // Try < 0.4ms local ZNCC lock immediately so `main` centers BEFORE alpha rises.
-                if live_track {
-                    let idx_opt = state.vision_index.lock().ok().and_then(|g| g.clone());
-                    if let Some(idx) = idx_opt {
-                        let (active_hint, fallback_hint, north_up) = state
-                            .tracker
-                            .lock()
-                            .ok()
-                            .map(|t| {
-                                let ph = t.pending_hint();
-                                let ch = t.current_hint();
-                                let primary = ph.clone().or_else(|| ch.clone());
-                                let secondary = if ph.is_some() { ch } else { None };
-                                (primary, secondary, t.is_north_up_confirmed())
-                            })
-                            .unwrap_or((None, None, false));
+            match hud_eval {
+                Some(Ok(patch)) => {
+                    // Live 3D HUD circular bezel + player chevron confirmed!
+                    // Never show unavailable Toast on live HUD.
+                    if live_track {
+                        let idx_opt = state.vision_index.lock().ok().and_then(|g| g.clone());
+                        if let Some(idx) = idx_opt {
+                            let (active_hint, fallback_hint, north_up) = state
+                                .tracker
+                                .lock()
+                                .ok()
+                                .map(|t| {
+                                    let ph = t.pending_hint();
+                                    let ch = t.current_hint();
+                                    let primary = ph.clone().or_else(|| ch.clone());
+                                    let secondary = if ph.is_some() { ch } else { None };
+                                    (primary, secondary, t.is_north_up_confirmed())
+                                })
+                                .unwrap_or((None, None, false));
 
-                        if active_hint.is_some() {
-                            let patch_c = patch.clone();
-                            let local_res = tokio::task::spawn_blocking(move || {
-                                let mut res = idx.match_hud_minimap(
-                                    &patch_c,
-                                    active_hint.as_ref(),
-                                    north_up,
-                                );
-                                if !res.matched {
-                                    if let Some(ref fb) = fallback_hint {
-                                        res = idx.match_hud_minimap(&patch_c, Some(fb), north_up);
+                            let mut matched_now = false;
+                            if active_hint.is_some() {
+                                let patch_c = patch.clone();
+                                let idx_c = idx.clone();
+                                let local_res = tokio::task::spawn_blocking(move || {
+                                    let mut res = idx_c.match_hud_minimap(
+                                        &patch_c,
+                                        active_hint.as_ref(),
+                                        north_up,
+                                    );
+                                    if !res.matched {
+                                        if let Some(ref fb) = fallback_hint {
+                                            res = idx_c.match_hud_minimap(
+                                                &patch_c,
+                                                Some(fb),
+                                                north_up,
+                                            );
+                                        }
+                                    }
+                                    res
+                                })
+                                .await
+                                .ok();
+
+                                if let Some(res) = local_res {
+                                    if res.matched {
+                                        matched_now = true;
+                                        let now = now_epoch_ms();
+                                        if let Ok(mut tr) = state.tracker.lock() {
+                                            tr.ingest_expand_snapshot_observation(&res, now);
+                                        }
+                                        let _ = state.availability.lock().map(|mut a| a.on_matched());
                                     }
                                 }
-                                res
-                            })
-                            .await
-                            .ok();
+                            }
 
-                            if let Some(res) = local_res {
-                                if res.matched {
-                                    let now = now_epoch_ms();
-                                    if let Ok(mut tr) = state.tracker.lock() {
-                                        tr.ingest_expand_snapshot_observation(&res, now);
+                            if !matched_now {
+                                // Bounded 85ms pre-reveal global search prevents post-fade camera jumps
+                                // on teleports/sewer entries while keeping Alt+M instant.
+                                let patch_g = patch.clone();
+                                let idx_g = idx.clone();
+                                let global_handle = tokio::task::spawn_blocking(move || {
+                                    idx_g.match_hud_minimap(&patch_g, None, false)
+                                });
+                                match tokio::time::timeout(
+                                    std::time::Duration::from_millis(85),
+                                    global_handle,
+                                )
+                                .await
+                                {
+                                    Ok(Ok(res)) if res.matched => {
+                                        let now = now_epoch_ms();
+                                        if let Ok(mut tr) = state.tracker.lock() {
+                                            tr.ingest_expand_snapshot_observation(&res, now);
+                                        }
+                                        let _ = state.availability.lock().map(|mut a| a.on_matched());
                                     }
-                                } else {
-                                    deferred_job = Some(DeferredExpandVisionJob::GlobalHud { patch });
+                                    Ok(Ok(_)) => {
+                                        // Live HUD circular bezel + chevron present, unmapped room!
+                                        let _ = state.availability.lock().map(|mut a| a.on_in_room());
+                                        allow_center_on_player = false;
+                                    }
+                                    _ => {
+                                        let _ = state
+                                            .availability
+                                            .lock()
+                                            .map(|mut a| a.on_hud_present_transient());
+                                        deferred_job =
+                                            Some(DeferredExpandVisionJob::GlobalHud { patch });
+                                    }
                                 }
                             }
                         } else {
-                            deferred_job = Some(DeferredExpandVisionJob::GlobalHud { patch });
+                            let _ = state
+                                .availability
+                                .lock()
+                                .map(|mut a| a.on_hud_present_transient());
                         }
                     }
                 }
-            } else if auto_sync {
-                // 3D HUD absent (possibly in-game `M` big map) -> capture game client/desktop cleanly
-                if pill_rect_opt.is_some() && !pill_hidden_already {
-                    let app_hp = app.clone();
-                    let _ = on_main_thread(&app, move || {
-                        if let Some(pill_win) = app_hp.get_webview_window("pill") {
-                            hide_pill_window_cleanly(&pill_win);
+                Some(Err(rej)) if rej.indicates_in_room_hud() => {
+                    // Player is inside an unmapped room/shop (circular bezel + gold chevron visible):
+                    // strictly classify as `in_room` — NEVER show Toast and do not snap to stale overworld pose.
+                    let _ = state.availability.lock().map(|mut a| a.on_in_room());
+                    allow_center_on_player = false;
+                }
+                Some(Err(_)) => {
+                    // Top-left circular minimap is absent (menu, cutscene, story scene, or in-game M big map).
+                    // Check full client screenshot to distinguish M-map from cutscene/menu.
+                    if pill_rect_opt.is_some() && !pill_hidden_already {
+                        let app_hp = app.clone();
+                        let _ = on_main_thread(&app, move || {
+                            if let Some(pill_win) = app_hp.get_webview_window("pill") {
+                                hide_pill_window_cleanly(&pill_win);
+                            }
+                        })
+                        .await;
+                        pill_hidden_already = true;
+                    }
+                    let need_brief_flush = pill_hidden_already;
+                    let shot_opt = tokio::task::spawn_blocking(move || {
+                        if need_brief_flush {
+                            flush_dwm_brief();
                         }
+                        capture_rect_rgba(client).ok()
                     })
-                    .await;
-                    pill_hidden_already = true;
-                }
-                let need_brief_flush = pill_hidden_already;
-                let shot_opt = tokio::task::spawn_blocking(move || {
-                    if need_brief_flush {
-                        flush_dwm_brief();
-                    }
-                    capture_rect_rgba(client).ok()
-                })
-                .await
-                .ok()
-                .flatten();
+                    .await
+                    .ok()
+                    .flatten();
 
-                if let Some(screenshot) = shot_opt {
-                    deferred_job = Some(DeferredExpandVisionJob::FullScreenMMap {
-                        screenshot,
-                        allow_m_map_sync: auto_sync,
-                        allow_player_center: live_track,
-                    });
+                    if let Some(screenshot) = shot_opt {
+                        if let Some(idx) = state.vision_index.lock().ok().and_then(|g| g.clone()) {
+                            let shot_for_vp = screenshot.clone();
+                            let vp_task = tokio::task::spawn_blocking(move || {
+                                idx.match_viewport_rgba(&shot_for_vp)
+                            });
+                            match tokio::time::timeout(
+                                std::time::Duration::from_millis(120),
+                                vp_task,
+                            )
+                            .await
+                            {
+                                Ok(Ok(vp_res)) if vp_res.matched => {
+                                    let _ = state.availability.lock().map(|mut a| a.on_matched());
+                                    apply_viewport_player_calibration(&app, &vp_res);
+                                    if auto_sync {
+                                        ready_viewport_sync = Some(vp_res);
+                                        allow_center_on_player = false;
+                                    }
+                                }
+                                Ok(Ok(_)) => {
+                                    if live_track {
+                                        let _ = state
+                                            .availability
+                                            .lock()
+                                            .map(|mut a| a.confirm_unavailable());
+                                        allow_center_on_player = false;
+                                    }
+                                }
+                                _ => {
+                                    // Heavy 4K frame took > 120ms; resolve in background without false flash
+                                    allow_center_on_player = false;
+                                    deferred_job = Some(DeferredExpandVisionJob::FullScreenMMap {
+                                        screenshot,
+                                        allow_m_map_sync: auto_sync,
+                                        allow_player_center: live_track,
+                                    });
+                                }
+                            }
+                        } else if live_track {
+                            let _ = state
+                                .availability
+                                .lock()
+                                .map(|mut a| a.confirm_unavailable());
+                            allow_center_on_player = false;
+                        }
+                    } else if live_track {
+                        let _ = state
+                            .availability
+                            .lock()
+                            .map(|mut a| a.confirm_unavailable());
+                        allow_center_on_player = false;
+                    }
                 }
+                None => {}
             }
         }
     }
@@ -2376,34 +2708,69 @@ async fn expand_main_window_smoothly(
         })
         .await??;
 
-    // Wake WebView2, unpause marker canvas, and center on player while `LWA_ALPHA == 0`
-    // in a single deduplicated IPC snapshot so there is ZERO double serialization or twitch.
-    let _ = app.emit("pill-mode-changed", false);
-    let expand_pose_opt = if let Ok(mut tr) = state.tracker.lock() {
+    let expand_pose = if let Ok(mut tr) = state.tracker.lock() {
         let now = now_epoch_ms();
         let payload = tr.build_payload(live_track, window_minutes, now);
         tr.mark_full_snapshot_sent();
         let _ = tr.should_emit_live_update();
-        Some(payload)
+        payload
     } else {
-        None
+        PlayerPosePayload {
+            matched: false,
+            tracking_active: live_track,
+            target_kind: "none".to_string(),
+            scene_id: None,
+            floor_id: None,
+            lat_lng: None,
+            heading_deg: 0.0,
+            confidence: 0.0,
+            teleported: false,
+            updated_at_ms: now_epoch_ms(),
+            segments: Vec::new(),
+            trail_incremental: false,
+        }
     };
-    if let Some(p) = expand_pose_opt {
-        if sync_on_expand && live_track && p.matched {
-            let _ = app.emit("center-on-player", p);
-        } else {
-            let _ = app.emit("player-pose-updated", p);
+    let availability_payload = state
+        .availability
+        .lock()
+        .map(|a| a.payload())
+        .unwrap_or_default();
+    let should_center = allow_center_on_player
+        && expand_pose.matched
+        && availability_payload.status != "unavailable"
+        && availability_payload.status != "in_room";
+
+    let seq = state.expand_seq.fetch_add(1, Ordering::SeqCst) + 1;
+    let (ack_tx, ack_rx) = tokio::sync::oneshot::channel::<()>();
+    if let Ok(mut slot) = state.pending_expand_ack.lock() {
+        *slot = Some((seq, ack_tx));
+    }
+
+    // Atomic pre-reveal handshake: frontend unpauses, centers/switches floor, renders markers &
+    // track synchronously, waits 2x rAF for GPU composition, then invokes `confirm_expand_frame_ready`.
+    let _ = app.emit(
+        "expand-prepare",
+        ExpandPreparePayload {
+            seq,
+            was_pill,
+            is_maximized: is_max_now,
+            center_on_player: should_center,
+            player_pose: expand_pose,
+            tracking_availability: availability_payload,
+        },
+    );
+    if let Some(vp_res) = ready_viewport_sync {
+        let _ = app.emit("viewport-synced", vp_res);
+    }
+
+    let _ = tokio::time::timeout(std::time::Duration::from_millis(140), ack_rx).await;
+    if let Ok(mut slot) = state.pending_expand_ack.lock() {
+        if slot.as_ref().map(|(s, _)| *s == seq).unwrap_or(false) {
+            *slot = None;
         }
     }
-    emit_window_anim(
-        &app,
-        if was_pill { "from-pill" } else { "restoring" },
-        is_max_now,
-        105,
-    );
-    tokio::time::sleep(std::time::Duration::from_millis(16)).await;
 
-    animate_main_window_alpha(&app, 0.0, target_opacity, 105, BEZIER_STANDARD, false).await;
+    animate_main_window_alpha(&app, 0.0, target_opacity, 90, BEZIER_STANDARD, false).await;
     emit_window_anim(&app, "idle", is_max_now, 0);
 
     if let Some(job) = deferred_job {
@@ -2470,8 +2837,8 @@ fn handle_hotkey_toggle_and_sync(app: &AppHandle) {
             // Preserve the floating pill when closing via Alt+M so users never lose the pill
             let _ = collapse_main_to_pill_inner(app_clone.clone()).await;
         } else {
-            emit_window_anim(&app_clone, "hiding", is_max, 95);
-            animate_main_window_alpha(&app_clone, base_opacity, 0.0, 95, BEZIER_EXIT, false).await;
+            emit_window_anim(&app_clone, "hiding", is_max, 80);
+            animate_main_window_alpha(&app_clone, base_opacity, 0.0, 80, BEZIER_EXIT, false).await;
             let app_h = app_clone.clone();
             let _ = on_main_thread(&app_clone, move || {
                 let st = app_h.state::<AppState>();
@@ -2535,6 +2902,17 @@ fn get_initial_state(state: State<'_, AppState>) -> AppBootstrapPayload {
             trail_incremental: false,
         });
 
+    let tracking_availability = state
+        .availability
+        .lock()
+        .map(|a| a.payload())
+        .unwrap_or_default();
+    let update_status = state
+        .update_status
+        .lock()
+        .map(|u| u.clone())
+        .unwrap_or_else(|_| UpdateStatusPayload::idle());
+
     AppBootstrapPayload {
         config,
         progress,
@@ -2544,6 +2922,164 @@ fn get_initial_state(state: State<'_, AppState>) -> AppBootstrapPayload {
         hotkey_warning,
         selftest_mode: state.selftest_mode,
         player_pose,
+        tracking_availability,
+        update_status,
+    }
+}
+
+fn set_and_emit_update_status(app: &AppHandle, next: UpdateStatusPayload) {
+    let state = app.state::<AppState>();
+    if let Ok(mut guard) = state.update_status.lock() {
+        *guard = next.clone();
+    }
+    let _ = app.emit("app-update-status", next);
+}
+
+async fn run_update_check_and_download(app: AppHandle, silent: bool) -> UpdateStatusPayload {
+    let state = app.state::<AppState>();
+    if state
+        .update_busy
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return state
+            .update_status
+            .lock()
+            .map(|u| u.clone())
+            .unwrap_or_else(|_| UpdateStatusPayload::idle());
+    }
+    struct UpdateBusyGuard<'a>(&'a AtomicBool);
+    impl Drop for UpdateBusyGuard<'_> {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::SeqCst);
+        }
+    }
+    let _busy_guard = UpdateBusyGuard(&state.update_busy);
+
+    let mut st = UpdateStatusPayload::idle();
+    st.state = "checking".to_string();
+    set_and_emit_update_status(&app, st.clone());
+
+    let manifest = match fetch_latest_manifest().await {
+        Ok(m) => m,
+        Err(err) => {
+            st.checked_at_ms = Some(now_epoch_ms());
+            if silent {
+                st.state = "idle".to_string();
+                st.error = None;
+            } else {
+                st.state = "error".to_string();
+                st.error = Some(err);
+            }
+            set_and_emit_update_status(&app, st.clone());
+            return st;
+        }
+    };
+
+    st.checked_at_ms = Some(now_epoch_ms());
+    st.latest_version = Some(manifest.version.clone());
+    st.notes = if manifest.notes.trim().is_empty() {
+        None
+    } else {
+        Some(manifest.notes.clone())
+    };
+    st.pub_date = if manifest.pub_date.trim().is_empty() {
+        None
+    } else {
+        Some(manifest.pub_date.clone())
+    };
+
+    if !is_newer_version(&manifest.version, CURRENT_APP_VERSION) {
+        st.state = "upToDate".to_string();
+        st.error = None;
+        set_and_emit_update_status(&app, st.clone());
+        return st;
+    }
+
+    // Newer version found -> automatically download in background via domestic mirrors
+    st.state = "downloading".to_string();
+    st.total_bytes = manifest.size;
+    st.progress_pct = 0;
+    st.error = None;
+    set_and_emit_update_status(&app, st.clone());
+
+    let data_dir = state.data_dir.clone();
+    let app_prog = app.clone();
+    let base_st = st.clone();
+    match download_and_verify_update(&data_dir, &manifest, move |dl, total, pct| {
+        let mut p = base_st.clone();
+        p.state = "downloading".to_string();
+        p.downloaded_bytes = dl;
+        p.total_bytes = total;
+        p.progress_pct = pct;
+        set_and_emit_update_status(&app_prog, p);
+    })
+    .await
+    {
+        Ok(staged) => {
+            let final_size = std::fs::metadata(&staged)
+                .map(|m| m.len())
+                .unwrap_or(manifest.size);
+            st.state = "ready".to_string();
+            st.progress_pct = 100;
+            st.downloaded_bytes = final_size;
+            st.total_bytes = final_size;
+            st.staged_path = Some(staged.to_string_lossy().to_string());
+            st.error = None;
+            set_and_emit_update_status(&app, st.clone());
+            st
+        }
+        Err(err) => {
+            st.state = "error".to_string();
+            st.error = Some(err);
+            set_and_emit_update_status(&app, st.clone());
+            st
+        }
+    }
+}
+
+#[tauri::command]
+fn get_update_status(state: State<'_, AppState>) -> UpdateStatusPayload {
+    state
+        .update_status
+        .lock()
+        .map(|u| u.clone())
+        .unwrap_or_else(|_| UpdateStatusPayload::idle())
+}
+
+#[tauri::command]
+async fn check_app_update(app: AppHandle) -> UpdateStatusPayload {
+    run_update_check_and_download(app, false).await
+}
+
+#[tauri::command]
+fn install_staged_update(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    let staged_str = state
+        .update_status
+        .lock()
+        .ok()
+        .and_then(|u| {
+            if u.state == "ready" {
+                u.staged_path.clone()
+            } else {
+                None
+            }
+        })
+        .ok_or_else(|| "当前没有已就绪的更新包".to_string())?;
+    let staged = PathBuf::from(staged_str);
+    launch_staged_update_installer(&state.data_dir, &staged)?;
+    app.exit(0);
+    Ok(())
+}
+
+#[tauri::command]
+fn confirm_expand_frame_ready(state: State<'_, AppState>, seq: u64) {
+    if let Ok(mut slot) = state.pending_expand_ack.lock() {
+        if slot.as_ref().map(|(s, _)| *s == seq).unwrap_or(false) {
+            if let Some((_, tx)) = slot.take() {
+                let _ = tx.send(());
+            }
+        }
     }
 }
 
@@ -2622,10 +3158,12 @@ async fn get_pill_window_metrics(app: AppHandle) -> Result<PillWindowMetrics, St
         let sz = pill
             .outer_size()
             .map_err(|e| format!("读取浮球尺寸失败: {}", e))?;
+        let is_visible = pill.is_visible().unwrap_or(false);
         let (has_layered, has_transparent_flag, has_noactivate) = read_pill_win32_flags(&pill);
         Ok(PillWindowMetrics {
             logical_width: sz.width as f64 / scale,
             logical_height: sz.height as f64 / scale,
+            is_visible,
             has_layered,
             has_transparent_flag,
             has_noactivate,
@@ -2658,6 +3196,7 @@ async fn download_online_pack(
         cfg.active_pack_dir = Some(cache_dir.to_string_lossy().to_string());
         cfg.online_cache_mode = true;
         let _ = save_config(&state.data_dir, &cfg);
+        refresh_pack_route(&state, &cfg);
     }
 
     build_vision_index_in_background(app, pack.clone());
@@ -2685,6 +3224,7 @@ async fn select_local_pack_dir(
         cfg.active_pack_dir = Some(path);
         cfg.online_cache_mode = false;
         let _ = save_config(&state.data_dir, &cfg);
+        refresh_pack_route(&state, &cfg);
     }
 
     build_vision_index_in_background(app, pack.clone());
@@ -2721,6 +3261,9 @@ fn update_config(
     let hotkeys_changed = patch.hotkey_toggle.is_some() || patch.hotkey_sync.is_some();
     let aot_changed = patch.always_on_top;
     let opacity_changed = patch.window_opacity;
+    let route_changed = patch.active_pack_dir.is_some() || patch.online_cache_mode.is_some();
+    let theme_changed = patch.theme_mode.is_some() || patch.accent_preset.is_some();
+    let live_track_turned_off = patch.live_track_player == Some(false);
 
     if hotkeys_changed {
         let next_toggle = patch
@@ -2740,6 +3283,30 @@ fn update_config(
 
     cfg.apply_patch(patch);
     save_config(&state.data_dir, &cfg)?;
+
+    if route_changed {
+        refresh_pack_route(&state, &cfg);
+    }
+    if live_track_turned_off {
+        let chg = state.availability.lock().ok().and_then(|mut a| a.on_idle());
+        emit_availability_if_changed(&app, chg);
+    }
+    if theme_changed {
+        let mode_clone = cfg.theme_mode.clone();
+        let app_t = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            if let Some(w) = app_t.get_webview_window("main") {
+                let _ = w.set_background_color(Some(theme_window_bg_color(&mode_clone)));
+            }
+        });
+        let _ = app.emit(
+            "theme-changed",
+            ThemeChangedPayload {
+                theme_mode: cfg.theme_mode.clone(),
+                accent_preset: cfg.accent_preset.clone(),
+            },
+        );
+    }
 
     if hotkeys_changed {
         if let Ok(items) = state.tray_items.lock() {
@@ -3416,17 +3983,20 @@ pub fn run() {
         .register_asynchronous_uri_scheme_protocol("sppack", |ctx, request, responder| {
             let app_handle = ctx.app_handle().clone();
             let raw_path = request.uri().path().to_string();
-            let (active_dir, cache_dir, allow_cdn) = {
+            let route = {
                 let state = app_handle.state::<AppState>();
-                let cfg = state.config.lock().map(|g| g.clone()).unwrap_or_default();
-                let active = cfg
-                    .active_pack_dir
-                    .map(PathBuf::from)
-                    .filter(|p| p.join("data.js").is_file())
-                    .or_else(bundled_pack_dir)
-                    .unwrap_or_else(|| state.cache_dir.clone());
-                (active, state.cache_dir.clone(), cfg.online_cache_mode)
+                state
+                    .pack_route
+                    .lock()
+                    .map(|g| g.clone())
+                    .unwrap_or_else(|_| PackRouteSnapshot {
+                        active_dir: state.cache_dir.clone(),
+                        cache_dir: state.cache_dir.clone(),
+                        allow_cdn: true,
+                    })
             };
+            let (active_dir, cache_dir, allow_cdn) =
+                (route.active_dir, route.cache_dir, route.allow_cdn);
 
             // Fast synchronous local path directly on WebView2 STA UI thread (zero tokio spawn or COM transfer)
             match try_resolve_local_pack_asset(&active_dir, &cache_dir, &raw_path) {
@@ -3494,9 +4064,12 @@ pub fn run() {
             let cache_dir = data_dir.join("pack-cache");
             let _ = std::fs::create_dir_all(&cache_dir);
             let _ = PANIC_LOG_PATH.set(data_dir.join("crash_diagnostics.log"));
+            cleanup_previous_update_artifacts(&data_dir);
 
             let cfg = load_config(&data_dir);
             let progress = load_progress(&data_dir);
+            let pack_route = resolve_pack_route_snapshot(&cfg, &cache_dir);
+            let init_theme_mode = cfg.theme_mode.clone();
 
             let initial_pack = cfg
                 .active_pack_dir
@@ -3545,12 +4118,17 @@ pub fn run() {
                 data_dir,
                 cache_dir,
                 config: Mutex::new(cfg),
+                pack_route: Mutex::new(pack_route),
                 progress: Mutex::new(progress),
                 pack: Mutex::new(initial_pack),
                 vision_index: Mutex::new(None),
                 tracker: Mutex::new(MinimapTrackerCore::new()),
+                availability: Mutex::new(TrackingAvailabilityTracker::new()),
+                update_status: Mutex::new(UpdateStatusPayload::idle()),
+                update_busy: AtomicBool::new(false),
                 last_game_client_rect: Mutex::new(None),
                 last_external_hwnd: AtomicIsize::new(0),
+                last_fg_checked_hwnd: AtomicIsize::new(0),
                 main_hwnd: AtomicIsize::new(0),
                 mini_pill_mode: Mutex::new(false),
                 pill_preferred: AtomicBool::new(true),
@@ -3558,6 +4136,8 @@ pub fn run() {
                 last_pill_pos_save_ms: AtomicU64::new(0),
                 minimized_by_anim: AtomicBool::new(false),
                 transition_busy: AtomicBool::new(false),
+                expand_seq: AtomicU64::new(0),
+                pending_expand_ack: Mutex::new(None),
                 hotkeys: Mutex::new(hk_controller),
                 hotkey_status: Mutex::new(hk_status),
                 tray_items: Mutex::new(None),
@@ -3576,7 +4156,7 @@ pub fn run() {
                         .store(hwnd.0 as isize, Ordering::SeqCst);
                 }
                 disable_dwm_transitions(&win);
-                let _ = win.set_background_color(Some(tauri::window::Color(14, 16, 21, 255)));
+                let _ = win.set_background_color(Some(theme_window_bg_color(&init_theme_mode)));
                 let _ = win.set_always_on_top(always_on_top);
                 let _ = win.maximize();
                 apply_native_window_opacity(&win, init_opacity);
@@ -3592,6 +4172,15 @@ pub fn run() {
 
             start_pill_clickthrough_guard(app.handle().clone());
             start_minimap_tracker_loop(app.handle().clone());
+
+            // Non-blocking startup auto-check + silent auto-download via domestic mirrors
+            if !selftest_mode {
+                let app_upd = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                    let _ = run_update_check_and_download(app_upd, true).await;
+                });
+            }
 
             // Build system tray with user's configured hotkey labels
             let (tray_hk_toggle, tray_hk_sync) = app
@@ -3667,6 +4256,10 @@ pub fn run() {
             get_initial_state,
             get_vision_status,
             get_player_tracking_state,
+            get_update_status,
+            check_app_update,
+            install_staged_update,
+            confirm_expand_frame_ready,
             clear_player_trail,
             get_main_window_alpha,
             get_pill_window_metrics,

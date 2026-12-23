@@ -16,6 +16,15 @@ pub const DEFAULT_HIDDEN_REFRESHABLE_ITEMS: &[&str] = &[
     "gather_mistletoe",
 ];
 pub const VALID_ELEVATION_LEVELS: &[&str] = &["air", "high", "indoor", "ground", "low", "unknown"];
+pub const VALID_THEME_MODES: &[&str] = &["dark", "light"];
+pub const VALID_ACCENT_PRESETS: &[&str] = &[
+    "cobalt",
+    "silver-teal",
+    "amber",
+    "emerald",
+    "violet",
+    "rose",
+];
 const MAX_HISTORY_SNAPSHOTS: usize = 5;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -38,6 +47,32 @@ fn default_config_version() -> u32 {
 
 fn default_trail_window_minutes() -> u32 {
     10
+}
+
+fn default_theme_mode() -> String {
+    "dark".to_string()
+}
+
+fn default_accent_preset() -> String {
+    "cobalt".to_string()
+}
+
+pub fn normalize_theme_mode(raw: &str) -> String {
+    let lower = raw.trim().to_ascii_lowercase();
+    if VALID_THEME_MODES.contains(&lower.as_str()) {
+        lower
+    } else {
+        default_theme_mode()
+    }
+}
+
+pub fn normalize_accent_preset(raw: &str) -> String {
+    let lower = raw.trim().to_ascii_lowercase();
+    if VALID_ACCENT_PRESETS.contains(&lower.as_str()) {
+        lower
+    } else {
+        default_accent_preset()
+    }
 }
 
 fn default_hidden_items() -> Vec<String> {
@@ -77,6 +112,10 @@ pub struct AppConfig {
     pub pill_position: Option<[i32; 2]>,
     #[serde(default = "default_true_bool")]
     pub was_maximized: bool,
+    #[serde(default = "default_theme_mode")]
+    pub theme_mode: String,
+    #[serde(default = "default_accent_preset")]
+    pub accent_preset: String,
 }
 
 impl Default for AppConfig {
@@ -100,6 +139,8 @@ impl Default for AppConfig {
             expanded_bounds: None,
             pill_position: None,
             was_maximized: true,
+            theme_mode: default_theme_mode(),
+            accent_preset: default_accent_preset(),
         }
     }
 }
@@ -123,6 +164,8 @@ pub struct ConfigPatch {
     pub hidden_item_ids: Option<Vec<String>>,
     pub expanded_bounds: Option<Option<WindowRect>>,
     pub pill_position: Option<Option<[i32; 2]>>,
+    pub theme_mode: Option<String>,
+    pub accent_preset: Option<String>,
 }
 
 impl AppConfig {
@@ -174,6 +217,12 @@ impl AppConfig {
         }
         if let Some(v) = patch.pill_position {
             self.pill_position = v;
+        }
+        if let Some(v) = patch.theme_mode {
+            self.theme_mode = normalize_theme_mode(&v);
+        }
+        if let Some(v) = patch.accent_preset {
+            self.accent_preset = normalize_accent_preset(&v);
         }
     }
 }
@@ -496,6 +545,9 @@ pub fn load_config(data_dir: &Path) -> AppConfig {
         let _ = save_config(data_dir, &cfg);
     }
 
+    cfg.theme_mode = normalize_theme_mode(&cfg.theme_mode);
+    cfg.accent_preset = normalize_accent_preset(&cfg.accent_preset);
+
     cfg
 }
 
@@ -704,6 +756,54 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
             .collect();
         assert!(leftover_tmps.is_empty(), "Unexpected temp files left behind: {:?}", leftover_tmps);
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn theme_mode_and_accent_preset_persist_and_normalize_legacy_config() {
+        let tmp_dir = std::env::temp_dir().join(format!("sp_test_theme_cfg_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).unwrap();
+
+        // Legacy v2 config without themeMode / accentPreset must default cleanly to dark + cobalt
+        let legacy = r#"{
+            "configVersion": 2,
+            "hotkeyToggle": "Alt+M",
+            "hotkeySync": "Alt+S",
+            "autoSyncViewport": true,
+            "hideCollected": true,
+            "alwaysOnTop": true,
+            "windowOpacity": 0.96,
+            "activePackDir": null,
+            "onlineCacheMode": true,
+            "hiddenItemIds": [],
+            "expandedBounds": null
+        }"#;
+        fs::write(config_path(&tmp_dir), legacy).unwrap();
+        let mut cfg = load_config(&tmp_dir);
+        assert_eq!(cfg.theme_mode, "dark");
+        assert_eq!(cfg.accent_preset, "cobalt");
+
+        cfg.apply_patch(ConfigPatch {
+            theme_mode: Some("light".to_string()),
+            accent_preset: Some("amber".to_string()),
+            ..Default::default()
+        });
+        save_config(&tmp_dir, &cfg).unwrap();
+        let reloaded = load_config(&tmp_dir);
+        assert_eq!(reloaded.theme_mode, "light");
+        assert_eq!(reloaded.accent_preset, "amber");
+
+        // Invalid values safely fall back to defaults
+        let mut bad = reloaded.clone();
+        bad.apply_patch(ConfigPatch {
+            theme_mode: Some("neon_invalid".to_string()),
+            accent_preset: Some("rainbow_invalid".to_string()),
+            ..Default::default()
+        });
+        assert_eq!(bad.theme_mode, "dark");
+        assert_eq!(bad.accent_preset, "cobalt");
+
         let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

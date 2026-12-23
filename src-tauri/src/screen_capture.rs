@@ -48,7 +48,10 @@ impl MinimapRoiSpec {
 #[derive(Debug, Clone, Copy)]
 pub enum MinimapCaptureGate {
     Ready(MinimapRoiSpec),
-    Occluded(Option<ScreenRect>),
+    /// Game window is visible, but our own companion window overlaps its top-left minimap.
+    OccludedBySelf(ScreenRect),
+    /// Game is not running, minimized, or covered by another external window.
+    OccludedOther(Option<ScreenRect>),
 }
 
 /// Computes the exact top-left circular minimap capture box and nominal circle geometry
@@ -264,22 +267,50 @@ mod gdi_surface {
     }
 }
 
-/// Captures a specific physical-pixel rectangle from the desktop as RGB+opaque alpha (`RgbaImage`)
-/// using a thread-local persistent Win32 GDI DIBSection (zero per-frame bitmap allocs, zero GDI leaks).
+/// Captures a specific physical-pixel rectangle into a caller-owned reusable `RgbaImage` buffer
+/// (zero per-frame heap allocations when ROI dimensions stay constant at 8 Hz).
 #[cfg(windows)]
-pub fn capture_rect_rgba(rect: ScreenRect) -> Result<RgbaImage, String> {
+pub fn capture_rect_rgba_reuse(rect: ScreenRect, reuse: &mut Option<RgbaImage>) -> Result<(), String> {
     let pixel_count = (rect.w as usize) * (rect.h as usize);
-    let rgba_buf = gdi_surface::with_captured_bgra(rect, |bgra| {
-        let mut out = vec![0u8; pixel_count * 4];
-        for (src, dst) in bgra.chunks_exact(4).zip(out.chunks_exact_mut(4)) {
+    let need_realloc = reuse
+        .as_ref()
+        .map(|img| img.width() != rect.w || img.height() != rect.h)
+        .unwrap_or(true);
+    if need_realloc {
+        *reuse = Some(RgbaImage::new(rect.w, rect.h));
+    }
+    let dst_buf = reuse
+        .as_mut()
+        .ok_or_else(|| "复用图像缓冲区不可用".to_string())?
+        .as_mut();
+    if dst_buf.len() < pixel_count * 4 {
+        return Err("复用图像缓冲区尺寸不足".to_string());
+    }
+    gdi_surface::with_captured_bgra(rect, |bgra| {
+        for (src, dst) in bgra.chunks_exact(4).zip(dst_buf.chunks_exact_mut(4)) {
             dst[0] = src[2];
             dst[1] = src[1];
             dst[2] = src[0];
             dst[3] = 255;
         }
-        out
-    })?;
-    RgbaImage::from_raw(rect.w, rect.h, rgba_buf).ok_or_else(|| "构造彩色图失败".to_string())
+    })
+}
+
+#[cfg(not(windows))]
+pub fn capture_rect_rgba_reuse(
+    _rect: ScreenRect,
+    _reuse: &mut Option<RgbaImage>,
+) -> Result<(), String> {
+    Err("桌面快照仅在 Windows 平台受支持".to_string())
+}
+
+/// Captures a specific physical-pixel rectangle from the desktop as RGB+opaque alpha (`RgbaImage`)
+/// using a thread-local persistent Win32 GDI DIBSection (zero per-frame bitmap allocs, zero GDI leaks).
+#[cfg(windows)]
+pub fn capture_rect_rgba(rect: ScreenRect) -> Result<RgbaImage, String> {
+    let mut img = None;
+    capture_rect_rgba_reuse(rect, &mut img)?;
+    img.ok_or_else(|| "构造彩色图失败".to_string())
 }
 
 #[cfg(not(windows))]
@@ -613,6 +644,15 @@ pub fn detect_unoccluded_game_minimap(
         1
     }
 
+    // Fast short-circuit: when our own main window already covers the previously detected game
+    // minimap core circle (e.g. maximized companion open), skip EnumWindows completely!
+    if let (Some(own_rect), Some(last_rc)) = (own_main_covering_rect, last_client_rect) {
+        let core_box = compute_minimap_roi_spec(last_rc).core_screen_rect();
+        if own_rect.intersects(&core_box) {
+            return MinimapCaptureGate::OccludedBySelf(last_rc);
+        }
+    }
+
     let mut ctx = EnumCtx {
         windows: Vec::with_capacity(48),
     };
@@ -622,17 +662,17 @@ pub fn detect_unoccluded_game_minimap(
 
     if let Some(game_entry) = ctx.windows.iter().find(|w| w.is_game) {
         if game_entry.is_iconic {
-            return MinimapCaptureGate::Occluded(last_client_rect);
+            return MinimapCaptureGate::OccludedOther(last_client_rect);
         }
         let Some(client_rect) = get_client_screen_rect(game_entry.hwnd) else {
-            return MinimapCaptureGate::Occluded(last_client_rect);
+            return MinimapCaptureGate::OccludedOther(last_client_rect);
         };
         let spec = compute_minimap_roi_spec(client_rect);
         let core_box = spec.core_screen_rect();
 
         if let Some(own_rect) = own_main_covering_rect {
             if own_rect.intersects(&core_box) {
-                return MinimapCaptureGate::Occluded(Some(client_rect));
+                return MinimapCaptureGate::OccludedBySelf(client_rect);
             }
         }
 
@@ -643,7 +683,7 @@ pub fn detect_unoccluded_game_minimap(
                     break;
                 }
                 if above.occludes && above.rect.intersects(&core_box) {
-                    return MinimapCaptureGate::Occluded(Some(client_rect));
+                    return MinimapCaptureGate::OccludedOther(Some(client_rect));
                 }
             }
         }
@@ -682,7 +722,7 @@ pub fn detect_unoccluded_game_minimap(
                             let core_box = spec.core_screen_rect();
                             if let Some(own_rect) = own_main_covering_rect {
                                 if own_rect.intersects(&core_box) {
-                                    return MinimapCaptureGate::Occluded(last_client_rect);
+                                    return MinimapCaptureGate::OccludedBySelf(client_rect);
                                 }
                             }
                             return MinimapCaptureGate::Ready(spec);
@@ -693,7 +733,7 @@ pub fn detect_unoccluded_game_minimap(
         }
     }
 
-    MinimapCaptureGate::Occluded(last_client_rect)
+    MinimapCaptureGate::OccludedOther(last_client_rect)
 }
 
 #[cfg(not(windows))]
@@ -701,7 +741,7 @@ pub fn detect_unoccluded_game_minimap(
     _own_main_covering_rect: Option<ScreenRect>,
     last_client_rect: Option<ScreenRect>,
 ) -> MinimapCaptureGate {
-    MinimapCaptureGate::Occluded(last_client_rect)
+    MinimapCaptureGate::OccludedOther(last_client_rect)
 }
 
 /// Finds the topmost visible, non-minimized game client window handle (`HWND` as `isize`).
@@ -821,7 +861,10 @@ pub fn detect_game_minimap_roi(
 ) -> Result<(ScreenRect, Option<ScreenRect>), String> {
     match detect_unoccluded_game_minimap(None, last_client_rect) {
         MinimapCaptureGate::Ready(spec) => Ok((spec.capture_rect, Some(spec.client_rect))),
-        MinimapCaptureGate::Occluded(tracked) => {
+        MinimapCaptureGate::OccludedBySelf(client) => {
+            Ok((compute_minimap_roi_from_client(client), Some(client)))
+        }
+        MinimapCaptureGate::OccludedOther(tracked) => {
             let base_client = match tracked {
                 Some(c) => c,
                 None => primary_desktop_rect()?,

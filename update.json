@@ -1,0 +1,17 @@
+{
+    "version":  "1.1.0",
+    "pubDate":  "2026-12-23",
+    "notes":  "1. 支持大陆直连自动检测与后台静默下载更新\n2. 统一商业级品牌图标（应用、托盘、悬浮球一致）\n3. 新增暗/亮双模式与 6 套克制 UI 强调色预设\n4. 剧情/菜单无法定位时新增常驻提示与地图暗化（房间内绝不误报）\n5. 双帧就绪同步消除游戏内呼出切窗闪烁，并全面优化启动与交互性能",
+    "assetName":  "SilverPalaceMapCompanion.exe",
+    "sha256":  "8fee12b5793d19a441436c0e5ed8a13d8621361faeac08bfe28996c465e5f7c6",
+    "size":  15967744,
+    "githubUrl":  "https://github.com/XinLinYu/silver-palace-map-companion/releases/download/v1.1.0/SilverPalaceMapCompanion.exe",
+    "mirrorUrls":  [
+
+                   ],
+    "proxyPrefixes":  [
+                          "https://gh-proxy.com/",
+                          "https://hk.gh-proxy.com/",
+                          "https://v6.gh-proxy.com/"
+                      ]
+}

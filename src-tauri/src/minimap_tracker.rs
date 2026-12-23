@@ -12,6 +12,133 @@ const COLD_START_CONFIRM_FRAMES: usize = 2;
 const OCCLUSION_RESUME_CONFIRM_FRAMES: usize = 2;
 const TELEPORT_CONFIRM_FRAMES: usize = 3;
 const OCCLUSION_CONTINUE_RADIUS_PX: f64 = 14.0;
+pub const NO_HUD_UNAVAILABLE_STREAK: u32 = 5;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrackingAvailabilityPayload {
+    /// `"idle"` | `"tracking"` | `"in_room"` | `"unavailable"`
+    pub status: String,
+    pub episode_id: u64,
+}
+
+impl Default for TrackingAvailabilityPayload {
+    fn default() -> Self {
+        Self {
+            status: "idle".to_string(),
+            episode_id: 0,
+        }
+    }
+}
+
+/// Deterministic availability state machine that distinguishes:
+/// - `idle`: game not running or live tracking disabled
+/// - `tracking`: actively locked on overworld or mapped underground sewer
+/// - `in_room`: game HUD circular minimap + player chevron are visible, but interior is blank
+///   or an unmapped indoor room — MUST NEVER trigger the "unavailable" Toast!
+/// - `unavailable`: game is running & visible, top-left minimap is absent (menus, cutscenes,
+///   story scenes), and it is NOT the in-game `M` big map.
+#[derive(Debug, Clone)]
+pub struct TrackingAvailabilityTracker {
+    status: &'static str,
+    episode_id: u64,
+    no_hud_streak: u32,
+}
+
+impl Default for TrackingAvailabilityTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TrackingAvailabilityTracker {
+    pub fn new() -> Self {
+        Self {
+            status: "idle",
+            episode_id: 0,
+            no_hud_streak: 0,
+        }
+    }
+
+    pub fn payload(&self) -> TrackingAvailabilityPayload {
+        TrackingAvailabilityPayload {
+            status: self.status.to_string(),
+            episode_id: self.episode_id,
+        }
+    }
+
+    pub fn is_unavailable(&self) -> bool {
+        self.status == "unavailable"
+    }
+
+    pub fn is_in_room(&self) -> bool {
+        self.status == "in_room"
+    }
+
+    /// Resets to `idle` (game closed / tracking disabled). Returns `Some(payload)` if state changed.
+    pub fn on_idle(&mut self) -> Option<TrackingAvailabilityPayload> {
+        self.no_hud_streak = 0;
+        if self.status != "idle" {
+            self.status = "idle";
+            Some(self.payload())
+        } else {
+            None
+        }
+    }
+
+    /// Called when a valid overworld/underground match (or M-map match) succeeded.
+    pub fn on_matched(&mut self) -> Option<TrackingAvailabilityPayload> {
+        self.no_hud_streak = 0;
+        if self.status != "tracking" {
+            self.status = "tracking";
+            Some(self.payload())
+        } else {
+            None
+        }
+    }
+
+    /// Called whenever live 3D HUD circular minimap chrome is confirmed (even if dark void or
+    /// unmapped room floorplan). Immediately clears any pending cutscene streak and exits `unavailable`.
+    pub fn on_in_room(&mut self) -> Option<TrackingAvailabilityPayload> {
+        self.no_hud_streak = 0;
+        if self.status != "in_room" {
+            self.status = "in_room";
+            Some(self.payload())
+        } else {
+            None
+        }
+    }
+
+    /// Clears consecutive no-HUD counter when HUD chevron+bezel are present during a transient miss.
+    pub fn on_hud_present_transient(&mut self) -> Option<TrackingAvailabilityPayload> {
+        self.no_hud_streak = 0;
+        if self.status == "unavailable" {
+            self.status = "in_room";
+            Some(self.payload())
+        } else {
+            None
+        }
+    }
+
+    /// Increments no-HUD streak on `NoPlayerChevron` / `NoCircularBezel`.
+    /// Returns `true` when the debounce threshold is reached and caller should verify non-M-map
+    /// before calling `confirm_unavailable()`.
+    pub fn record_no_hud_frame(&mut self) -> bool {
+        self.no_hud_streak = self.no_hud_streak.saturating_add(1);
+        self.status != "unavailable" && self.no_hud_streak >= NO_HUD_UNAVAILABLE_STREAK
+    }
+
+    /// Commits `unavailable` (after confirming game is active and screen is not the M-map).
+    pub fn confirm_unavailable(&mut self) -> Option<TrackingAvailabilityPayload> {
+        if self.status != "unavailable" {
+            self.status = "unavailable";
+            self.episode_id = self.episode_id.saturating_add(1);
+            Some(self.payload())
+        } else {
+            None
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1421,5 +1548,56 @@ mod tests {
             "Expected preserved 0.715 indoor scale, got {}",
             h.scale_map_per_screen
         );
+    }
+
+    #[test]
+    fn tracking_availability_never_triggers_in_rooms_and_debounces_cutscenes() {
+        let mut av = TrackingAvailabilityTracker::new();
+        assert_eq!(av.payload().status, "idle");
+
+        // Overworld lock -> tracking
+        let p = av.on_matched().expect("idle -> tracking");
+        assert_eq!(p.status, "tracking");
+        assert!(av.on_matched().is_none());
+
+        // Enter room -> in_room (never unavailable)
+        let p = av.on_in_room().expect("tracking -> in_room");
+        assert_eq!(p.status, "in_room");
+        assert!(!av.is_unavailable());
+
+        // Brief 1..4 frame blink must NOT trigger unavailable
+        for _ in 0..(NO_HUD_UNAVAILABLE_STREAK - 1) {
+            assert!(!av.record_no_hud_frame());
+        }
+        assert!(!av.is_unavailable());
+
+        // Room HUD returns -> clears streak immediately
+        assert!(av.on_in_room().is_none());
+        assert!(!av.record_no_hud_frame());
+
+        // Sustained cutscene / menu (NO_HUD_UNAVAILABLE_STREAK frames) -> reaches threshold
+        let mut reached = false;
+        for _ in 0..NO_HUD_UNAVAILABLE_STREAK {
+            if av.record_no_hud_frame() {
+                reached = true;
+            }
+        }
+        assert!(reached);
+        let p_unavail = av.confirm_unavailable().expect("must enter unavailable");
+        assert_eq!(p_unavail.status, "unavailable");
+        assert_eq!(p_unavail.episode_id, 1);
+
+        // Returning to a room (or overworld) immediately exits unavailable
+        let p_room = av.on_in_room().expect("unavailable -> in_room");
+        assert_eq!(p_room.status, "in_room");
+        assert!(!av.is_unavailable());
+
+        // Second cutscene increments episode_id cleanly
+        let p_unavail2 = av.confirm_unavailable().expect("second unavailable episode");
+        assert_eq!(p_unavail2.episode_id, 2);
+
+        // Game closed -> idle
+        let p_idle = av.on_idle().expect("unavailable -> idle");
+        assert_eq!(p_idle.status, "idle");
     }
 }

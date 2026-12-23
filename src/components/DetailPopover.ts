@@ -123,7 +123,7 @@ export class DetailPopover {
       siblings.length > 1
         ? `
         <div class="sibling-bar">
-          <div class="sibling-bar-label">该位置共有 ${siblings.length} 处收集物（按从高到低排列），点击切换：</div>
+          <div class="sibling-bar-label">同位置 ${siblings.length} 处收集物（从高到低）</div>
           <div class="sibling-tabs">
             ${siblings
               .map((s, idx) => {
@@ -159,7 +159,7 @@ export class DetailPopover {
     const elevEditorHtml = `
       <div class="elev-editor-block">
         <div class="elev-editor-head">
-          <span>纵轴高度标记（相对本层）</span>
+          <span>高度校准</span>
           ${elev.isOverridden ? '<button type="button" class="elev-reset-btn" id="btnResetElev">恢复默认</button>' : ''}
         </div>
         <div class="elev-editor-grid">
@@ -244,7 +244,7 @@ export class DetailPopover {
       <div class="detail-footer">
         <button type="button" class="tb-btn ${collected ? '' : 'primary'}" id="btnToggleMarkerDone">
           ${iconHtml(collected ? 'rotateCcw' : 'check', 16)}
-          <span>${collected ? '恢复为未收集' : '标为已收集（右键快捷）'}</span>
+          <span>${collected ? '恢复未收集' : '标为已收集（右键）'}</span>
         </button>
       </div>
     `;
