@@ -1,11 +1,11 @@
 {
-    "version":  "1.2.0",
+    "version":  "1.2.1",
     "pubDate":  "2026-12-23",
-    "notes":  "1. 新增靠近自动感应 HUD（实时方位箭头、密码与前置提示、Alt+1~5 秒标与 5 秒撤销）\n2. 上游地图数据自动检测与无感热更新\n3. Win11 HDR 自动检测与 WGC 保色色调映射截屏后端\n4. 异形屏（21:9/16:10）小地图自动适配与定位诊断校准工作台\n5. 快捷键按键录制器与系统/HUD 热键冲突阻断，同步大幅优化追踪与大地图对齐性能",
+    "notes":  "1. 修复自动更新检测受 jsDelivr 12 小时旧缓存抢跑导致首次检测不到新版本的问题（新增国内直连无缓存新鲜源与版本择优策略）\n2. 完整包含 v1.2.0 全部新特性：靠近感应 HUD、地图数据热更新、Win11 HDR/WGC、异形屏诊断校准工作台、快捷键录制器与全链路性能优化",
     "assetName":  "SilverPalaceMapCompanion.exe",
-    "sha256":  "1d1f86961c44d39782f58ce45afef4b8aa0c6bb837225f77a84dd28c90cffc7b",
-    "size":  17036288,
-    "githubUrl":  "https://github.com/XinLinYu/silver-palace-map-companion/releases/download/v1.2.0/SilverPalaceMapCompanion.exe",
+    "sha256":  "0c3538297b3d245d08c6fe3296fb77c65985e9f414485440a1c3aef32d7d44ea",
+    "size":  17090560,
+    "githubUrl":  "https://github.com/XinLinYu/silver-palace-map-companion/releases/download/v1.2.1/SilverPalaceMapCompanion.exe",
     "mirrorUrls":  [
 
                    ],

@@ -112,7 +112,7 @@ Remove-Item $stageLite -Recurse -Force
 
 # 4. Sync repo root update.json with exact version, size, and SHA-256 for China-direct auto-updater
 $updateJsonPath = Join-Path $root "update.json"
-$existingNotes = "1. 新增靠近自动感应 HUD（实时方位箭头、密码与前置提示、Alt+1~5 秒标与 5 秒撤销）`n2. 上游地图数据自动检测与无感热更新`n3. Win11 HDR 自动检测与 WGC 保色色调映射截屏后端`n4. 异形屏（21:9/16:10）小地图自动适配与定位诊断校准工作台`n5. 快捷键按键录制器与系统/HUD 热键冲突阻断，同步大幅优化追踪与大地图对齐性能"
+$existingNotes = "1. 修复自动更新检测受 jsDelivr 12 小时旧缓存抢跑导致首次检测不到新版本的问题（新增国内直连无缓存新鲜源与版本择优策略）`n2. 完整包含 v1.2.0 全部新特性：靠近感应 HUD、地图数据热更新、Win11 HDR/WGC、异形屏诊断校准工作台、快捷键录制器与全链路性能优化"
 $existingMirrors = @()
 if (Test-Path $updateJsonPath) {
     try {

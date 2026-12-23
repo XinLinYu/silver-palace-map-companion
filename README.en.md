@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Version-v1.2.0-3b82f6?style=flat-square" alt="Version v1.2.0" />
+  <img src="https://img.shields.io/badge/Version-v1.2.1-3b82f6?style=flat-square" alt="Version v1.2.1" />
   <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11-00a6ee?style=flat-square" alt="Windows 10/11" />
   <img src="https://img.shields.io/badge/Safety-0%20injection%20%C2%B7%200%20memory%20access%20%C2%B7%200%20decompilation-10b981?style=flat-square" alt="0 injection · 0 memory access · 0 decompilation" />
   <a href="LICENSE">
@@ -147,8 +147,8 @@ Every collectible is pre-tagged by height, **relative to your current floor** (g
 ## Quick Start
 
 1. **Download**: grab the latest build from the [Releases page](https://github.com/XinLinYu/silver-palace-map-companion/releases/latest):
-   - **Full offline edition (`SilverPalaceMapCompanion-v1.2.0-win-x64-full.zip`, recommended)**: bundles the offline map tiles and all 1,629 markers. **Extract the entire archive** to any folder first, then double-click `白银之城全收集地图助手.exe` (do not launch directly inside the ZIP or pull out only the `.exe`).
-   - **Lightweight single-file edition (`SilverPalaceMapCompanion-v1.2.0-win-x64-lite.zip`)**: executable only; on first launch click **One-Click Download Map Data** (~7 MB) to pull the core pack in seconds.
+   - **Full offline edition (`SilverPalaceMapCompanion-v1.2.1-win-x64-full.zip`, recommended)**: bundles the offline map tiles and all 1,629 markers. **Extract the entire archive** to any folder first, then double-click `白银之城全收集地图助手.exe` (do not launch directly inside the ZIP or pull out only the `.exe`).
+   - **Lightweight single-file edition (`SilverPalaceMapCompanion-v1.2.1-win-x64-lite.zip`)**: executable only; on first launch click **One-Click Download Map Data** (~7 MB) to pull the core pack in seconds.
 2. **Set game window mode**: in Silver Palace display settings, choose **Borderless Windowed** or **Windowed** so the map overlay can float reliably above the game.
 3. **Wait for first-time indexing**: the first launch spends about **5–10 seconds** preparing the local positioning index; once ready, every subsequent launch starts up instantaneously.
 4. **Start exploring**: press `Alt + M` anytime to show or hide the map, right-click markers as you collect them, and cruise to 100% completion.

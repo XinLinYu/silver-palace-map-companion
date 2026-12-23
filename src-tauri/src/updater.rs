@@ -3,16 +3,34 @@ use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 use tokio::task::JoinSet;
 
-/// Repository-hosted update manifest URLs ordered with domestic-accessible CDN mirrors first.
+/// Fresh, low-latency manifest endpoints (China-direct raw proxies + direct GitHub raw)
+/// with 0–5 minute freshness so newly published releases are detected immediately on first launch.
+pub const UPDATE_MANIFEST_FRESH_URLS: &[&str] = &[
+    "https://gh-proxy.com/https://raw.githubusercontent.com/XinLinYu/silver-palace-map-companion/main/update.json",
+    "https://hk.gh-proxy.com/https://raw.githubusercontent.com/XinLinYu/silver-palace-map-companion/main/update.json",
+    "https://v6.gh-proxy.com/https://raw.githubusercontent.com/XinLinYu/silver-palace-map-companion/main/update.json",
+    "https://raw.githubusercontent.com/XinLinYu/silver-palace-map-companion/main/update.json",
+];
+
+/// jsDelivr package metadata API (5-minute TTL, China-direct) used to discover the latest git tag
+/// and fetch its immutable `@v<tag>/update.json` without 12-hour `@main` branch staleness.
+const JSDELIVR_TAGS_API_URL: &str =
+    "https://data.jsdelivr.com/v1/packages/gh/XinLinYu/silver-palace-map-companion";
+const JSDELIVR_TAG_MANIFEST_BASES: &[&str] = &[
+    "https://gcore.jsdelivr.net/gh/XinLinYu/silver-palace-map-companion@",
+    "https://cdn.jsdelivr.net/gh/XinLinYu/silver-palace-map-companion@",
+];
+
+/// Stale-prone `@main` jsDelivr CDN mirrors (12h edge cache). Kept strictly as a last-resort
+/// fallback: a cached `@main` response can never preempt in-flight fresh sources.
 pub const UPDATE_MANIFEST_URLS: &[&str] = &[
+    "https://cdn.jsdelivr.net/gh/XinLinYu/silver-palace-map-companion@main/update.json",
     "https://gcore.jsdelivr.net/gh/XinLinYu/silver-palace-map-companion@main/update.json",
     "https://testingcf.jsdelivr.net/gh/XinLinYu/silver-palace-map-companion@main/update.json",
     "https://fastly.jsdelivr.net/gh/XinLinYu/silver-palace-map-companion@main/update.json",
-    "https://cdn.jsdelivr.net/gh/XinLinYu/silver-palace-map-companion@main/update.json",
-    "https://raw.githubusercontent.com/XinLinYu/silver-palace-map-companion/main/update.json",
 ];
 
 /// Built-in domestic GitHub Release acceleration proxies (can also be overridden/extended dynamically
@@ -81,13 +99,6 @@ impl UpdateStatusPayload {
             checked_at_ms: None,
         }
     }
-}
-
-fn now_epoch_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
 }
 
 /// Parses a `v1.2.3` / `1.2.3-beta.1` semantic version string into `(major, minor, patch)`.
@@ -239,41 +250,231 @@ fn build_dual_http_clients(
     Ok((direct, system))
 }
 
-/// Concurrently races domestic jsDelivr mirrors + upstream fallback (both direct & system proxy)
-/// to fetch and parse `update.json` reliably from Mainland China without requiring a VPN.
+#[derive(Debug, Clone)]
+struct ManifestProbeHit {
+    manifest: UpdateManifest,
+    is_fresh: bool,
+}
+
+fn pick_higher_manifest(
+    current_best: Option<UpdateManifest>,
+    candidate: UpdateManifest,
+) -> UpdateManifest {
+    match current_best {
+        None => candidate,
+        Some(best) => {
+            let cand_ver = parse_semver_triplet(&candidate.version);
+            let best_ver = parse_semver_triplet(&best.version);
+            if cand_ver > best_ver {
+                candidate
+            } else {
+                best
+            }
+        }
+    }
+}
+
+/// Parses `data.jsdelivr.com/v1/packages/gh/...` JSON and returns the highest semver version tag.
+pub fn parse_jsdelivr_latest_version_tag(body: &str) -> Option<String> {
+    let val: serde_json::Value = serde_json::from_str(body).ok()?;
+    let versions = val.get("versions")?.as_array()?;
+    let mut best: Option<((u64, u64, u64), String)> = None;
+    for entry in versions {
+        let Some(ver_str) = entry.get("version").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let Some(triplet) = parse_semver_triplet(ver_str) else {
+            continue;
+        };
+        let replace = best.as_ref().map(|(b, _)| triplet > *b).unwrap_or(true);
+        if replace {
+            let trimmed = ver_str.trim();
+            let tag = if trimmed.starts_with('v') || trimmed.starts_with('V') {
+                trimmed.to_string()
+            } else {
+                format!("v{}", trimmed)
+            };
+            best = Some((triplet, tag));
+        }
+    }
+    best.map(|(_, tag)| tag)
+}
+
+async fn fetch_manifest_url(client: &reqwest::Client, url: &str) -> Option<UpdateManifest> {
+    let resp = tokio::time::timeout(
+        Duration::from_secs(6),
+        client
+            .get(url)
+            .header("Cache-Control", "no-cache")
+            .header("Pragma", "no-cache")
+            .send(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let text = tokio::time::timeout(Duration::from_secs(4), resp.text())
+        .await
+        .ok()?
+        .ok()?;
+    let parsed = serde_json::from_str::<UpdateManifest>(&text).ok()?;
+    parse_semver_triplet(&parsed.version)?;
+    Some(parsed)
+}
+
+async fn fetch_tag_pinned_jsdelivr_manifest(client: &reqwest::Client) -> Option<UpdateManifest> {
+    let resp = tokio::time::timeout(
+        Duration::from_secs(5),
+        client
+            .get(JSDELIVR_TAGS_API_URL)
+            .header("Cache-Control", "no-cache")
+            .send(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let body = tokio::time::timeout(Duration::from_secs(4), resp.text())
+        .await
+        .ok()?
+        .ok()?;
+    let tag = parse_jsdelivr_latest_version_tag(&body)?;
+    for &base in JSDELIVR_TAG_MANIFEST_BASES {
+        let url = format!("{}{}/update.json", base, tag);
+        if let Some(manifest) = fetch_manifest_url(client, &url).await {
+            return Some(manifest);
+        }
+    }
+    None
+}
+
+async fn collect_best_manifest(
+    mut set: JoinSet<Option<ManifestProbeHit>>,
+    current_version: &str,
+    fresh_newer_settle: Duration,
+    fresh_uptodate_settle: Duration,
+    cdn_newer_settle: Duration,
+    cdn_fallback_wait: Duration,
+) -> Result<UpdateManifest, String> {
+    let mut best: Option<UpdateManifest> = None;
+    let mut fresh_hit = false;
+    let mut settle_deadline: Option<tokio::time::Instant> = None;
+
+    let clamp_deadline =
+        |cur: Option<tokio::time::Instant>, candidate: tokio::time::Instant| -> Option<tokio::time::Instant> {
+            Some(match cur {
+                Some(existing) => existing.min(candidate),
+                None => candidate,
+            })
+        };
+
+    loop {
+        let next_res = match settle_deadline {
+            Some(dl) => {
+                tokio::select! {
+                    biased;
+                    res = set.join_next() => res,
+                    _ = tokio::time::sleep_until(dl) => break,
+                }
+            }
+            None => set.join_next().await,
+        };
+
+        let Some(res) = next_res else {
+            break;
+        };
+
+        if let Ok(Some(hit)) = res {
+            let now = tokio::time::Instant::now();
+            best = Some(pick_higher_manifest(best, hit.manifest));
+            if hit.is_fresh {
+                fresh_hit = true;
+            }
+            let best_is_newer = best
+                .as_ref()
+                .map(|m| is_newer_version(&m.version, current_version))
+                .unwrap_or(false);
+
+            if fresh_hit && best_is_newer {
+                settle_deadline = clamp_deadline(settle_deadline, now + fresh_newer_settle);
+            } else if fresh_hit {
+                settle_deadline = clamp_deadline(settle_deadline, now + fresh_uptodate_settle);
+            } else if best_is_newer {
+                settle_deadline = clamp_deadline(settle_deadline, now + cdn_newer_settle);
+            } else {
+                // Stale-prone `@main` CDN mirror returned <= current version: NEVER abort fresh
+                // sources early; only arm a generous fallback deadline in case all fresh nodes fail.
+                settle_deadline = clamp_deadline(settle_deadline, now + cdn_fallback_wait);
+            }
+        }
+    }
+
+    set.abort_all();
+    best.ok_or_else(|| "暂时无法连接更新服务，请稍后重试".to_string())
+}
+
+/// Concurrently probes China-direct fresh raw proxies, direct GitHub raw, tag-pinned immutable
+/// jsDelivr, and `@main` CDN fallbacks (both direct & system proxy), always selecting the highest
+/// semantic version and never allowing a stale 12h CDN edge cache to preempt fresh sources.
 pub async fn fetch_latest_manifest() -> Result<UpdateManifest, String> {
     let (direct, system) = build_dual_http_clients(5, 10)?;
-    let cache_bust = now_epoch_ms() / 60_000;
-    let mut set = JoinSet::new();
+    let mut set: JoinSet<Option<ManifestProbeHit>> = JoinSet::new();
 
-    for &base_url in UPDATE_MANIFEST_URLS {
-        let url = format!("{}?t={}", base_url, cache_bust);
+    // 1. Fresh sources: China-direct GitHub raw proxies + direct raw.githubusercontent.com
+    for &base_url in UPDATE_MANIFEST_FRESH_URLS {
         for client in [direct.clone(), system.clone()] {
-            let u = url.clone();
+            let u = base_url.to_string();
             set.spawn(async move {
-                let resp = tokio::time::timeout(Duration::from_secs(7), client.get(&u).send())
+                fetch_manifest_url(&client, &u)
                     .await
-                    .ok()?
-                    .ok()?;
-                if !resp.status().is_success() {
-                    return None;
-                }
-                let text = resp.text().await.ok()?;
-                let parsed = serde_json::from_str::<UpdateManifest>(&text).ok()?;
-                parse_semver_triplet(&parsed.version)?;
-                Some(parsed)
+                    .map(|manifest| ManifestProbeHit {
+                        manifest,
+                        is_fresh: true,
+                    })
             });
         }
     }
 
-    while let Some(res) = set.join_next().await {
-        if let Ok(Some(manifest)) = res {
-            set.abort_all();
-            return Ok(manifest);
+    // 2. Fresh China-direct tag-pinned jsDelivr (`data.jsdelivr.com` -> `@v<latest>/update.json`)
+    for client in [direct.clone(), system.clone()] {
+        set.spawn(async move {
+            fetch_tag_pinned_jsdelivr_manifest(&client)
+                .await
+                .map(|manifest| ManifestProbeHit {
+                    manifest,
+                    is_fresh: true,
+                })
+        });
+    }
+
+    // 3. Stale-prone `@main` jsDelivr mirrors kept purely as last-resort fallback
+    for &base_url in UPDATE_MANIFEST_URLS {
+        for client in [direct.clone(), system.clone()] {
+            let u = base_url.to_string();
+            set.spawn(async move {
+                fetch_manifest_url(&client, &u)
+                    .await
+                    .map(|manifest| ManifestProbeHit {
+                        manifest,
+                        is_fresh: false,
+                    })
+            });
         }
     }
 
-    Err("暂时无法连接更新服务，请稍后重试".to_string())
+    collect_best_manifest(
+        set,
+        CURRENT_APP_VERSION,
+        Duration::from_millis(250),
+        Duration::from_millis(400),
+        Duration::from_millis(650),
+        Duration::from_millis(5500),
+    )
+    .await
 }
 
 pub fn updates_dir(data_dir: &Path) -> PathBuf {
@@ -667,5 +868,127 @@ mod tests {
         assert!(newer.exists(), "newer pre-downloaded pending exe must be preserved");
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn jsdelivr_tags_parser_selects_highest_semver_tag() {
+        let body = r#"{
+            "type": "gh",
+            "name": "XinLinYu/silver-palace-map-companion",
+            "versions": [
+                { "version": "1.0.0" },
+                { "version": "1.2.1" },
+                { "version": "1.1.0" },
+                { "version": "1.2.0" },
+                { "version": "invalid" }
+            ]
+        }"#;
+        assert_eq!(
+            parse_jsdelivr_latest_version_tag(body).as_deref(),
+            Some("v1.2.1")
+        );
+        assert_eq!(parse_jsdelivr_latest_version_tag("{}"), None);
+    }
+
+    #[tokio::test]
+    async fn stale_cdn_response_never_preempts_slower_fresh_newer_manifest() {
+        let make_manifest = |ver: &str| UpdateManifest {
+            version: ver.to_string(),
+            pub_date: "2026-12-23".to_string(),
+            notes: String::new(),
+            asset_name: "SilverPalaceMapCompanion.exe".to_string(),
+            sha256: String::new(),
+            size: 100,
+            github_url: String::new(),
+            mirror_urls: Vec::new(),
+            proxy_prefixes: Vec::new(),
+        };
+
+        // Case 1: Stale `@main` CDN returns current version 1.1.0 immediately (5ms),
+        // while fresh proxy returns 1.2.1 later (90ms) — must NOT abort on stale 1.1.0!
+        let mut set1: JoinSet<Option<ManifestProbeHit>> = JoinSet::new();
+        let m_stale = make_manifest("1.1.0");
+        let m_fresh = make_manifest("1.2.1");
+        set1.spawn(async move {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            Some(ManifestProbeHit {
+                manifest: m_stale,
+                is_fresh: false,
+            })
+        });
+        set1.spawn(async move {
+            tokio::time::sleep(Duration::from_millis(90)).await;
+            Some(ManifestProbeHit {
+                manifest: m_fresh,
+                is_fresh: true,
+            })
+        });
+        let picked1 = collect_best_manifest(
+            set1,
+            "1.1.0",
+            Duration::from_millis(40),
+            Duration::from_millis(60),
+            Duration::from_millis(120),
+            Duration::from_millis(800),
+        )
+        .await
+        .expect("should select fresh manifest");
+        assert_eq!(picked1.version, "1.2.1");
+
+        // Case 2: Stale CDN returns older newer-version 1.2.0 at 5ms, fresh source returns 1.2.1 at 50ms.
+        let mut set2: JoinSet<Option<ManifestProbeHit>> = JoinSet::new();
+        let m_120 = make_manifest("1.2.0");
+        let m_121 = make_manifest("1.2.1");
+        set2.spawn(async move {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            Some(ManifestProbeHit {
+                manifest: m_120,
+                is_fresh: false,
+            })
+        });
+        set2.spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            Some(ManifestProbeHit {
+                manifest: m_121,
+                is_fresh: true,
+            })
+        });
+        let picked2 = collect_best_manifest(
+            set2,
+            "1.1.0",
+            Duration::from_millis(40),
+            Duration::from_millis(60),
+            Duration::from_millis(120),
+            Duration::from_millis(800),
+        )
+        .await
+        .expect("should pick highest semver");
+        assert_eq!(picked2.version, "1.2.1");
+
+        // Case 3: All fresh sources fail, fallback CDN still succeeds gracefully.
+        let mut set3: JoinSet<Option<ManifestProbeHit>> = JoinSet::new();
+        let m_fb = make_manifest("1.2.1");
+        set3.spawn(async move {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            None
+        });
+        set3.spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            Some(ManifestProbeHit {
+                manifest: m_fb,
+                is_fresh: false,
+            })
+        });
+        let picked3 = collect_best_manifest(
+            set3,
+            "1.2.1",
+            Duration::from_millis(40),
+            Duration::from_millis(60),
+            Duration::from_millis(120),
+            Duration::from_millis(200),
+        )
+        .await
+        .expect("fallback should succeed when fresh probes fail");
+        assert_eq!(picked3.version, "1.2.1");
     }
 }
