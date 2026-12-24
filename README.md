@@ -48,11 +48,11 @@
 ## 界面预览
 
 <p align="center">
-  <img src="docs/assets/screenshots/player-trail.jpg" alt="实时人物定位与移动轨迹" width="960" />
+  <img src="docs/assets/screenshots/player-trail.jpg" alt="实时人物定位与走过的路线" width="960" />
   <br />
   <strong>实时人物定位与走过的路线</strong>
   <br />
-  <sub>自动锁定位置和朝向，走过的街巷实时画出轨迹，扫过哪里、前面还有啥一眼看清</sub>
+  <sub>边跑图边自动锁定位置和朝向，走过的街巷实时画出轨迹，扫过哪里、前面还有啥一眼看清</sub>
 </p>
 
 <p align="center">
@@ -60,40 +60,80 @@
   <br />
   <strong>白银城全收集地图总览</strong>
   <br />
-  <sub>覆盖全城 12 个城区与 1,629 处收集点，默认隐藏可刷新采集物，左侧随时筛选分类、看收集进度</sub>
+  <sub>覆盖全城 12 个城区与 1,629 处收集点，默认隐藏可刷新采集物，左侧随时筛选分类、查看收集进度</sub>
+</p>
+
+<p align="center">
+  <img src="docs/assets/screenshots/track-collectible.jpg" alt="追踪收集与一键找最近收集品" width="960" />
+  <br />
+  <strong>追踪收集与一键找最近（Alt + N）</strong>
+  <br />
+  <sub>不知道下一个拿什么，按 Alt + N 自动锁定当前城区最近的未拿点位并画虚线指路，顶部可随时换一个或取消，拿完自动接下一个</sub>
 </p>
 
 <table>
   <tr>
     <td align="center" width="50%">
-      <img src="docs/assets/screenshots/underground-sewer.jpg" alt="地下下水道多层切换与城区进度" />
+      <img src="docs/assets/screenshots/floating-minimap.jpg" alt="悬浮小地图：随视角旋转与固定朝北两种模式" />
       <br />
-      <strong>下水道 7 层自动切换与城区进度</strong>
+      <strong>悬浮小地图与实时指北针</strong>
       <br />
-      <sub>进地下自动切对应楼层（也可手动选 B1～B4），左侧按城区显示收集进度，支持一键飞过去或整区标完</sub>
+      <sub>按 Alt + M 收起大窗即变悬浮小地图，支持随视角旋转（左）或固定朝北（右），平时跑图不挡鼠标，按住 Alt 可拖动、缩放、追踪或右键标收集</sub>
     </td>
     <td align="center" width="50%">
-      <img src="docs/assets/screenshots/elevation-filter.jpg" alt="高度筛选与轨迹设置" />
+      <img src="docs/assets/screenshots/proximity-hud.jpg" alt="靠近提醒 HUD：跑图弹出态与按住 Alt 互动操作态" />
       <br />
-      <strong>高度筛选与轨迹显示</strong>
+      <strong>靠近提醒 HUD 与追踪条</strong>
       <br />
-      <sub>可以只看「高处 / 空中」或「建筑室内」点位，随时调整轨迹保留时长和窗口透明度</sub>
+      <sub>走近未拿点位自动弹出（左），显示追踪目标、方向、高度、4 位密码和前置提示，按 Alt + 1~5 秒标、Alt + X 撤销；按住 Alt 进入互动（右）可点时钟标「稍后再拿」</sub>
     </td>
   </tr>
   <tr>
     <td align="center" width="50%">
-      <img src="docs/assets/screenshots/detail-safe.jpg" alt="点位详情、密码复制与实景位置图" />
+      <img src="docs/assets/screenshots/collect-later.jpg" alt="「稍后再拿」筛选列表、地图时钟角标与原因标记" />
+      <br />
+      <strong>「稍后再拿」标记与集中回看</strong>
+      <br />
+      <sub>拿不到的点位可标成「稍后再拿」并注明原因（缺前置 / 等时间 / 找不到 / 打不过），地图带时钟角标，左侧清单可一键筛选出来集中补拿</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/assets/screenshots/settings-overlay.jpg" alt="分栏设置页：悬浮小地图形态、朝向与靠近提醒距离滑块" />
+      <br />
+      <strong>分栏设置：小地图与提醒距离</strong>
+      <br />
+      <sub>5 个分类清晰整理、改完自动保存，可切换悬浮小地图或小浮球、调整小地图透明度，并用 20%–80% 滑块自由设定靠近提醒的距离</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/assets/screenshots/underground-sewer.jpg" alt="地下下水道多层切换与城区收集进度" />
+      <br />
+      <strong>下水道 7 层自动切换与城区进度</strong>
+      <br />
+      <sub>进地下自动切对应楼层（也可手动选地下一层～四层），左侧按城区显示收集进度，支持一键前往或整区标完</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/assets/screenshots/elevation-filter.jpg" alt="高度筛选与走过轨迹设置" />
+      <br />
+      <strong>高度筛选与轨迹设置</strong>
+      <br />
+      <sub>在「显示与轨迹」中可一键只看「高处 / 空中」或「建筑室内」点位，也能随时调整轨迹保留时长和主窗口不透明度</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/assets/screenshots/detail-safe.jpg" alt="点位详情、4 位保险箱密码、实景截图与追踪收集按钮" />
       <br />
       <strong>点位详情、4 位密码与实景截图</strong>
       <br />
-      <sub>左键点开任意图标看文字提示、实景位置图（可点开放大）和 4 位保险箱密码（一键复制），也能写备忘或改高度</sub>
+      <sub>左键点开任意图标看文字提示、实景位置图（可点开放大）和 4 位密码（一键复制），可直接点「追踪收集」「稍后再拿」或手动改高度、写备忘</sub>
     </td>
     <td align="center" width="50%">
-      <img src="docs/assets/screenshots/search-passcode.jpg" alt="全城搜索与密码查找" />
+      <img src="docs/assets/screenshots/search-passcode.jpg" alt="全城搜索与 4 位密码直达" />
       <br />
       <strong>全城搜索与密码直达</strong>
       <br />
-      <sub>顶部搜索框可直接搜宝箱名、城区名、编号或输入 4 位密码，按回车直接飞到对应位置</sub>
+      <sub>顶部搜索框可直接搜宝箱名、城区名、编号或输入「密码」与 4 位数字，按回车直接飞到对应位置</sub>
     </td>
   </tr>
 </table>
@@ -143,7 +183,7 @@
 
 - 重叠在同一个位置的多个点位会自动从高到低排好，点开详情就能逐个切着看。
 - **清点很顺手**：左键看攻略和密码、右键秒标已收集（5 秒可撤销）、按住 `Shift` 左键拖框批量标完；4 种会刷新的采集物默认隐藏。
-- **设置清晰、改完即存**：设置按「小地图与提醒 / 显示与轨迹 / 定位与校准 / 快捷键与外观 / 数据与备份」5 类整理，支持暗色 / 亮色模式、6 套强调色；改快捷键直接按键录制，自动拦截冲突键位。
+- **设置清晰、改完即存**：设置按「小地图与 HUD / 显示与轨迹 / 定位与校准 / 快捷键与外观 / 数据与更新」5 类整理，支持暗色 / 亮色模式、6 套强调色；改快捷键直接按键录制，自动拦截冲突键位。
 - **地图与软件双自动更新**：启动后后台静默同步最新点位和截图，不用重启；软件有新版本时后台静默下载，可点顶部按钮立即重启升级，没点的话下次打开也会自动完成替换，离线地图和收集进度全保留。
 - **进度安全放本机**：支持随时导出 / 导入并与网页版 **Gucia Library** 互通（包含备忘、改标高度和「稍后再拿」）；每次导入、重置或批量操作前自动留存最近 **5 份备份**，随时可恢复。
 
@@ -214,7 +254,7 @@
 <details>
 <summary><strong>换电脑或重装系统怎么迁移进度？</strong></summary>
 
-进度全存在本机，不上传任何服务器。换机前在 **「设置 → 数据与备份」** 点 **「导出」** 存一份文件，在新电脑点 **「导入」** 即可完整恢复（包含备忘、改标高度和「稍后再拿」），也兼容网页版 **Gucia Library**。
+进度全存在本机，不上传任何服务器。换机前在 **「设置 → 数据与更新」** 点 **「导出」** 存一份文件，在新电脑点 **「导入」** 即可完整恢复（包含备忘、改标高度和「稍后再拿」），也兼容网页版 **Gucia Library**。
 </details>
 
 ---

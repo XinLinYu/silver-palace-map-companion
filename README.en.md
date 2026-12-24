@@ -63,7 +63,47 @@
   <sub>All 12 districts and 1,629 collectibles (respawning gathering nodes hidden by default), with a sidebar checklist to filter and track progress</sub>
 </p>
 
+<p align="center">
+  <img src="docs/assets/screenshots/track-collectible.jpg" alt="Track Collectible and Find Nearest (Alt + N)" width="960" />
+  <br />
+  <strong>Track Collectible & Find Nearest (Alt + N)</strong>
+  <br />
+  <sub>Press Alt + N anytime to lock onto the nearest uncollected item in your current district with a live guide line and top status bar — skip or cancel anytime, or let it advance automatically when collected</sub>
+</p>
+
 <table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/assets/screenshots/floating-minimap.jpg" alt="Floating Minimap in rotate-with-view and fixed-north modes" />
+      <br />
+      <strong>Floating Minimap & live compass</strong>
+      <br />
+      <sub>Press Alt + M to collapse into a Floating Minimap supporting rotate-with-view (left) or fixed north (right). Click-through while playing; hold Alt to drag, resize, zoom, track, or right-click to mark collected</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/assets/screenshots/proximity-hud.jpg" alt="Proximity HUD in gameplay passthrough and Alt interactive modes" />
+      <br />
+      <strong>Proximity HUD & tracked target bar</strong>
+      <br />
+      <sub>Pops up near uncollected items (left) with tracked target, arrows, heights, 4-digit passcodes, Alt + 1~5 quick-mark, and Alt + X undo; hold Alt for interactive controls (right) to mark items "Collect Later"</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/assets/screenshots/collect-later.jpg" alt="Collect Later filter list, clock map badges, and reason tags" />
+      <br />
+      <strong>"Collect Later" tags & sidebar filter</strong>
+      <br />
+      <sub>Tag blocked or timed items as "Collect Later" with a reason (missing prerequisite, wait time, can't find, too tough) — marked with clock icons on the map and filterable in one click from the sidebar</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/assets/screenshots/settings-overlay.jpg" alt="Grouped settings panel for Floating Minimap and HUD distance slider" />
+      <br />
+      <strong>Grouped Settings: minimap & alert distance</strong>
+      <br />
+      <sub>Organized into 5 auto-saving tabs: switch between Floating Minimap and mini orb, adjust opacity and orientation, and tune Proximity HUD distance with a 20%–80% slider</sub>
+    </td>
+  </tr>
   <tr>
     <td align="center" width="50%">
       <img src="docs/assets/screenshots/underground-sewer.jpg" alt="Underground sewer layers and district progress" />
@@ -73,20 +113,20 @@
       <sub>Auto-switches floors when you enter the sewers (manual B1–B4 also available), with per-district progress and one-click jump or mark-all</sub>
     </td>
     <td align="center" width="50%">
-      <img src="docs/assets/screenshots/elevation-filter.jpg" alt="Height filter and trail settings" />
+      <img src="docs/assets/screenshots/elevation-filter.jpg" alt="Height filter and movement trail settings" />
       <br />
       <strong>Height filters & trail controls</strong>
       <br />
-      <sub>Show only "High / Sky" or "Indoor" items, and adjust trail length or window opacity anytime</sub>
+      <sub>Filter to "High / Sky" or "Indoor" items in Display & Trail settings, and adjust trail length or window opacity anytime</sub>
     </td>
   </tr>
   <tr>
     <td align="center" width="50%">
-      <img src="docs/assets/screenshots/detail-safe.jpg" alt="Marker details, passcodes and location photos" />
+      <img src="docs/assets/screenshots/detail-safe.jpg" alt="Marker details, passcodes, location photo, and quick actions" />
       <br />
       <strong>Marker details, 4-digit passcodes & screenshots</strong>
       <br />
-      <sub>Left-click any marker for tips, an in-game location photo (click to zoom), and 4-digit safe passcode (one-click copy), plus custom notes and height edits</sub>
+      <sub>Left-click any marker for tips, an in-game location photo (click to zoom), 4-digit safe passcode (one-click copy), Track Collectible / Collect Later buttons, custom notes, and height edits</sub>
     </td>
     <td align="center" width="50%">
       <img src="docs/assets/screenshots/search-passcode.jpg" alt="City-wide search and passcode lookup" />
@@ -143,7 +183,7 @@ All **1,629 collectibles** are tagged by height relative to your current floor (
 
 - Stacked markers at the same spot sort from top to bottom so you can step through them easily.
 - **Fast progress tracking**: left-click for notes and passcodes, right-click to mark collected (5-second undo), `Shift + Drag` to box-select and mark a whole area. The 4 respawning resource types stay hidden by default.
-- **Organized settings**: grouped into 5 tabs (Minimap & HUD, Display & Trail, Tracking & Calibration, Hotkeys & Theme, Data & Backups) with instant auto-save, dark/light themes, 6 accent colors, and click-to-record hotkeys with conflict checks.
+- **Organized settings**: grouped into 5 tabs (Minimap & HUD, Display & Trail, Tracking & Calibration, Hotkeys & Theme, Data & Updates) with instant auto-save, dark/light themes, 6 accent colors, and click-to-record hotkeys with conflict checks.
 - **Automatic map & app updates**: new community markers refresh silently in the background without restarting. App updates also download in the background — click the top update icon to restart now, or let it apply automatically the next time you launch. Your map files and progress stay untouched.
 - **Local saves & backups**: everything stays on your PC. Export/import works with the web **Gucia Library** (including notes, custom heights, and "Collect Later"), and the last **5 backups** are saved automatically before any import, reset, or batch change.
 
@@ -214,7 +254,7 @@ Updates are automatic. Map markers refresh silently in the background without re
 <details>
 <summary><strong>How do I move my progress to another PC?</strong></summary>
 
-Everything is stored locally and never uploaded. Go to **Settings → Data & Backups → Export** to save a file, then **Import** it on your new PC (keeps notes, custom height tags, and "Collect Later" items). It also works with the web **Gucia Library**.
+Everything is stored locally and never uploaded. Go to **Settings → Data & Updates → Export** to save a file, then **Import** it on your new PC (keeps notes, custom height tags, and "Collect Later" items). It also works with the web **Gucia Library**.
 </details>
 
 ---
