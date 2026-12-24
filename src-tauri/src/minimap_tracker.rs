@@ -67,6 +67,11 @@ impl TrackingAvailabilityTracker {
         }
     }
 
+    #[inline]
+    pub fn status_str(&self) -> &'static str {
+        self.status
+    }
+
     pub fn is_unavailable(&self) -> bool {
         self.status == "unavailable"
     }
@@ -1613,5 +1618,20 @@ mod tests {
         // Game closed -> idle
         let p_idle = av.on_idle().expect("unavailable -> idle");
         assert_eq!(p_idle.status, "idle");
+        assert_eq!(av.status_str(), "idle");
+    }
+
+    #[test]
+    fn tracking_availability_status_str_matches_payload_across_transitions() {
+        let mut av = TrackingAvailabilityTracker::new();
+        assert_eq!(av.status_str(), "idle");
+        av.on_matched();
+        assert_eq!(av.status_str(), "tracking");
+        av.on_in_room();
+        assert_eq!(av.status_str(), "in_room");
+        av.confirm_unavailable();
+        assert_eq!(av.status_str(), "unavailable");
+        av.on_idle();
+        assert_eq!(av.status_str(), "idle");
     }
 }

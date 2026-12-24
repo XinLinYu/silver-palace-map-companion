@@ -1,3 +1,5 @@
+import '../styles-hud.css';
+
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { elevationBadgeSvg } from '../elevationIcons';
@@ -9,6 +11,7 @@ import type {
   HudGeometry,
   ProximityHudItem,
   ProximityHudPayload,
+  ProximityHudPinnedItem,
   ThemeChangedPayload,
   ThemeMode,
 } from '../types';
@@ -29,6 +32,7 @@ export class ProximityHud {
   private regionEl!: HTMLElement;
   private statusEl!: HTMLElement;
   private conflictBannerEl!: HTMLElement;
+  private pinHostEl!: HTMLElement;
   private listEl!: HTMLElement;
   private undoHostEl!: HTMLElement;
   private noticeEl!: HTMLElement;
@@ -48,6 +52,8 @@ export class ProximityHud {
     resizing: boolean;
   } | null = null;
   private lastSentVisibleHeight = 180;
+  private resizeSyncTimer: number | null = null;
+  private lastPinStructureKey = '';
   private lastStructureKey = '';
   private lastUndoKey = '';
   private resizeObserver: ResizeObserver | null = null;
@@ -69,6 +75,7 @@ export class ProximityHud {
     hotkeyModifier: 'Alt',
     hotkeyConflictSlots: [],
     undoHotkeyConflict: false,
+    pinned: null,
     items: [],
     undo: null,
     updatedAtMs: 0,
@@ -88,13 +95,13 @@ export class ProximityHud {
         <div class="hud-window is-passthrough" id="hudWindow">
           <div class="hud-header" id="hudDragBar">
             <div class="hud-header-left">
-              <span class="hud-status-dot" aria-hidden="true"></span>
               <span class="hud-header-title">附近未收集</span>
               <span class="hud-header-region" id="hudRegionText"></span>
             </div>
             <span class="hud-header-badge" id="hudStatusBadge"></span>
           </div>
           <div class="hud-conflict-banner" id="hudConflictBanner" hidden></div>
+          <div class="hud-pin-host" id="hudPinHost" hidden></div>
           <div class="hud-list" id="hudList"></div>
           <div class="hud-resize-edge is-left" data-resize="left" title="拖拽调节容器宽度"></div>
           <div class="hud-resize-edge is-right" data-resize="right" title="拖拽调节容器宽度"></div>
@@ -116,6 +123,7 @@ export class ProximityHud {
     this.regionEl = this.host.querySelector('#hudRegionText') as HTMLElement;
     this.statusEl = this.host.querySelector('#hudStatusBadge') as HTMLElement;
     this.conflictBannerEl = this.host.querySelector('#hudConflictBanner') as HTMLElement;
+    this.pinHostEl = this.host.querySelector('#hudPinHost') as HTMLElement;
     this.listEl = this.host.querySelector('#hudList') as HTMLElement;
     this.undoHostEl = this.host.querySelector('#hudUndoHost') as HTMLElement;
     this.noticeEl = this.host.querySelector('#hudNotice') as HTMLElement;
@@ -159,6 +167,7 @@ export class ProximityHud {
       this.applyTheme(boot.themeMode, boot.accentPreset);
       this.interactive = boot.interactive;
       this.geom = boot.geometry;
+      this.lastSentVisibleHeight = boot.geometry.visibleHeight;
       this.snapshot = boot.snapshot;
       this.applyContainerStyle();
       this.applyInteractiveClasses();
@@ -201,7 +210,8 @@ export class ProximityHud {
       return;
     }
     this.statusEl.classList.remove('is-accent');
-    const n = this.snapshot.items.length;
+    const pinSlots = this.snapshot.pinned?.slotIndex !== null && this.snapshot.pinned?.slotIndex !== undefined ? 1 : 0;
+    const n = pinSlots + this.snapshot.items.length;
     if (!this.snapshot.hotkeyEnabled || n === 0) {
       this.statusEl.textContent = '穿透态';
     } else {
@@ -225,13 +235,14 @@ export class ProximityHud {
   }
 
   private renderSnapshot(): void {
-    const { visible, items, regionLabel, undo } = this.snapshot;
+    const { visible, pinned, items, regionLabel, undo } = this.snapshot;
     this.rootEl.classList.toggle('is-visible', visible);
-    this.cardEl.hidden = items.length === 0;
+    const hasCardBody = Boolean(pinned) || items.length > 0;
+    this.cardEl.hidden = !hasCardBody;
     this.regionEl.textContent = regionLabel;
     this.updateHeaderBadge();
     this.renderSlotConflictBanner();
-
+    this.renderPinnedCard(pinned);
     this.renderUndoBar(undo);
 
     if (items.length === 0) {
@@ -252,6 +263,144 @@ export class ProximityHud {
     }
 
     this.syncNativeVisibleHeight(false);
+  }
+
+  private renderPinnedCard(pinned: ProximityHudPinnedItem | null): void {
+    if (!pinned) {
+      if (this.lastPinStructureKey !== 'none') {
+        this.lastPinStructureKey = 'none';
+        this.pinHostEl.hidden = true;
+        this.pinHostEl.innerHTML = '';
+      }
+      return;
+    }
+
+    const showKbd = this.snapshot.hotkeyEnabled && pinned.slotIndex !== null;
+    const conflictSet = new Set(this.snapshot.hotkeyConflictSlots ?? []);
+    const isConflict = pinned.slotIndex !== null && conflictSet.has(pinned.slotIndex);
+    const key = [
+      pinned.markerId,
+      pinned.slotIndex ?? 'x',
+      pinned.itemId,
+      pinned.name,
+      pinned.elevationLevel,
+      pinned.elevationShortLabel,
+      pinned.stage,
+      pinned.stageLabel,
+      pinned.stageSubtext ?? '',
+      pinned.passwords.join('/'),
+      showKbd ? '1' : '0',
+      isConflict ? '1' : '0',
+    ].join('|');
+
+    this.pinHostEl.hidden = false;
+    if (key === this.lastPinStructureKey) {
+      this.patchPinnedMetricsInPlace(pinned);
+      return;
+    }
+    this.lastPinStructureKey = key;
+
+    const prefix = this.snapshot.hotkeyModifier || 'Alt';
+    const elevTag =
+      pinned.stage === 'to_sewer_entry'
+        ? '入口'
+        : pinned.elevationLevel === 'unknown'
+          ? '存疑?'
+          : pinned.elevationShortLabel;
+    const elevCls = pinned.stage === 'to_sewer_entry' ? 'is-low' : `is-${pinned.elevationLevel}`;
+    const kbdHtml =
+      showKbd && pinned.slotIndex !== null
+        ? `<span class="hud-kbd${isConflict ? ' is-conflict' : ''}"${
+            isConflict ? ` title="${escapeHtml(`${prefix}+${pinned.slotIndex + 1} 已被其他程序占用`)}"` : ''
+          }>${pinned.slotIndex + 1}</span>`
+        : '';
+
+    let subStripHtml = '';
+    if (pinned.stage === 'to_sewer_entry' || pinned.stage === 'switch_floor') {
+      subStripHtml = `
+        <div class="hud-pin-sub is-sewer">
+          <span class="hud-pin-sub-label">${pinned.stage === 'to_sewer_entry' ? '地下入口' : '跨层提示'}</span>
+          <span class="hud-pin-sub-val">${escapeHtml(pinned.stageSubtext ?? pinned.stageLabel)}</span>
+        </div>
+      `;
+    } else if (pinned.passwords.length > 0) {
+      subStripHtml = `
+        <div class="hud-pwd-strip">
+          <span class="hud-pwd-label">保险箱密码</span>
+          <span class="hud-pwd-code">${escapeHtml(pinned.passwords.join(' / '))}</span>
+        </div>
+      `;
+    }
+
+    this.pinHostEl.innerHTML = `
+      <div class="hud-pin-card" data-pin-marker-id="${escapeHtml(pinned.markerId)}">
+        <div class="hud-pin-head">
+          <div class="hud-pin-status">
+            <span class="hud-pin-ic">${iconHtml('navigation', 12)}</span>
+            <span class="hud-pin-stage">${escapeHtml(pinned.stageLabel)}</span>
+          </div>
+          <div class="hud-pin-actions">
+            <button type="button" class="hud-pin-act-btn" data-pin-skip="1" title="换一个最近收集品">换一个</button>
+            <button type="button" class="hud-pin-act-btn is-muted" data-pin-clear="1" title="取消追踪收集">取消</button>
+          </div>
+        </div>
+        <div class="hud-row-top hud-pin-body">
+          ${kbdHtml}
+          <span class="hud-medallion-slot">${renderNativeMedallionHtml(pinned.itemId, 26, false)}</span>
+          <div class="hud-row-main">
+            <div class="hud-row-headline">
+              <span class="hud-row-name" title="${escapeHtml(pinned.name)}">${escapeHtml(pinned.name)}</span>
+              <span class="hud-elev-chip ${escapeHtml(elevCls)}">${elevationBadgeSvg(pinned.stage === 'to_sewer_entry' ? 'low' : pinned.elevationLevel, 11)}<span>${escapeHtml(elevTag)}</span></span>
+            </div>
+            <div class="hud-row-dir hud-pin-dir" data-dir-mode="${pinned.showArrow ? 'arrow' : 'text'}">${renderPinnedDirectionHtml(pinned)}</div>
+          </div>
+          <button type="button" class="hud-check-btn" data-quick-mark="${escapeHtml(pinned.markerId)}" title="标为已收集">
+            ${iconHtml('check', 13)}
+          </button>
+        </div>
+        ${subStripHtml}
+      </div>
+    `;
+  }
+
+  private patchPinnedMetricsInPlace(pinned: ProximityHudPinnedItem): void {
+    const dirEl = this.pinHostEl.querySelector<HTMLElement>('.hud-pin-dir');
+    if (!dirEl) return;
+    const mode = pinned.showArrow ? 'arrow' : 'text';
+    if (dirEl.dataset.dirMode !== mode) {
+      dirEl.dataset.dirMode = mode;
+      dirEl.innerHTML = renderPinnedDirectionHtml(pinned);
+      return;
+    }
+    if (mode === 'arrow') {
+      const arrowEl = dirEl.querySelector<SVGElement>('.hud-dir-arrow');
+      const labelEl = dirEl.querySelector<HTMLElement>('.hud-dir-label');
+      const distEl = dirEl.querySelector<HTMLElement>('.hud-tier-sep');
+      if (arrowEl) {
+        const prevRaw = Number(arrowEl.dataset.unwrappedDeg);
+        const nextDeg = Number.isFinite(prevRaw)
+          ? unwrapAngleDeg(prevRaw, pinned.relDeg)
+          : pinned.relDeg;
+        arrowEl.dataset.unwrappedDeg = String(nextDeg);
+        arrowEl.style.transform = `rotate(${nextDeg}deg)`;
+      }
+      if (labelEl && labelEl.textContent !== pinned.dirLabel) {
+        labelEl.textContent = pinned.dirLabel;
+      }
+      const nextDist = `· ${pinned.distanceText}`;
+      if (distEl && distEl.textContent !== nextDist) {
+        distEl.textContent = nextDist;
+      }
+    } else {
+      const span = dirEl.firstElementChild as HTMLElement | null;
+      const txt =
+        pinned.dirLabel === pinned.distanceText
+          ? pinned.dirLabel
+          : `${pinned.dirLabel} · ${pinned.distanceText}`;
+      if (span && span.textContent !== txt) {
+        span.textContent = txt;
+      }
+    }
   }
 
   private patchDynamicMetricsInPlace(items: ProximityHudItem[]): void {
@@ -300,7 +449,10 @@ export class ProximityHud {
     const conflicts = this.snapshot.hotkeyEnabled
       ? (this.snapshot.hotkeyConflictSlots ?? [])
       : [];
-    if (conflicts.length === 0 || this.snapshot.items.length === 0) {
+    const hasSlots =
+      this.snapshot.items.length > 0 ||
+      (this.snapshot.pinned?.slotIndex !== null && this.snapshot.pinned?.slotIndex !== undefined);
+    if (conflicts.length === 0 || !hasSlots) {
       this.conflictBannerEl.hidden = true;
       this.conflictBannerEl.innerHTML = '';
       return;
@@ -320,12 +472,13 @@ export class ProximityHud {
     const conflictSet = new Set(this.snapshot.hotkeyConflictSlots ?? []);
     const html = items
       .map((item, idx) => {
+        const slotIdx = item.slotIndex;
         const elevTag = item.elevationLevel === 'unknown' ? '存疑?' : item.elevationShortLabel;
-        const isConflict = conflictSet.has(idx);
+        const isConflict = conflictSet.has(slotIdx);
         const kbdHtml = showKbd
           ? `<span class="hud-kbd${isConflict ? ' is-conflict' : ''}"${
-              isConflict ? ` title="${escapeHtml(`${prefix}+${idx + 1} 已被其他程序占用`)}"` : ''
-            }>${idx + 1}</span>`
+              isConflict ? ` title="${escapeHtml(`${prefix}+${slotIdx + 1} 已被其他程序占用`)}"` : ''
+            }>${slotIdx + 1}</span>`
           : '';
         const pwdHtml =
           item.passwords.length > 0
@@ -357,7 +510,7 @@ export class ProximityHud {
           : '';
 
         return `
-          <div class="hud-row ${idx === 0 ? 'is-primary' : ''}${item.isDemoted ? ' is-demoted' : ''}" data-marker-id="${escapeHtml(item.id)}">
+          <div class="hud-row ${idx === 0 && !this.snapshot.pinned ? 'is-primary' : ''}${item.isDemoted || item.isDeferred ? ' is-demoted' : ''}" data-marker-id="${escapeHtml(item.id)}">
             <div class="hud-row-top">
               ${kbdHtml}
               <span class="hud-medallion-slot">${renderNativeMedallionHtml(item.itemId, 26, false)}</span>
@@ -368,9 +521,14 @@ export class ProximityHud {
                 </div>
                 <div class="hud-row-dir" data-dir-mode="${item.inRoom ? 'room' : !item.showArrow || item.deadzone ? 'deadzone' : 'arrow'}">${renderDirectionHtml(item)}</div>
               </div>
-              <button type="button" class="hud-check-btn" data-quick-mark="${escapeHtml(item.id)}" title="标为已收集">
-                ${iconHtml('check', 13)}
-              </button>
+              <div class="hud-row-act-group">
+                <button type="button" class="hud-defer-btn${item.isDeferred ? ' is-active' : ''}" data-quick-defer="${escapeHtml(item.id)}" data-currently-deferred="${item.isDeferred ? '1' : '0'}" title="${item.isDeferred ? '取消稍后再拿' : '稍后再拿（暂不提醒）'}">
+                  ${iconHtml('clock', 12)}
+                </button>
+                <button type="button" class="hud-check-btn" data-quick-mark="${escapeHtml(item.id)}" title="标为已收集">
+                  ${iconHtml('check', 13)}
+                </button>
+              </div>
             </div>
             ${pwdHtml}
             ${warnHtml}
@@ -438,9 +596,17 @@ export class ProximityHud {
   private observeContentHeight(): void {
     if (typeof ResizeObserver === 'undefined') return;
     this.resizeObserver = new ResizeObserver(() => {
-      if (!this.isResizing && !this.isDragging) {
-        this.syncNativeVisibleHeight(false);
+      if (this.isResizing || this.isDragging) return;
+      if (this.resizeSyncTimer !== null) {
+        window.clearTimeout(this.resizeSyncTimer);
       }
+      // Coalesce rapid height changes (e.g. 180ms hover-drawer transition) to avoid Win32 SetWindowPos churn
+      this.resizeSyncTimer = window.setTimeout(() => {
+        this.resizeSyncTimer = null;
+        if (!this.isResizing && !this.isDragging) {
+          this.syncNativeVisibleHeight(false);
+        }
+      }, 32);
     });
     this.resizeObserver.observe(this.rootEl);
   }
@@ -529,10 +695,56 @@ export class ProximityHud {
   }
 
   private bindInteractions(): void {
-    // 1. Click row body (open in main) or quick-mark ✓ button
+    // 0. Pinned tracking card actions (skip / cancel / quick-mark / open in main)
+    this.pinHostEl.addEventListener('click', (e) => {
+      if (!this.interactive) return;
+      const target = e.target as HTMLElement | null;
+      if (target?.closest('[data-pin-skip]')) {
+        e.stopPropagation();
+        void invoke('skip_navigation_target');
+        return;
+      }
+      if (target?.closest('[data-pin-clear]')) {
+        e.stopPropagation();
+        void invoke('clear_navigation_target');
+        return;
+      }
+      const markBtn = target?.closest<HTMLButtonElement>('[data-quick-mark]');
+      if (markBtn) {
+        e.stopPropagation();
+        const markerId = markBtn.dataset.quickMark;
+        if (markerId) {
+          void invoke('hud_quick_mark_marker', { markerId });
+        }
+        return;
+      }
+      const card = target?.closest<HTMLElement>('.hud-pin-card[data-pin-marker-id]');
+      const markerId = card?.dataset.pinMarkerId;
+      if (markerId) {
+        void invoke('hud_open_marker_in_main', { markerId });
+      }
+    });
+
+    // 1. Click row body (open in main), quick-defer clock button, or quick-mark ✓ button
     this.listEl.addEventListener('click', (e) => {
       if (!this.interactive) return;
       const target = e.target as HTMLElement | null;
+      const deferBtn = target?.closest<HTMLButtonElement>('[data-quick-defer]');
+      if (deferBtn) {
+        e.stopPropagation();
+        const markerId = deferBtn.dataset.quickDefer;
+        const wasDeferred = deferBtn.dataset.currentlyDeferred === '1';
+        if (markerId) {
+          void invoke('set_marker_deferred', {
+            id: markerId,
+            deferred: !wasDeferred,
+            reason: null,
+          }).then(() => {
+            this.showInlineNotice(wasDeferred ? '已取消「稍后再拿」' : '已标记「稍后再拿」');
+          });
+        }
+        return;
+      }
       const markBtn = target?.closest<HTMLButtonElement>('[data-quick-mark]');
       if (markBtn) {
         e.stopPropagation();
@@ -729,15 +941,35 @@ function renderDirectionHtml(item: ProximityHudItem): string {
   `;
 }
 
+function renderPinnedDirectionHtml(pinned: ProximityHudPinnedItem): string {
+  if (!pinned.showArrow) {
+    const txt =
+      pinned.dirLabel === pinned.distanceText
+        ? pinned.dirLabel
+        : `${pinned.dirLabel} · ${pinned.distanceText}`;
+    return `<span class="hud-tier-strong">${escapeHtml(txt)}</span>`;
+  }
+  return `
+    <span class="hud-dir-accent">
+      <svg class="hud-dir-arrow" data-unwrapped-deg="${pinned.relDeg}" width="11" height="11" viewBox="0 0 16 16" style="transform:rotate(${pinned.relDeg}deg);" fill="currentColor" aria-hidden="true">
+        <path d="M8 2.2L12.6 13.2L8 10.6L3.4 13.2Z"/>
+      </svg>
+      <span class="hud-dir-label">${escapeHtml(pinned.dirLabel)}</span>
+    </span>
+    <span class="hud-tier-sep">· ${escapeHtml(pinned.distanceText)}</span>
+  `;
+}
+
 function buildStructureKey(snap: ProximityHudPayload): string {
   const parts = [
     snap.hotkeyEnabled ? '1' : '0',
     snap.hotkeyModifier,
     (snap.hotkeyConflictSlots ?? []).join(','),
+    snap.pinned ? 'P' : 'N',
   ];
   for (const it of snap.items) {
     parts.push(
-      `${it.id}|${it.itemId}|${it.name}|${it.elevationLevel}|${it.elevationShortLabel}|${it.passwords.join('/')}|${it.warningText ?? ''}|${it.noteExcerpt ?? ''}|${it.image ?? ''}|${it.isDemoted ? 1 : 0}`,
+      `${it.id}|${it.slotIndex}|${it.itemId}|${it.name}|${it.elevationLevel}|${it.elevationShortLabel}|${it.passwords.join('/')}|${it.warningText ?? ''}|${it.noteExcerpt ?? ''}|${it.image ?? ''}|${it.isDemoted ? 1 : 0}|${it.isDeferred ? 1 : 0}`,
     );
   }
   return parts.join(';;');

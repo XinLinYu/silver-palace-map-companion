@@ -15,14 +15,28 @@ export interface MarkerStack {
   repElevation: ResolvedElevation;
   itemElevations: ResolvedElevation[];
   isCollected: boolean;
+  isDeferred?: boolean;
+  deferredReason?: string;
   firstPassword: string | null;
   priority: number;
+  forceShowElevationBadge?: boolean;
 }
 
 export interface CanvasMarkerCallbacks {
   onSelectStack: (rep: MarkerRecord, siblings: MarkerRecord[]) => void;
   onQuickToggleCollected: (rep: MarkerRecord) => void;
+  onQuickToggleDeferred?: (rep: MarkerRecord) => void;
   onClearSelection: () => void;
+}
+
+export interface PickedMarkerSpotlight {
+  markerId: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  borderRadius: number;
+  hasElevationBadge: boolean;
 }
 
 interface ScreenEntry {
@@ -140,7 +154,7 @@ export class CanvasMarkerLayer {
       img.decoding = 'async';
       img.onload = () => {
         this.loadedImages.set(url, img);
-        this.clearSpriteCache();
+        this.clearSpriteCacheForUrl(url);
         this.scheduleRedraw();
         resolve();
       };
@@ -149,6 +163,19 @@ export class CanvasMarkerLayer {
       };
       img.src = url;
     });
+  }
+
+  private clearSpriteCacheForUrl(url: string): void {
+    if (this.spriteCache.size === 0) return;
+    for (const [key, canvas] of this.spriteCache) {
+      const colonIdx = key.indexOf(':');
+      const itemId = colonIdx > 0 ? key.slice(0, colonIdx) : key;
+      if (getVisualSpec(itemId).iconUrl === url) {
+        canvas.width = 0;
+        canvas.height = 0;
+        this.spriteCache.delete(key);
+      }
+    }
   }
 
   private ensureNativeIconsHealthy(): void {
@@ -537,7 +564,7 @@ export class CanvasMarkerLayer {
   ): void {
     const st = entry.stack;
     let badgeKey: SpriteElevationBadge = 'none';
-    if (this.showElevationBadges && st.repElevation.level !== 'ground') {
+    if ((this.showElevationBadges || st.forceShowElevationBadge) && st.repElevation.level !== 'ground') {
       badgeKey =
         st.repElevation.level === 'low' && st.firstPassword ? 'low_bl' : st.repElevation.level;
     }
@@ -557,6 +584,32 @@ export class CanvasMarkerLayer {
     );
 
     const half = drawSize / 2;
+
+    // Deferred CLOCK corner badge at 4:30 bottom-right (uncollected only; zero collision with 10:30/12:00/1:30/6:00)
+    if (st.isDeferred && !st.isCollected) {
+      const bx = entry.x + half * 0.62;
+      const by = entry.y + half * 0.62;
+      const br = Math.max(5.2, Math.min(7.0, drawSize * 0.18));
+      ctx.save();
+      ctx.beginPath();
+      ctx.arc(bx, by, br + 1.1, 0, Math.PI * 2);
+      ctx.fillStyle = 'rgba(5, 8, 15, 0.94)';
+      ctx.fill();
+      ctx.beginPath();
+      ctx.arc(bx, by, br, 0, Math.PI * 2);
+      ctx.fillStyle = '#f59e0b';
+      ctx.fill();
+      ctx.beginPath();
+      ctx.moveTo(bx, by - br * 0.54);
+      ctx.lineTo(bx, by);
+      ctx.lineTo(bx + br * 0.42, by + br * 0.24);
+      ctx.strokeStyle = '#0e1015';
+      ctx.lineWidth = 1.55;
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+      ctx.stroke();
+      ctx.restore();
+    }
 
     // Co-located stack count badge (×N) — flat clean dark pill
     if (st.items.length > 1) {
@@ -712,13 +765,20 @@ export class CanvasMarkerLayer {
       if (hit) {
         e.preventDefault();
         e.stopPropagation();
-        this.callbacks.onQuickToggleCollected(hit.stack.rep);
+        if (e.altKey && this.callbacks.onQuickToggleDeferred) {
+          this.callbacks.onQuickToggleDeferred(hit.stack.rep);
+        } else {
+          this.callbacks.onQuickToggleCollected(hit.stack.rep);
+        }
       }
     });
   }
 
   private showTooltip(entry: ScreenEntry): void {
-    const { items, rep, repElevation, itemElevations } = entry.stack;
+    const { items, rep, repElevation, itemElevations, isDeferred, deferredReason } = entry.stack;
+    const deferTag = isDeferred
+      ? ` · 稍后再拿${deferredReason ? `(${deferredReason})` : ''}`
+      : '';
     const text =
       items.length > 1
         ? `此处重叠 ${items.length} 项：${items
@@ -730,7 +790,7 @@ export class CanvasMarkerLayer {
             .join(' / ')}`
         : `[${formatElevationTooltipPrefix(repElevation)}] ${
             rep.title ? `${rep.name} · ${rep.title}` : rep.name
-          }（右键标已收集）`;
+          }${deferTag}（右键已收集 / Alt+右键稍后再拿）`;
     const wasHidden = this.tooltipEl.hidden;
     if (this.lastTooltipKey === entry.stack.key && this.lastTooltipText === text && !wasHidden) {
       return;
@@ -766,6 +826,137 @@ export class CanvasMarkerLayer {
       this.tooltipEl.classList.remove('is-visible');
       this.tooltipEl.classList.add('is-visible');
     }
+  }
+
+  public pickVisibleMarkerSpotlight(opts: {
+    preferElevationBadge?: boolean;
+    requireElevationBadge?: boolean;
+    avoidLeftPx?: number;
+    excludeMarkerIds?: ReadonlySet<string>;
+  } = {}): PickedMarkerSpotlight | null {
+    if (this.screenEntries.length === 0) return null;
+    const containerRect = this.map.getContainer().getBoundingClientRect();
+    const cw = containerRect.width;
+    const ch = containerRect.height;
+    if (cw <= 0 || ch <= 0) return null;
+
+    const minX = Math.min(cw * 0.45, Math.max(40, (opts.avoidLeftPx ?? 0) + 34));
+    const maxX = cw - 40;
+    const minY = 52;
+    const maxY = ch - 52;
+    if (minX >= maxX || minY >= maxY) return null;
+
+    const idealX = minX + (maxX - minX) * 0.48;
+    const idealY = minY + (maxY - minY) * 0.46;
+    const maxCenterDist = Math.max(1, Math.hypot((maxX - minX) * 0.5, (maxY - minY) * 0.5));
+
+    let bestEntry: ScreenEntry | null = null;
+    let bestScore = -Infinity;
+
+    for (let i = 0; i < this.screenEntries.length; i++) {
+      const e = this.screenEntries[i];
+      if (e.x < minX || e.x > maxX || e.y < minY || e.y > maxY) continue;
+
+      const st = e.stack;
+      const hasElev =
+        (this.showElevationBadges || Boolean(st.forceShowElevationBadge)) &&
+        st.repElevation.level !== 'ground';
+      if (opts.requireElevationBadge && !hasElev) continue;
+
+      // Measure isolation so the circular spotlight frames ONLY this marker cleanly
+      let nearestDist = Infinity;
+      for (let j = 0; j < this.screenEntries.length; j++) {
+        if (i === j) continue;
+        const other = this.screenEntries[j];
+        const d = Math.hypot(e.x - other.x, e.y - other.y);
+        if (d < nearestDist) nearestDist = d;
+      }
+
+      let score = 0;
+      if (!st.isCollected) score += 35;
+      if (opts.preferElevationBadge) {
+        score += hasElev ? 60 : -15;
+        if (st.repElevation.level === 'high' || st.repElevation.level === 'air' || st.repElevation.level === 'indoor') {
+          score += 12;
+        }
+      } else {
+        score += st.items.length === 1 ? 10 : 0;
+      }
+      if (opts.excludeMarkerIds?.has(st.rep.id)) {
+        score -= 48;
+      }
+      // Prefer clearly separated single markers so spotlight never swallows a neighbor
+      const clearRadius = e.radius * 2 + 16;
+      if (nearestDist >= clearRadius + 24) {
+        score += 36;
+      } else if (nearestDist >= clearRadius) {
+        score += 20;
+      } else {
+        score -= (clearRadius - nearestDist) * 1.4;
+      }
+      // Gentle bias toward the comfortable center of the unobstructed map region
+      const centerNorm = Math.hypot(e.x - idealX, e.y - idealY) / maxCenterDist;
+      score -= centerNorm * 18;
+
+      if (score > bestScore) {
+        bestScore = score;
+        bestEntry = e;
+      }
+    }
+
+    if (!bestEntry) return null;
+    return this.buildSpotlightForEntry(bestEntry, containerRect);
+  }
+
+  public getMarkerSpotlightById(
+    markerId: string,
+    opts: { avoidLeftPx?: number; allowEdge?: boolean } = {},
+  ): PickedMarkerSpotlight | null {
+    if (this.screenEntries.length === 0) return null;
+    const containerRect = this.map.getContainer().getBoundingClientRect();
+    const cw = containerRect.width;
+    const ch = containerRect.height;
+    if (cw <= 0 || ch <= 0) return null;
+
+    const minX = opts.allowEdge ? 8 : Math.min(cw * 0.45, Math.max(24, (opts.avoidLeftPx ?? 0) + 20));
+    const maxX = opts.allowEdge ? cw - 8 : cw - 24;
+    const minY = opts.allowEdge ? 8 : 32;
+    const maxY = opts.allowEdge ? ch - 8 : ch - 32;
+
+    const entry = this.screenEntries.find(
+      (e) =>
+        e.stack.rep.id === markerId || e.stack.items.some((item) => item.id === markerId),
+    );
+    if (!entry) return null;
+    if (entry.x < minX || entry.x > maxX || entry.y < minY || entry.y > maxY) {
+      return null;
+    }
+    return this.buildSpotlightForEntry(entry, containerRect);
+  }
+
+  private buildSpotlightForEntry(
+    entry: ScreenEntry,
+    containerRect: DOMRect,
+  ): PickedMarkerSpotlight {
+    const hasElev =
+      (this.showElevationBadges || Boolean(entry.stack.forceShowElevationBadge)) &&
+      entry.stack.repElevation.level !== 'ground';
+    const hasDeferred = Boolean(entry.stack.isDeferred && !entry.stack.isCollected);
+    const hasExtraCorner = hasElev || hasDeferred || entry.stack.items.length > 1;
+    const padRadius = Math.ceil(entry.radius + (hasExtraCorner ? 6 : 3));
+    const diam = padRadius * 2;
+    const vx = containerRect.left + entry.x;
+    const vy = containerRect.top + entry.y;
+
+    return {
+      markerId: entry.stack.rep.id,
+      x: Math.round(vx - padRadius),
+      y: Math.round(vy - padRadius),
+      width: diam,
+      height: diam,
+      borderRadius: padRadius,
+      hasElevationBadge: hasElev,
+    };
   }
 
   private hideTooltip(): void {

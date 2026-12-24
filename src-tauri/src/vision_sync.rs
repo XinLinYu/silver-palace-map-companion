@@ -4554,11 +4554,19 @@ pub fn extract_hud_minimap_patch(
     let mut icon_hit = vec![false; side * side];
     let mut white_poi_raw = vec![false; side * side];
 
+    let active_r2 = (half + 3.0) * (half + 3.0);
     for y in 0..side {
         let dy = y as f32 + 0.5 - half;
+        let dy2 = dy * dy;
+        let row = y * side;
         for x in 0..side {
             let dx = x as f32 + 0.5 - half;
-            let idx = y * side + x;
+            let idx = row + x;
+            // Skip expensive bilinear RGBA interpolation strictly outside the circular HUD disk (+3px stencil margin)
+            if dx * dx + dy2 > active_r2 {
+                icon_hit[idx] = true;
+                continue;
+            }
             let sx = cx + dx * src_per_can;
             let sy = cy + dy * src_per_can;
             if let Some(rgb) = sample_rgba_bilinear(crop_rgba, sx, sy) {

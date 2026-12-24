@@ -1,11 +1,11 @@
 {
-    "version":  "1.2.1",
-    "pubDate":  "2026-12-23",
-    "notes":  "1. 修复自动更新检测受 jsDelivr 12 小时旧缓存抢跑导致首次检测不到新版本的问题（新增国内直连无缓存新鲜源与版本择优策略）\n2. 完整包含 v1.2.0 全部新特性：靠近感应 HUD、地图数据热更新、Win11 HDR/WGC、异形屏诊断校准工作台、快捷键录制器与全链路性能优化",
+    "version":  "1.3.0",
+    "pubDate":  "2026-12-24",
+    "notes":  "1. 新增悬浮小地图：按 Alt+M 收起默认变成悬浮小地图（可切回小浮球），带实时指北针，跑图穿透、按住 Alt 可缩放追踪或右键标收集\n2. 新增追踪收集 \u0026 找最近（Alt+N）：一键锁定当前城区最近未收集品，三处同步指路，标完自动接下一个，地下目标先引至最近入口\n3. 新增「稍后再拿」标记：暂拿不到的点位可标时钟与原因，不算完成度且默认不刷提醒，左侧清单可集中补清\n4. 靠近提醒 HUD 升级：支持 20%-80% 距离自由调节，默认与悬浮小地图上下错位共存\n5. 全新 5 分类设置页与新手/校准分步引导；新版下好后下次启动自动静默升级",
     "assetName":  "SilverPalaceMapCompanion.exe",
-    "sha256":  "0c3538297b3d245d08c6fe3296fb77c65985e9f414485440a1c3aef32d7d44ea",
-    "size":  17090560,
-    "githubUrl":  "https://github.com/XinLinYu/silver-palace-map-companion/releases/download/v1.2.1/SilverPalaceMapCompanion.exe",
+    "sha256":  "42b19aac0003f1754fb42303dbbf153e8e14f995f8089dd05ca67f0a7adfa6ed",
+    "size":  18101760,
+    "githubUrl":  "https://github.com/XinLinYu/silver-palace-map-companion/releases/download/v1.3.0/SilverPalaceMapCompanion.exe",
     "mirrorUrls":  [
 
                    ],

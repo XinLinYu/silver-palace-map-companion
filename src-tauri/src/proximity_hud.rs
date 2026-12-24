@@ -1,7 +1,9 @@
+use crate::navigation::{format_distance_meters, NavigationStatePayload};
 use crate::pack_loader::{point_in_polygon, MarkerRecord, PackData};
 use crate::storage::{
-    normalize_elevation_filter, normalize_hud_hotkey_modifier, normalize_hud_radius_preset,
-    AppConfig, ProgressStore, VALID_ELEVATION_LEVELS,
+    normalize_elevation_filter, normalize_hud_deferred_mode, normalize_hud_hotkey_modifier,
+    normalize_hud_radius_frac, normalize_hud_radius_preset, AppConfig, ProgressStore,
+    VALID_ELEVATION_LEVELS,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -378,6 +380,27 @@ pub struct HudPoseInput {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ProximityHudPinnedItem {
+    pub marker_id: String,
+    pub slot_index: Option<usize>,
+    pub in_proximity: bool,
+    pub item_id: String,
+    pub name: String,
+    pub region: String,
+    pub elevation_level: String,
+    pub elevation_short_label: String,
+    pub stage: String,
+    pub stage_label: String,
+    pub stage_subtext: Option<String>,
+    pub rel_deg: f64,
+    pub dir_label: String,
+    pub distance_text: String,
+    pub show_arrow: bool,
+    pub passwords: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ProximityHudItem {
     pub id: String,
     pub slot_index: usize,
@@ -398,6 +421,8 @@ pub struct ProximityHudItem {
     pub note_excerpt: Option<String>,
     pub image: Option<String>,
     pub is_demoted: bool,
+    #[serde(default)]
+    pub is_deferred: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -423,6 +448,8 @@ pub struct ProximityHudPayload {
     pub hotkey_conflict_slots: Vec<usize>,
     #[serde(default)]
     pub undo_hotkey_conflict: bool,
+    #[serde(default)]
+    pub pinned: Option<ProximityHudPinnedItem>,
     pub items: Vec<ProximityHudItem>,
     pub undo: Option<ProximityHudUndo>,
     pub updated_at_ms: u64,
@@ -438,6 +465,7 @@ impl Default for ProximityHudPayload {
             hotkey_modifier: "Alt".to_string(),
             hotkey_conflict_slots: Vec::new(),
             undo_hotkey_conflict: false,
+            pinned: None,
             items: Vec::new(),
             undo: None,
             updated_at_ms: 0,
@@ -473,6 +501,13 @@ struct QuickUndoEntry {
     expires_at_ms: u64,
 }
 
+#[derive(Debug, Clone)]
+struct PrecomputedHudMeta {
+    display_name: String,
+    warning_text: Option<String>,
+    builtin_elevation: ResolvedElevation,
+}
+
 pub struct ProximityEngine {
     motion_states: HashMap<String, MarkerMotionState>,
     last_displayed_ids: HashSet<String>,
@@ -483,6 +518,8 @@ pub struct ProximityEngine {
     last_undo_hotkey_conflict: bool,
     last_emitted: Option<ProximityHudPayload>,
     current_snapshot: ProximityHudPayload,
+    cached_pack_key: (u64, usize),
+    cached_hud_meta: Vec<PrecomputedHudMeta>,
 }
 
 impl Default for ProximityEngine {
@@ -503,22 +540,65 @@ impl ProximityEngine {
             last_undo_hotkey_conflict: false,
             last_emitted: None,
             current_snapshot: ProximityHudPayload::default(),
+            cached_pack_key: (0, 0),
+            cached_hud_meta: Vec::new(),
         }
+    }
+
+    fn ensure_meta_cache(&mut self, pack: &PackData) {
+        let pack_tag = if pack.runtime_index.generation != 0 {
+            pack.runtime_index.generation
+        } else {
+            pack as *const PackData as u64
+        };
+        let key = (pack_tag, pack.markers.len());
+        if self.cached_pack_key == key && self.cached_hud_meta.len() == pack.markers.len() {
+            return;
+        }
+        let empty_overrides = BTreeMap::new();
+        self.cached_hud_meta = pack
+            .markers
+            .iter()
+            .map(|m| PrecomputedHudMeta {
+                display_name: format_hud_marker_name(m),
+                warning_text: extract_warning_text(m),
+                builtin_elevation: resolve_marker_elevation(m, &empty_overrides),
+            })
+            .collect();
+        self.cached_pack_key = key;
     }
 
     pub fn current_snapshot(&self) -> ProximityHudPayload {
         self.current_snapshot.clone()
     }
 
+    pub fn active_slot_count(&self) -> usize {
+        let pin_slot = self
+            .current_snapshot
+            .pinned
+            .as_ref()
+            .and_then(|p| p.slot_index)
+            .map(|_| 1)
+            .unwrap_or(0);
+        pin_slot + self.current_snapshot.items.len()
+    }
+
     pub fn apply_hotkey_conflicts(&mut self, failed_slots: Vec<usize>, undo_conflict: bool) -> bool {
         let active = self.current_snapshot.visible && self.current_snapshot.hotkey_enabled;
-        let item_count = self.current_snapshot.items.len();
+        let slot_count = self.active_slot_count();
         let next_slots: Vec<usize> = if active {
-            failed_slots.into_iter().filter(|&i| i < item_count).collect()
+            failed_slots.into_iter().filter(|&i| i < slot_count).collect()
         } else {
             Vec::new()
         };
         let next_undo = active && self.current_snapshot.undo.is_some() && undo_conflict;
+        if self.last_hotkey_conflict_slots == next_slots
+            && self.last_undo_hotkey_conflict == next_undo
+            && self.current_snapshot.hotkey_conflict_slots == next_slots
+            && self.current_snapshot.undo_hotkey_conflict == next_undo
+        {
+            return false;
+        }
         self.last_hotkey_conflict_slots = next_slots.clone();
         self.last_undo_hotkey_conflict = next_undo;
         self.current_snapshot.hotkey_conflict_slots = next_slots;
@@ -534,9 +614,15 @@ impl ProximityEngine {
     }
 
     pub fn slot_marker_id(&self, slot_index: usize) -> Option<String> {
+        if let Some(pin) = &self.current_snapshot.pinned {
+            if pin.slot_index == Some(slot_index) {
+                return Some(pin.marker_id.clone());
+            }
+        }
         self.current_snapshot
             .items
-            .get(slot_index)
+            .iter()
+            .find(|it| it.slot_index == slot_index)
             .map(|it| it.id.clone())
     }
 
@@ -608,6 +694,7 @@ impl ProximityEngine {
             hotkey_modifier: normalize_hud_hotkey_modifier(&config.hud_hotkey_modifier),
             hotkey_conflict_slots: Vec::new(),
             undo_hotkey_conflict: false,
+            pinned: None,
             items: Vec::new(),
             undo: None,
             updated_at_ms: now_ms,
@@ -622,6 +709,19 @@ impl ProximityEngine {
         pack: &PackData,
         progress: &ProgressStore,
         config: &AppConfig,
+        allow_visible: bool,
+        now_ms: u64,
+    ) -> (ProximityHudPayload, bool) {
+        self.evaluate_with_navigation(pose_opt, pack, progress, config, None, allow_visible, now_ms)
+    }
+
+    pub fn evaluate_with_navigation(
+        &mut self,
+        pose_opt: Option<&HudPoseInput>,
+        pack: &PackData,
+        progress: &ProgressStore,
+        config: &AppConfig,
+        nav_opt: Option<&NavigationStatePayload>,
         allow_visible: bool,
         now_ms: u64,
     ) -> (ProximityHudPayload, bool) {
@@ -661,6 +761,7 @@ impl ProximityEngine {
                 hotkey_modifier: hk_modifier,
                 hotkey_conflict_slots: Vec::new(),
                 undo_hotkey_conflict: undo_conflict,
+                pinned: None,
                 items: Vec::new(),
                 undo: undo_payload,
                 updated_at_ms: now_ms,
@@ -675,11 +776,20 @@ impl ProximityEngine {
         } else {
             SURFACE_MINIMAP_R_PX
         };
-        let radius_frac = radius_frac_for_preset(&normalize_hud_radius_preset(&config.hud_radius_preset));
+        let radius_frac = if config.hud_radius_frac > 0.01 && config.hud_radius_frac.is_finite() {
+            normalize_hud_radius_frac(config.hud_radius_frac) as f64
+        } else {
+            radius_frac_for_preset(&normalize_hud_radius_preset(&config.hud_radius_preset))
+        };
         let exit_radius_frac = radius_frac * 1.08;
         let max_items = (config.hud_max_items as usize).clamp(1, 5);
         let elev_filter = normalize_elevation_filter(&config.elevation_filter);
-        let hidden_set: HashSet<&str> = config.hidden_item_ids.iter().map(String::as_str).collect();
+        let deferred_mode = normalize_hud_deferred_mode(&config.hud_deferred_mode);
+        let hidden_set: Option<HashSet<&str>> = if config.hidden_item_ids.len() > 16 {
+            Some(config.hidden_item_ids.iter().map(String::as_str).collect())
+        } else {
+            None
+        };
 
         let active_floor = if is_indoor_layer {
             pose.scene_id.as_deref().and_then(|sid| {
@@ -699,6 +809,123 @@ impl ProximityEngine {
             return self.evaluate_hidden(config, now_ms);
         }
 
+        // Build persistent pinned tracking card (active even beyond proximity radius)
+        let mut pinned_payload: Option<ProximityHudPinnedItem> = None;
+        let mut pinned_marker_id_owned: Option<String> = None;
+        if let Some(nav) = nav_opt.filter(|n| n.active) {
+            if let Some(ref pid) = nav.marker_id {
+                if !progress.collected_ids.contains(pid) {
+                    let same_layer_direct = nav.stage == "direct"
+                        && nav.effective_kind == pose.target_kind
+                        && nav.effective_lat_lng.is_some();
+                    let can_point = !pose.in_room
+                        && nav.effective_lat_lng.is_some()
+                        && nav.effective_kind == pose.target_kind
+                        && nav.stage != "switch_floor";
+
+                    let mut r_frac_pin = f64::INFINITY;
+                    let mut show_arrow = false;
+                    let mut rel_deg = 0.0;
+                    let mut dir_label = if pose.in_room {
+                        "室内".to_string()
+                    } else if nav.stage == "switch_floor" {
+                        nav.floor_label
+                            .as_deref()
+                            .map(|f| format!("前往 {}", f))
+                            .unwrap_or_else(|| "切换楼层".to_string())
+                    } else {
+                        "跨层目标".to_string()
+                    };
+
+                    if let Some([t_lat, t_lng]) = nav.effective_lat_lng {
+                        if nav.effective_kind == pose.target_kind {
+                            let d_px = (t_lat - pose.lat).hypot(t_lng - pose.lng);
+                            r_frac_pin = d_px / minimap_r;
+                            if can_point {
+                                let motion_key = format!("__pin__:{}", pid);
+                                let prev_st = self.motion_states.get(&motion_key).cloned();
+                                let deadzone = if let Some(ref ps) = prev_st {
+                                    if ps.deadzone {
+                                        r_frac_pin < DEADZONE_EXIT_FRAC
+                                    } else {
+                                        r_frac_pin <= DEADZONE_ENTER_FRAC
+                                    }
+                                } else {
+                                    r_frac_pin <= DEADZONE_ENTER_FRAC
+                                };
+                                let bearing =
+                                    compute_world_bearing_deg(pose.lat, pose.lng, t_lat, t_lng);
+                                let raw_rel = compute_relative_angle_deg(bearing, pose.heading_deg);
+                                let smooth = if let Some(ref ps) = prev_st {
+                                    let delta = wrap_signed_180(raw_rel - ps.smoothed_rel_deg);
+                                    wrap_signed_180(ps.smoothed_rel_deg + DIRECTION_EMA_ALPHA * delta)
+                                } else {
+                                    raw_rel
+                                };
+                                let sec = sector_index_with_hysteresis(
+                                    smooth,
+                                    prev_st.as_ref().map(|s| s.sector_idx),
+                                );
+                                self.motion_states.insert(
+                                    motion_key,
+                                    MarkerMotionState {
+                                        deadzone,
+                                        smoothed_rel_deg: smooth,
+                                        sector_idx: sec,
+                                        last_seen_ms: now_ms,
+                                    },
+                                );
+                                show_arrow = !deadzone;
+                                rel_deg = (smooth * 10.0).round() / 10.0;
+                                dir_label = if deadzone {
+                                    "就在附近".to_string()
+                                } else {
+                                    sector_label(sec).to_string()
+                                };
+                            }
+                        }
+                    }
+
+                    let in_proximity = same_layer_direct && r_frac_pin <= exit_radius_frac;
+                    let dist_text = format_distance_meters(
+                        nav.distance_meters,
+                        if pose.in_room { "室内" } else { "查看大地图" },
+                    );
+                    pinned_marker_id_owned = Some(pid.clone());
+                    pinned_payload = Some(ProximityHudPinnedItem {
+                        marker_id: pid.clone(),
+                        slot_index: if in_proximity { Some(0) } else { None },
+                        in_proximity,
+                        item_id: nav.item_id.clone().unwrap_or_default(),
+                        name: nav.name.clone().unwrap_or_default(),
+                        region: nav.region.clone().unwrap_or_default(),
+                        elevation_level: nav
+                            .elevation_level
+                            .clone()
+                            .unwrap_or_else(|| "ground".to_string()),
+                        elevation_short_label: nav
+                            .elevation_short_label
+                            .clone()
+                            .unwrap_or_else(|| "平层".to_string()),
+                        stage: nav.stage.clone(),
+                        stage_label: nav.stage_label.clone(),
+                        stage_subtext: nav.stage_subtext.clone(),
+                        rel_deg,
+                        dir_label,
+                        distance_text: dist_text,
+                        show_arrow,
+                        passwords: nav.passwords.clone(),
+                    });
+                }
+            }
+        }
+
+        let pin_claims_slot_0 = pinned_payload
+            .as_ref()
+            .map(|p| p.in_proximity)
+            .unwrap_or(false);
+
+        self.ensure_meta_cache(pack);
         let momentum_elev = self
             .last_marked_elevation
             .as_ref()
@@ -706,6 +933,7 @@ impl ProximityEngine {
             .map(|(lv, _)| lv.as_str());
 
         struct RankedCandidate {
+            deferred_rank: u8,
             demoted_rank: u8,
             room_rank: u8,
             score: f64,
@@ -713,36 +941,83 @@ impl ProximityEngine {
             item: ProximityHudItem,
         }
 
-        let mut candidates: Vec<RankedCandidate> = Vec::new();
+        let max_dist_px = exit_radius_frac * minimap_r;
+        let mut candidates: Vec<RankedCandidate> = Vec::with_capacity(12);
 
-        for marker in &pack.markers {
-            if progress.collected_ids.contains(&marker.id) {
-                continue;
-            }
-            if hidden_set.contains(marker.item_id.as_str()) {
-                continue;
-            }
+        // Select only the markers belonging to the active layer (O(1) bucket lookup when indexed)
+        let layer_indices: Option<&[usize]> = if is_indoor_layer {
+            pose.scene_id
+                .as_deref()
+                .zip(pose.floor_id.as_deref())
+                .and_then(|(sid, fid)| pack.indoor_marker_indices(sid, fid))
+        } else {
+            pack.surface_marker_indices()
+        };
+        let active_floor_h = active_floor.map(|(_, _, h)| h).unwrap_or(2048.0);
+        let total_markers_len = pack.markers.len();
+        let iter_len = layer_indices.map(|s| s.len()).unwrap_or(total_markers_len);
 
+        for pos_idx in 0..iter_len {
+            let m_idx = layer_indices.map(|s| s[pos_idx]).unwrap_or(pos_idx);
+            let marker = &pack.markers[m_idx];
+
+            // Fast spatial AABB pre-filter (2 float subtractions reject >98% of surface markers
+            // before any HashMap/HashSet lookups or hypot sqrt!)
             let (m_lat, m_lng) = if is_indoor_layer {
                 let Some(ind) = &marker.indoor else {
                     continue;
                 };
-                if Some(ind.s.as_str()) != pose.scene_id.as_deref()
-                    || Some(ind.f.as_str()) != pose.floor_id.as_deref()
+                if layer_indices.is_none()
+                    && (Some(ind.s.as_str()) != pose.scene_id.as_deref()
+                        || Some(ind.f.as_str()) != pose.floor_id.as_deref())
                 {
                     continue;
                 }
-                let (_, _, fl_h) = active_floor.unwrap();
-                (fl_h - ind.y, ind.x)
+                (active_floor_h - ind.y, ind.x)
             } else {
-                if marker.indoor.is_some() {
+                if layer_indices.is_none() && marker.indoor.is_some() {
                     continue;
                 }
                 (marker.pos[0], marker.pos[1])
             };
 
-            let dist_px = (m_lat - pose.lat).hypot(m_lng - pose.lng);
+            let d_lat = m_lat - pose.lat;
+            if d_lat.abs() > max_dist_px {
+                continue;
+            }
+            let d_lng = m_lng - pose.lng;
+            if d_lng.abs() > max_dist_px {
+                continue;
+            }
+
+            let dist_px = d_lat.hypot(d_lng);
             let r_frac = dist_px / minimap_r;
+            if r_frac > exit_radius_frac {
+                continue;
+            }
+
+            if progress.collected_ids.contains(&marker.id) {
+                continue;
+            }
+            if pinned_marker_id_owned.as_deref() == Some(marker.id.as_str()) {
+                // Already rendered in top pinned tracking strip -> never duplicate in list
+                continue;
+            }
+            let is_hidden = match &hidden_set {
+                Some(set) => set.contains(marker.item_id.as_str()),
+                None => config
+                    .hidden_item_ids
+                    .iter()
+                    .any(|id| id == &marker.item_id),
+            };
+            if is_hidden {
+                continue;
+            }
+            let is_deferred = progress.deferred.contains_key(&marker.id);
+            if is_deferred && deferred_mode == "hide" {
+                continue;
+            }
+
             let was_displayed = self.last_displayed_ids.contains(&marker.id);
             let max_r = if was_displayed {
                 exit_radius_frac
@@ -753,7 +1028,12 @@ impl ProximityEngine {
                 continue;
             }
 
-            let elev = resolve_marker_elevation(marker, &progress.elevation_overrides);
+            let meta = &self.cached_hud_meta[m_idx];
+            let elev = if progress.elevation_overrides.contains_key(&marker.id) {
+                resolve_marker_elevation(marker, &progress.elevation_overrides)
+            } else {
+                meta.builtin_elevation.clone()
+            };
             if !matches_elevation_filter(&elev.level, &elev_filter) {
                 continue;
             }
@@ -836,11 +1116,12 @@ impl ProximityEngine {
                 }
             }
 
-            let warning_text = extract_warning_text(marker);
+            let warning_text = meta.warning_text.clone();
             let user_note = progress.notes.get(&marker.id).map(String::as_str);
             let note_excerpt = extract_note_excerpt(marker, user_note, warning_text.as_deref());
 
             candidates.push(RankedCandidate {
+                deferred_rank: if is_deferred { 1 } else { 0 },
                 demoted_rank,
                 room_rank,
                 score,
@@ -849,7 +1130,7 @@ impl ProximityEngine {
                     id: marker.id.clone(),
                     slot_index: 0,
                     item_id: marker.item_id.clone(),
-                    name: format_hud_marker_name(marker),
+                    name: meta.display_name.clone(),
                     region: marker.resolved_region.clone(),
                     elevation_level: elev.level,
                     elevation_short_label: elev.short_label,
@@ -865,13 +1146,15 @@ impl ProximityEngine {
                     note_excerpt,
                     image: marker.image.clone(),
                     is_demoted,
+                    is_deferred,
                 },
             });
         }
 
         candidates.sort_by(|a, b| {
-            a.demoted_rank
-                .cmp(&b.demoted_rank)
+            a.deferred_rank
+                .cmp(&b.deferred_rank)
+                .then_with(|| a.demoted_rank.cmp(&b.demoted_rank))
                 .then_with(|| a.room_rank.cmp(&b.room_rank))
                 .then_with(|| {
                     a.score
@@ -886,12 +1169,18 @@ impl ProximityEngine {
                 .then_with(|| a.item.id.cmp(&b.item.id))
         });
 
-        candidates.truncate(max_items);
+        let list_cap = if pin_claims_slot_0 {
+            max_items.saturating_sub(1)
+        } else {
+            max_items
+        };
+        candidates.truncate(list_cap);
 
+        let slot_offset = if pin_claims_slot_0 { 1 } else { 0 };
         let mut items: Vec<ProximityHudItem> = Vec::with_capacity(candidates.len());
         self.last_displayed_ids.clear();
         for (idx, mut c) in candidates.into_iter().enumerate() {
-            c.item.slot_index = idx;
+            c.item.slot_index = idx + slot_offset;
             self.last_displayed_ids.insert(c.item.id.clone());
             items.push(c.item);
         }
@@ -909,6 +1198,7 @@ impl ProximityEngine {
                         .find(|r| point_in_polygon(pose.lat, pose.lng, &r.points))
                         .map(|r| r.name.clone())
                 })
+                .or_else(|| pinned_payload.as_ref().map(|p| p.region.clone()))
                 .unwrap_or_else(|| "白银之城".to_string());
             if pose.in_room {
                 format!("{} · 室内", base_reg)
@@ -917,17 +1207,19 @@ impl ProximityEngine {
             }
         };
 
-        let visible = !items.is_empty() || undo_payload.is_some();
+        let visible = pinned_payload.is_some() || !items.is_empty() || undo_payload.is_some();
+        let total_slots = slot_offset + items.len();
         let conflict_slots: Vec<usize> = if visible && hk_enabled {
             self.last_hotkey_conflict_slots
                 .iter()
                 .copied()
-                .filter(|&i| i < items.len())
+                .filter(|&i| i < total_slots)
                 .collect()
         } else {
             Vec::new()
         };
-        let undo_conflict = visible && hk_enabled && undo_payload.is_some() && self.last_undo_hotkey_conflict;
+        let undo_conflict =
+            visible && hk_enabled && undo_payload.is_some() && self.last_undo_hotkey_conflict;
         let next = ProximityHudPayload {
             visible,
             in_room: pose.in_room,
@@ -936,6 +1228,7 @@ impl ProximityEngine {
             hotkey_modifier: hk_modifier,
             hotkey_conflict_slots: conflict_slots,
             undo_hotkey_conflict: undo_conflict,
+            pinned: pinned_payload,
             items,
             undo: undo_payload,
             updated_at_ms: now_ms,
@@ -979,6 +1272,30 @@ fn payloads_differ(a: &ProximityHudPayload, b: &ProximityHudPayload) -> bool {
         return true;
     }
 
+    let pin_diff = match (&a.pinned, &b.pinned) {
+        (None, None) => false,
+        (Some(pa), Some(pb)) => {
+            pa.marker_id != pb.marker_id
+                || pa.slot_index != pb.slot_index
+                || pa.in_proximity != pb.in_proximity
+                || pa.stage != pb.stage
+                || pa.stage_label != pb.stage_label
+                || pa.stage_subtext != pb.stage_subtext
+                || pa.elevation_level != pb.elevation_level
+                || pa.elevation_short_label != pb.elevation_short_label
+                || pa.dir_label != pb.dir_label
+                || pa.distance_text != pb.distance_text
+                || pa.show_arrow != pb.show_arrow
+                || pa.passwords != pb.passwords
+                || (pa.show_arrow
+                    && wrap_signed_180(pa.rel_deg - pb.rel_deg).abs() >= DIRECTION_EMIT_DELTA_DEG)
+        }
+        _ => true,
+    };
+    if pin_diff {
+        return true;
+    }
+
     for (ia, ib) in a.items.iter().zip(b.items.iter()) {
         if ia.id != ib.id
             || ia.slot_index != ib.slot_index
@@ -986,6 +1303,7 @@ fn payloads_differ(a: &ProximityHudPayload, b: &ProximityHudPayload) -> bool {
             || ia.name != ib.name
             || ia.elevation_level != ib.elevation_level
             || ia.elevation_short_label != ib.elevation_short_label
+            || ia.elevation_detail_tag != ib.elevation_detail_tag
             || ia.dir_label != ib.dir_label
             || ia.distance_tier != ib.distance_tier
             || ia.show_arrow != ib.show_arrow
@@ -996,6 +1314,7 @@ fn payloads_differ(a: &ProximityHudPayload, b: &ProximityHudPayload) -> bool {
             || ia.note_excerpt != ib.note_excerpt
             || ia.image != ib.image
             || ia.is_demoted != ib.is_demoted
+            || ia.is_deferred != ib.is_deferred
         {
             return true;
         }
@@ -1045,7 +1364,7 @@ mod tests {
 
     fn make_test_pack(markers: Vec<MarkerRecord>) -> PackData {
         let total = markers.len();
-        PackData {
+        let mut pack = PackData {
             pack_dir: String::new(),
             map_width: 6144,
             map_height: 4096,
@@ -1068,7 +1387,10 @@ mod tests {
                 }],
             },
             total_markers: total,
-        }
+            runtime_index: crate::pack_loader::PackRuntimeIndex::default(),
+        };
+        pack.rebuild_runtime_index();
+        pack
     }
 
     #[test]
@@ -1371,5 +1693,308 @@ mod tests {
         assert!(emit4);
         assert!(p_exp.undo.is_none());
         assert!(!p_exp.undo_hotkey_conflict);
+    }
+
+    #[test]
+    fn pinned_tracking_card_continuous_radius_and_deferred_mode_work() {
+        use crate::navigation::NavigationEngine;
+
+        let m_far_pin = make_surface_marker(
+            "SF_PIN",
+            "chest_safe",
+            "保险箱-钟楼阁楼",
+            2180.0, // far outside default 0.36 * 108.8 = ~39px radius
+            3000.0,
+            None,
+            None,
+            vec!["4721"],
+        );
+        let m_near_def = make_surface_marker(
+            "DEFER_1",
+            "chest_gold",
+            "金色宝箱-商业区",
+            2010.0,
+            3000.0,
+            None,
+            None,
+            vec![],
+        );
+        let m_mid = make_surface_marker(
+            "MID_1",
+            "chest_white",
+            "普通宝箱-商业区",
+            2055.0, // ~55px -> r_frac = 0.505 (hidden at 0.36, visible at 0.65)
+            3000.0,
+            None,
+            None,
+            vec![],
+        );
+
+        let pack = make_test_pack(vec![m_far_pin.clone(), m_near_def, m_mid]);
+        let mut progress = ProgressStore::default();
+        progress.set_deferred("DEFER_1", true, Some("缺前置"));
+
+        let mut cfg = AppConfig::default();
+        cfg.hud_radius_frac = 0.36;
+        cfg.hud_deferred_mode = "hide".to_string();
+
+        let pose_far = HudPoseInput {
+            target_kind: "surface".into(),
+            scene_id: None,
+            floor_id: None,
+            lat: 2000.0,
+            lng: 3000.0,
+            heading_deg: 0.0,
+            in_room: false,
+        };
+
+        let mut nav = NavigationEngine::new();
+        nav.pin_marker("SF_PIN".to_string(), true);
+        let nav_far = nav.resolve(Some(&pose_far), &pack, &progress);
+
+        let mut engine = ProximityEngine::new();
+        let (p1, _) = engine.evaluate_with_navigation(
+            Some(&pose_far),
+            &pack,
+            &progress,
+            &cfg,
+            Some(&nav_far),
+            true,
+            10_000,
+        );
+        // Far pin still keeps HUD visible; DEFER_1 hidden; MID_1 outside 0.36 radius
+        assert!(p1.visible);
+        assert!(p1.items.is_empty());
+        let pin1 = p1.pinned.as_ref().expect("pinned card should be present");
+        assert_eq!(pin1.marker_id, "SF_PIN");
+        assert_eq!(pin1.stage_label, "正在追踪收集");
+        assert!(!pin1.in_proximity);
+        assert_eq!(pin1.slot_index, None);
+        assert_eq!(pin1.passwords, vec!["4721"]);
+
+        // Expand continuous radius to 0.65 + switch deferred to demote
+        cfg.hud_radius_frac = 0.65;
+        cfg.hud_deferred_mode = "demote".to_string();
+        let (p2, _) = engine.evaluate_with_navigation(
+            Some(&pose_far),
+            &pack,
+            &progress,
+            &cfg,
+            Some(&nav_far),
+            true,
+            10_200,
+        );
+        assert_eq!(p2.items.len(), 2);
+        assert_eq!(p2.items[0].id, "MID_1");
+        assert!(!p2.items[0].is_deferred);
+        assert_eq!(p2.items[1].id, "DEFER_1", "Deferred item must sink to bottom");
+        assert!(p2.items[1].is_deferred);
+
+        // Walk right next to SF_PIN -> pinned claims slot 0 (Alt+1) and never duplicates in items
+        let pose_near_pin = HudPoseInput {
+            target_kind: "surface".into(),
+            scene_id: None,
+            floor_id: None,
+            lat: 2170.0,
+            lng: 3000.0,
+            heading_deg: 0.0,
+            in_room: false,
+        };
+        let nav_near = nav.resolve(Some(&pose_near_pin), &pack, &progress);
+        let (p3, _) = engine.evaluate_with_navigation(
+            Some(&pose_near_pin),
+            &pack,
+            &progress,
+            &cfg,
+            Some(&nav_near),
+            true,
+            10_500,
+        );
+        let pin3 = p3.pinned.as_ref().expect("pinned card present near target");
+        assert!(pin3.in_proximity);
+        assert_eq!(pin3.slot_index, Some(0));
+        assert!(p3.items.iter().all(|it| it.id != "SF_PIN"));
+        assert_eq!(engine.slot_marker_id(0).as_deref(), Some("SF_PIN"));
+    }
+
+    #[test]
+    fn pinned_elevation_override_change_triggers_reemit_and_hud_tick_perf_benchmark() {
+        let mut markers: Vec<MarkerRecord> = Vec::with_capacity(1629);
+        markers.push(make_surface_marker(
+            "PIN_ELEV",
+            "chest_safe",
+            "保险箱-首冠区",
+            2050.0,
+            3000.0,
+            None,
+            None,
+            vec!["1234"],
+        ));
+        for i in 1..1507 {
+            let lat = ((i * 73) % 4000) as f64;
+            let lng = ((i * 137) % 6000) as f64;
+            markers.push(make_surface_marker(
+                &format!("M_{:04}", i),
+                "chest_gold",
+                "宝箱-首冠区",
+                lat,
+                lng,
+                None,
+                None,
+                Vec::new(),
+            ));
+        }
+        for i in 0..122 {
+            let mut m = make_surface_marker(
+                &format!("IND_{:03}", i),
+                "chest_gold",
+                "下水道宝箱",
+                0.0,
+                0.0,
+                None,
+                None,
+                Vec::new(),
+            );
+            m.indoor = Some(IndoorPlacement {
+                s: "sewer_a".into(),
+                f: "f1".into(),
+                x: ((i * 29) % 900) as f64,
+                y: ((i * 43) % 700) as f64,
+            });
+            markers.push(m);
+        }
+        let pack = make_test_pack(markers);
+        let mut progress = ProgressStore::default();
+        let cfg = AppConfig::default();
+        let mut nav = crate::navigation::NavigationEngine::new();
+        nav.pin_marker("PIN_ELEV".into(), false);
+
+        let pose = HudPoseInput {
+            target_kind: "surface".into(),
+            scene_id: None,
+            floor_id: None,
+            lat: 2000.0,
+            lng: 3000.0,
+            heading_deg: 0.0,
+            in_room: false,
+        };
+        let mut engine = ProximityEngine::new();
+        let nav1 = nav.resolve(Some(&pose), &pack, &progress);
+        let (p1, emit1) = engine.evaluate_with_navigation(
+            Some(&pose),
+            &pack,
+            &progress,
+            &cfg,
+            Some(&nav1),
+            true,
+            10_000,
+        );
+        assert!(emit1);
+        assert_eq!(p1.pinned.as_ref().unwrap().elevation_level, "unknown");
+
+        // Changing elevation override on the pinned target must trigger should_emit == true
+        progress.elevation_overrides.insert("PIN_ELEV".into(), "high".into());
+        let nav2 = nav.resolve(Some(&pose), &pack, &progress);
+        let (p2, emit2) = engine.evaluate_with_navigation(
+            Some(&pose),
+            &pack,
+            &progress,
+            &cfg,
+            Some(&nav2),
+            true,
+            10_125,
+        );
+        assert!(emit2, "Updating pinned marker elevation override must trigger HUD re-emit");
+        assert_eq!(p2.pinned.as_ref().unwrap().elevation_level, "high");
+
+        // Performance benchmark: 200 full 8Hz HUD evaluations over 1,629 markers
+        let t0 = std::time::Instant::now();
+        for step in 0..200u64 {
+            let p_step = HudPoseInput {
+                target_kind: "surface".into(),
+                scene_id: None,
+                floor_id: None,
+                lat: 2000.0 + (step as f64) * 0.5,
+                lng: 3000.0 + (step as f64) * 0.3,
+                heading_deg: (step as f64 * 3.0) % 360.0,
+                in_room: false,
+            };
+            let _ = engine.evaluate_with_navigation(
+                Some(&p_step),
+                &pack,
+                &progress,
+                &cfg,
+                Some(&nav2),
+                true,
+                10_200 + step * 125,
+            );
+        }
+        let avg_us = t0.elapsed().as_secs_f64() * 1_000_000.0 / 200.0;
+        println!("BENCH ProximityEngine 1,629 markers (indexed + cached): avg={:.1} us/tick", avg_us);
+        assert!(
+            avg_us < 800.0,
+            "HUD evaluation too slow: avg={:.1} us/tick",
+            avg_us
+        );
+    }
+
+    #[test]
+    fn generation_key_invalidates_meta_cache_on_same_count_pack_reload() {
+        let mut pack_a = make_test_pack(vec![make_surface_marker(
+            "M1",
+            "chest_gold",
+            "旧名黄金箱",
+            2005.0,
+            3000.0,
+            None,
+            None,
+            Vec::new(),
+        )]);
+        pack_a.rebuild_runtime_index();
+
+        let mut pack_b = make_test_pack(vec![make_surface_marker(
+            "M1",
+            "chest_gold",
+            "更新后黄金箱",
+            2005.0,
+            3000.0,
+            None,
+            None,
+            Vec::new(),
+        )]);
+        pack_b.rebuild_runtime_index();
+        assert_ne!(
+            pack_a.runtime_index.generation,
+            pack_b.runtime_index.generation,
+            "Distinct rebuilt packs must get unique monotonic generations"
+        );
+
+        let progress = ProgressStore::default();
+        let cfg = AppConfig::default();
+        let pose = HudPoseInput {
+            target_kind: "surface".into(),
+            scene_id: None,
+            floor_id: None,
+            lat: 2000.0,
+            lng: 3000.0,
+            heading_deg: 0.0,
+            in_room: false,
+        };
+
+        let mut engine = ProximityEngine::new();
+        let (p1, _) = engine.evaluate(Some(&pose), &pack_a, &progress, &cfg, true, 1000);
+        assert_eq!(p1.items.len(), 1);
+        assert_eq!(p1.items[0].name, "旧名黄金箱");
+
+        // Replacing pack with same marker count must invalidate cached_hud_meta cleanly via generation
+        let (p2, emit2) = engine.evaluate(Some(&pose), &pack_b, &progress, &cfg, true, 1200);
+        assert!(emit2);
+        assert_eq!(p2.items[0].name, "更新后黄金箱");
+
+        // Unchanged hotkey conflicts must early-return false without spurious re-emits
+        assert!(!engine.apply_hotkey_conflicts(Vec::new(), false));
+        assert!(engine.apply_hotkey_conflicts(vec![0], false));
+        assert!(!engine.apply_hotkey_conflicts(vec![0], false));
+        assert!(engine.apply_hotkey_conflicts(Vec::new(), false));
     }
 }

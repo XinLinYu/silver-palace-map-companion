@@ -1,0 +1,369 @@
+@import './styles-tokens.css';
+
+/* Transparent root for standalone Floating Minimap window (?radar=1) */
+html.radar-window-mode,
+body.radar-window-mode,
+body.radar-window-mode #app {
+  background: transparent !important;
+}
+
+#floatingMinimapHost:not([hidden]) {
+  width: 100%;
+  height: 100%;
+  display: block;
+  background: transparent;
+}
+
+/* ============================================================================
+ * v1.3.0 Floating Minimap Window (?radar=1) — Pure 2D Canvas + Rotating Compass
+ * ============================================================================ */
+
+.radar-root {
+  width: 100%;
+  height: 100%;
+  padding: 2px;
+  background: transparent;
+}
+
+.radar-card {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  border-radius: 14px;
+  overflow: hidden;
+  background: #10151f;
+  border: 1.5px solid rgba(255, 255, 255, 0.18);
+  box-shadow: var(--shadow-float);
+  transition:
+    border-color 0.18s var(--ease-standard),
+    opacity 0.18s var(--ease-standard);
+}
+
+:root[data-theme='light'] .radar-card {
+  background: #d8e2ee;
+  border-color: rgba(15, 23, 42, 0.22);
+}
+
+.radar-card.is-interactive {
+  border-color: var(--accent);
+}
+
+.radar-canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.radar-passthrough-badge {
+  position: absolute;
+  top: 7px;
+  left: 7px;
+  max-width: calc(100% - 52px);
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(14, 16, 21, 0.72);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  color: #e2e8f0;
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  pointer-events: none;
+  transition: opacity 0.15s var(--ease-standard);
+}
+
+:root[data-theme='light'] .radar-passthrough-badge {
+  background: rgba(255, 255, 255, 0.86);
+  border-color: rgba(15, 23, 42, 0.14);
+  color: #0f172a;
+}
+
+.radar-card.is-interactive .radar-passthrough-badge {
+  opacity: 0;
+}
+
+.radar-compass-dial {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  width: 32px;
+  height: 32px;
+  border-radius: 50%;
+  background: rgba(14, 16, 21, 0.74);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+  z-index: 4;
+  transition: transform 0.18s var(--ease-standard);
+}
+
+:root[data-theme='light'] .radar-compass-dial {
+  background: rgba(15, 23, 42, 0.78);
+  border-color: rgba(255, 255, 255, 0.24);
+}
+
+.radar-compass-dial.is-shifted {
+  transform: translateY(29px);
+}
+
+.radar-topbar {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 29px;
+  padding: 0 7px;
+  background: rgba(20, 23, 31, 0.9);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.1);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 5px;
+  z-index: 5;
+  opacity: 0;
+  pointer-events: none;
+  transform: translateY(-4px);
+  transition:
+    opacity 0.16s var(--ease-standard),
+    transform 0.16s var(--ease-standard);
+}
+
+:root[data-theme='light'] .radar-topbar {
+  background: rgba(255, 255, 255, 0.94);
+  border-bottom-color: rgba(15, 23, 42, 0.12);
+}
+
+.radar-card.is-interactive .radar-topbar {
+  opacity: 1;
+  pointer-events: auto;
+  transform: translateY(0);
+  cursor: move;
+}
+
+.radar-topbar-title {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--ink-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+
+@media (max-width: 224px) {
+  .radar-topbar-title {
+    display: none;
+  }
+
+  .radar-topbar {
+    justify-content: flex-end;
+    padding: 4px 6px;
+  }
+}
+
+.radar-topbar-btns {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex-shrink: 0;
+}
+
+.radar-mini-btn {
+  height: 20px;
+  padding: 0 6px;
+  border-radius: 5px;
+  border: 1px solid var(--hairline-strong);
+  background: var(--bg-surface);
+  color: var(--ink-primary);
+  font-family: inherit;
+  font-size: 10.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 0.12s var(--ease-standard), color 0.12s var(--ease-standard);
+}
+
+.radar-mini-btn:hover {
+  background: var(--bg-surface-hover);
+}
+
+.radar-mini-btn.is-accent {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-on);
+}
+
+.radar-mini-btn.is-accent:hover {
+  background: var(--accent-hover);
+}
+
+.radar-status-strip {
+  position: absolute;
+  left: 8px;
+  right: 8px;
+  bottom: 8px;
+  padding: 4px 8px;
+  border-radius: 7px;
+  background: rgba(14, 16, 21, 0.8);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  color: #cbd5e1;
+  font-size: 11px;
+  text-align: center;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  pointer-events: none;
+  z-index: 3;
+}
+
+:root[data-theme='light'] .radar-status-strip {
+  background: rgba(255, 255, 255, 0.9);
+  border-color: rgba(15, 23, 42, 0.14);
+  color: #334155;
+}
+
+.radar-card.is-interactive .radar-status-strip {
+  right: 20px;
+}
+
+.radar-hover-tip {
+  position: absolute;
+  left: 7px;
+  right: 20px;
+  bottom: 7px;
+  padding: 5px 8px;
+  border-radius: 8px;
+  background: var(--bg-panel);
+  border: 1px solid var(--hairline-strong);
+  box-shadow: var(--shadow-float);
+  pointer-events: none;
+  z-index: 6;
+}
+
+.radar-tip-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+}
+
+.radar-tip-name {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--ink-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+
+.radar-tip-elev {
+  padding: 1px 5px;
+  border-radius: 4px;
+  font-size: 10px;
+  font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
+  background: var(--bg-surface);
+  color: var(--ink-secondary);
+}
+
+.radar-tip-elev.is-air { background: var(--elev-air-bg); color: var(--elev-air-ink); }
+.radar-tip-elev.is-high { background: var(--elev-high-bg); color: var(--elev-high-ink); }
+.radar-tip-elev.is-indoor { background: var(--elev-indoor-bg); color: var(--elev-indoor-ink); }
+.radar-tip-elev.is-low { background: var(--elev-low-bg); color: var(--elev-low-ink); }
+.radar-tip-elev.is-unknown { background: var(--elev-unknown-bg); color: var(--elev-unknown-ink); }
+
+.radar-tip-hint {
+  margin-top: 2px;
+  font-size: 10px;
+  color: var(--ink-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.radar-notice {
+  position: absolute;
+  left: 8px;
+  right: 20px;
+  bottom: 8px;
+  padding: 4px 8px;
+  border-radius: 7px;
+  background: var(--bg-panel);
+  border: 1px solid var(--accent);
+  color: var(--ink-primary);
+  font-size: 11px;
+  text-align: center;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  pointer-events: none;
+  z-index: 7;
+}
+
+.radar-resize-edge {
+  position: absolute;
+  opacity: 0;
+  pointer-events: none;
+  z-index: 6;
+}
+
+.radar-card.is-interactive .radar-resize-edge {
+  pointer-events: auto;
+}
+
+.radar-resize-edge.is-left {
+  left: 0;
+  top: 29px;
+  bottom: 14px;
+  width: 6px;
+  cursor: ew-resize;
+}
+
+.radar-resize-edge.is-right {
+  right: 0;
+  top: 29px;
+  bottom: 14px;
+  width: 6px;
+  cursor: ew-resize;
+}
+
+.radar-resize-edge.is-bottom {
+  left: 10px;
+  right: 16px;
+  bottom: 0;
+  height: 6px;
+  cursor: ns-resize;
+}
+
+.radar-resize-grip {
+  position: absolute;
+  right: 2px;
+  bottom: 2px;
+  width: 16px;
+  height: 16px;
+  display: flex;
+  align-items: flex-end;
+  justify-content: flex-end;
+  padding: 2px;
+  color: var(--ink-muted);
+  opacity: 0;
+  pointer-events: none;
+  z-index: 7;
+  transition: opacity 0.14s var(--ease-standard), color 0.14s var(--ease-standard);
+}
+
+.radar-card.is-interactive .radar-resize-grip {
+  opacity: 0.9;
+  pointer-events: auto;
+  cursor: nwse-resize;
+}
+
+.radar-card.is-interactive .radar-resize-grip:hover {
+  color: var(--accent-ink);
+}

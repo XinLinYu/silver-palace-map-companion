@@ -124,18 +124,37 @@ for (const m of indoorMarkers) {
   );
 }
 
-// 5. Verify v0.2.0 critical architecture & CSS guards
-const cssSrc = fs.readFileSync(path.join(projectRoot, 'src/styles.css'), 'utf8');
+// 5. Verify v0.2.0+ critical architecture & per-window CSS split guards
+const tokensCssSrc = fs.readFileSync(path.join(projectRoot, 'src/styles-tokens.css'), 'utf8');
+const mainCssSrc = fs.readFileSync(path.join(projectRoot, 'src/styles.css'), 'utf8');
+const pillCssSrc = fs.readFileSync(path.join(projectRoot, 'src/styles-pill.css'), 'utf8');
+const hudCssSrc = fs.readFileSync(path.join(projectRoot, 'src/styles-hud.css'), 'utf8');
+const radarCssSrc = fs.readFileSync(path.join(projectRoot, 'src/styles-radar.css'), 'utf8');
+const cssSrc = [tokensCssSrc, mainCssSrc, pillCssSrc, hudCssSrc, radarCssSrc].join('\n');
 const toolbarSrc = fs.readFileSync(path.join(projectRoot, 'src/components/TopToolbar.ts'), 'utf8');
 const sidebarSrc = fs.readFileSync(path.join(projectRoot, 'src/components/SidebarFilter.ts'), 'utf8');
 const canvasSrc = fs.readFileSync(path.join(projectRoot, 'src/CanvasMarkerLayer.ts'), 'utf8');
 
-assert.ok(cssSrc.includes('[hidden]') && cssSrc.includes('display: none !important'), 'Missing [hidden] display:none !important rule');
-assert.ok(cssSrc.includes('.pill-window-mode') && cssSrc.includes('background: transparent !important'), 'Missing transparent pill-window-mode rule');
-assert.ok(/\.sidebar\s*\{[\s\S]*?position:\s*absolute/.test(cssSrc), 'Sidebar must float with position: absolute');
-assert.ok(/\.group-items\s*\{[\s\S]*?repeat\(2,\s*minmax\(0,\s*1fr\)\)/.test(cssSrc), 'Sidebar group-items must use repeat(2, minmax(0, 1fr)) to prevent right-edge clipping');
-assert.ok(cssSrc.includes("'nav win'") && cssSrc.includes("'actions actions'"), 'Top toolbar must keep win-controls pinned top-right and actions left-aligned on row 2');
-assert.ok(cssSrc.includes('--ease-standard: cubic-bezier(') && cssSrc.includes('--ease-spring: cubic-bezier('), 'Missing cubic-bezier motion tokens');
+assert.ok(tokensCssSrc.includes('[hidden]') && tokensCssSrc.includes('display: none !important'), 'Missing [hidden] display:none !important rule in styles-tokens.css');
+assert.ok(tokensCssSrc.includes('.native-medallion-core img'), 'Shared .native-medallion-core img rule must live in styles-tokens.css for Main + HUD');
+assert.ok(pillCssSrc.includes('.pill-window-mode') && pillCssSrc.includes('background: transparent !important'), 'Missing transparent pill-window-mode rule in styles-pill.css');
+assert.ok(hudCssSrc.includes('.hud-window-mode') && !mainCssSrc.includes('.hud-window {'), 'HUD styles must stay isolated in styles-hud.css');
+assert.ok(radarCssSrc.includes('.radar-window-mode') && !mainCssSrc.includes('.radar-card {'), 'Radar styles must stay isolated in styles-radar.css');
+
+// Verify every Tauri window declared in tauri.conf.json is authorized in capabilities/default.json
+const tauriConf = JSON.parse(fs.readFileSync(path.join(projectRoot, 'src-tauri/tauri.conf.json'), 'utf8'));
+const defaultCap = JSON.parse(fs.readFileSync(path.join(projectRoot, 'src-tauri/capabilities/default.json'), 'utf8'));
+const capWindows = new Set(defaultCap.windows || []);
+for (const win of tauriConf.app?.windows || []) {
+  assert.ok(
+    capWindows.has(win.label),
+    `Tauri window "${win.label}" is missing from src-tauri/capabilities/default.json windows array`,
+  );
+}
+assert.ok(/\.sidebar\s*\{[\s\S]*?position:\s*absolute/.test(mainCssSrc), 'Sidebar must float with position: absolute');
+assert.ok(/\.group-items\s*\{[\s\S]*?repeat\(2,\s*minmax\(0,\s*1fr\)\)/.test(mainCssSrc), 'Sidebar group-items must use repeat(2, minmax(0, 1fr)) to prevent right-edge clipping');
+assert.ok(mainCssSrc.includes("'nav win'") && mainCssSrc.includes("'actions actions'"), 'Top toolbar must keep win-controls pinned top-right and actions left-aligned on row 2');
+assert.ok(tokensCssSrc.includes('--ease-standard: cubic-bezier(') && tokensCssSrc.includes('--ease-spring: cubic-bezier('), 'Missing cubic-bezier motion tokens');
 assert.ok(toolbarSrc.includes('btnWinMin') && toolbarSrc.includes('btnWinMax') && toolbarSrc.includes('btnWinClose'), 'Missing custom frameless window controls');
 assert.ok(toolbarSrc.includes('searchDropdown') && toolbarSrc.includes('btnSearchNext'), 'Missing search autocomplete dropdown & switcher');
 assert.ok(!toolbarSrc.includes('<select') && cssSrc.includes('.sp-select-menu'), 'Toolbar must use custom Victorian dropdowns instead of native <select>');
@@ -146,6 +165,7 @@ assert.ok(canvasSrc.includes('getOrBakeSprite') && canvasSrc.includes('GRID_CELL
 const tsFiles = [
   'src/main.ts',
   'src/SilverPalaceApp.ts',
+  'src/selftest.ts',
   'src/MapCanvas.ts',
   'src/CanvasMarkerLayer.ts',
   'src/elevation.ts',
@@ -160,6 +180,8 @@ const tsFiles = [
   'src/components/DetailPopover.ts',
   'src/components/DataSetupModal.ts',
   'src/components/DiagnosticCalibrationModal.ts',
+  'src/components/FeatureGuide.ts',
+  'src/components/FloatingMinimap.ts',
   'src/components/MiniPill.ts',
   'src/components/ProximityHud.ts',
 ];

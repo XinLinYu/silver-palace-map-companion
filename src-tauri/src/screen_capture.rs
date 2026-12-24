@@ -1,8 +1,6 @@
 use crate::storage::MinimapRoiCalibration;
 use crate::wgc_capture::{self, MonitorHdrInfo};
 use image::{GrayImage, RgbaImage};
-use std::sync::Mutex;
-use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ScreenRect {
@@ -181,32 +179,9 @@ pub struct ResolvedCaptureDecision {
     pub fallback_reason: Option<String>,
 }
 
-struct CachedHdrEntry {
-    rect: ScreenRect,
-    info: MonitorHdrInfo,
-    fetched_at: Instant,
-}
-
-static HDR_CACHE: Mutex<Option<CachedHdrEntry>> = Mutex::new(None);
-
-/// Cached per-monitor HDR query (refreshed every 2.5s to keep 8 Hz tracking overhead near zero).
+/// Cached per-monitor HDR query (delegates to wgc_capture's 2s per-HMONITOR cache).
 pub fn cached_monitor_hdr_info(rect: ScreenRect) -> MonitorHdrInfo {
-    if let Ok(guard) = HDR_CACHE.lock() {
-        if let Some(ref e) = *guard {
-            if e.rect == rect && e.fetched_at.elapsed() < Duration::from_millis(2500) {
-                return e.info;
-            }
-        }
-    }
-    let info = wgc_capture::detect_monitor_hdr_info(rect);
-    if let Ok(mut guard) = HDR_CACHE.lock() {
-        *guard = Some(CachedHdrEntry {
-            rect,
-            info,
-            fetched_at: Instant::now(),
-        });
-    }
-    info
+    wgc_capture::detect_monitor_hdr_info(rect)
 }
 
 /// Resolves which capture backend to use given user preference (`auto | gdi | wgc`),
@@ -670,6 +645,7 @@ pub fn is_self_window_title(title: &str) -> bool {
 fn is_self_title(title: &str) -> bool {
     title.contains("寻迹图鉴")
         || title.contains("地图悬浮助手")
+        || title.contains("悬浮小地图")
         || title.contains("寻迹浮球")
         || title.contains("寻迹感应")
         || title.contains("地图浮球")
@@ -798,8 +774,8 @@ pub fn inspect_game_window(
     use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, RECT};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         EnumWindows, GetClassNameW, GetForegroundWindow, GetLayeredWindowAttributes,
-        GetWindowLongPtrW, GetWindowRect, GetWindowTextW, IsIconic, IsWindowVisible, GWL_EXSTYLE,
-        LWA_ALPHA, WS_EX_LAYERED, WS_EX_TRANSPARENT,
+        GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
+        IsWindowVisible, GWL_EXSTYLE, LWA_ALPHA, WS_EX_LAYERED, WS_EX_TRANSPARENT,
     };
 
     struct ZOrderWindow {
@@ -812,11 +788,18 @@ pub fn inspect_game_window(
     }
 
     struct EnumCtx {
+        own_pid: u32,
         windows: Vec<ZOrderWindow>,
     }
 
     unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
         let ctx = &mut *(lparam as *mut EnumCtx);
+
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid == ctx.own_pid {
+            return 1;
+        }
 
         let visible = IsWindowVisible(hwnd) != 0;
         let iconic = IsIconic(hwnd) != 0;
@@ -914,7 +897,9 @@ pub fn inspect_game_window(
         1
     }
 
+    let own_pid = std::process::id();
     let mut ctx = EnumCtx {
+        own_pid,
         windows: Vec::with_capacity(48),
     };
     unsafe {
@@ -976,6 +961,11 @@ pub fn inspect_game_window(
     unsafe {
         let fg = GetForegroundWindow();
         if !fg.is_null() && IsWindowVisible(fg) != 0 && IsIconic(fg) == 0 {
+            let mut fg_pid: u32 = 0;
+            GetWindowThreadProcessId(fg, &mut fg_pid);
+            if fg_pid == own_pid {
+                return None;
+            }
             let mut title_buf = [0u16; 256];
             let len = GetWindowTextW(fg, title_buf.as_mut_ptr(), title_buf.len() as i32);
             let title = if len > 0 {
@@ -1044,8 +1034,8 @@ pub fn detect_unoccluded_game_minimap(
     use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, RECT};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         EnumWindows, GetClassNameW, GetForegroundWindow, GetLayeredWindowAttributes,
-        GetWindowLongPtrW, GetWindowRect, GetWindowTextW, IsIconic, IsWindowVisible, GWL_EXSTYLE,
-        LWA_ALPHA, WS_EX_LAYERED, WS_EX_TRANSPARENT,
+        GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
+        IsWindowVisible, GWL_EXSTYLE, LWA_ALPHA, WS_EX_LAYERED, WS_EX_TRANSPARENT,
     };
 
     struct ZOrderWindow {
@@ -1057,11 +1047,18 @@ pub fn detect_unoccluded_game_minimap(
     }
 
     struct EnumCtx {
+        own_pid: u32,
         windows: Vec<ZOrderWindow>,
     }
 
     unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
         let ctx = &mut *(lparam as *mut EnumCtx);
+
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid == ctx.own_pid {
+            return 1;
+        }
 
         let visible = IsWindowVisible(hwnd) != 0;
         let iconic = IsIconic(hwnd) != 0;
@@ -1177,7 +1174,9 @@ pub fn detect_unoccluded_game_minimap(
         }
     }
 
+    let own_pid = std::process::id();
     let mut ctx = EnumCtx {
+        own_pid,
         windows: Vec::with_capacity(48),
     };
     unsafe {
@@ -1221,6 +1220,11 @@ pub fn detect_unoccluded_game_minimap(
     unsafe {
         let fg = GetForegroundWindow();
         if !fg.is_null() && IsWindowVisible(fg) != 0 && IsIconic(fg) == 0 {
+            let mut fg_pid: u32 = 0;
+            GetWindowThreadProcessId(fg, &mut fg_pid);
+            if fg_pid == own_pid {
+                return MinimapCaptureGate::OccludedOther(last_client_rect);
+            }
             let mut title_buf = [0u16; 256];
             let len = GetWindowTextW(fg, title_buf.as_mut_ptr(), title_buf.len() as i32);
             let title = if len > 0 {
@@ -1274,15 +1278,21 @@ pub fn detect_unoccluded_game_minimap(
 pub fn find_game_window_hwnd() -> Option<isize> {
     use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetWindowTextW, IsIconic, IsWindowVisible,
+        EnumWindows, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
     };
 
     struct FindGameHwndCtx {
+        own_pid: u32,
         found: Option<isize>,
     }
 
     unsafe extern "system" fn find_game_hwnd_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
         let ctx = &mut *(lparam as *mut FindGameHwndCtx);
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid == ctx.own_pid {
+            return 1;
+        }
         if IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 || is_window_cloaked(hwnd) {
             return 1;
         }
@@ -1303,7 +1313,10 @@ pub fn find_game_window_hwnd() -> Option<isize> {
         1
     }
 
-    let mut ctx = FindGameHwndCtx { found: None };
+    let mut ctx = FindGameHwndCtx {
+        own_pid: std::process::id(),
+        found: None,
+    };
     unsafe {
         EnumWindows(
             Some(find_game_hwnd_proc),
@@ -1326,15 +1339,21 @@ pub fn detect_game_client_or_desktop_rect(
 ) -> Result<ScreenRect, String> {
     use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetWindowTextW, IsIconic, IsWindowVisible,
+        EnumWindows, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
     };
 
     struct FindGameCtx {
+        own_pid: u32,
         found: Option<ScreenRect>,
     }
 
     unsafe extern "system" fn find_game_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
         let ctx = &mut *(lparam as *mut FindGameCtx);
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid == ctx.own_pid {
+            return 1;
+        }
         if IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
             return 1;
         }
@@ -1355,7 +1374,10 @@ pub fn detect_game_client_or_desktop_rect(
         1
     }
 
-    let mut ctx = FindGameCtx { found: None };
+    let mut ctx = FindGameCtx {
+        own_pid: std::process::id(),
+        found: None,
+    };
     unsafe {
         EnumWindows(Some(find_game_proc), &mut ctx as *mut FindGameCtx as LPARAM);
     }
@@ -1407,7 +1429,7 @@ pub fn detect_game_minimap_roi(
 
 #[cfg(all(test, windows))]
 pub(crate) fn test_gui_lock() -> std::sync::MutexGuard<'static, ()> {
-    static LOCK: Mutex<()> = Mutex::new(());
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -1556,5 +1578,7 @@ mod tests {
         assert!(!is_game_title("白银之城 · 寻迹图鉴"));
         assert!(!is_game_title("白银之城寻迹浮球"));
         assert!(!is_game_title("白银之城寻迹感应HUD"));
+        assert!(!is_game_title("白银之城悬浮小地图"));
+        assert!(is_self_window_title("白银之城悬浮小地图"));
     }
 }

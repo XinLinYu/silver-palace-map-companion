@@ -6,9 +6,9 @@ import {
   getVisualSpec,
   renderNativeMedallionHtml,
 } from '../markerVisuals';
-import type { GameCategoryId, PackData } from '../types';
+import type { GameCategoryId, MarkerRecord, PackData } from '../types';
 
-export type FilterPreset = 'recommended' | 'all' | 'chests_puzzles';
+export type FilterPreset = 'recommended' | 'all' | 'chests_puzzles' | 'deferred';
 
 export interface SidebarFilterCallbacks {
   onToggleItem: (itemId: string) => void;
@@ -16,6 +16,8 @@ export interface SidebarFilterCallbacks {
   onApplyPreset: (preset: FilterPreset) => void;
   onJumpDistrict: (districtName: string) => void;
   onBatchMarkDistrict: (districtName: string, ids: string[]) => void;
+  onSelectDeferredMarker: (marker: MarkerRecord) => void;
+  onClearDeferredMarker: (markerId: string) => void;
 }
 
 export class SidebarFilter {
@@ -34,8 +36,22 @@ export class SidebarFilter {
     pack: PackData | null;
     collectedIds: Set<string>;
     hiddenItemIds: Set<string>;
+    deferredMap: Record<string, string>;
+    onlyDeferred: boolean;
   } | null = null;
   private lastDistrictUncollected = new Map<string, string[]>();
+  private lastDeferredLookup = new Map<string, MarkerRecord>();
+  private cachedPackMeta: {
+    pack: PackData;
+    orderedCats: PackData['categories'];
+    allItemIds: Set<string>;
+    recHidden: Set<string>;
+    cpHidden: Set<string>;
+    itemTotal: Map<string, number>;
+    regionProgressTotal: number;
+    gatherTotal: number;
+    markerCountsForRegion: Uint8Array;
+  } | null = null;
 
   constructor(container: HTMLElement, callbacks: SidebarFilterCallbacks) {
     this.el = container;
@@ -60,6 +76,20 @@ export class SidebarFilter {
     this.tabIndicatorEl = this.el.querySelector('#sidebarTabIndicator')!;
     this.scrollEl = this.el.querySelector('#sidebarScrollHost')!;
     this.bindDelegatedEvents();
+  }
+
+  public getActiveTab(): 'legend' | 'districts' {
+    return this.activeTab;
+  }
+
+  public setActiveTab(tab: 'legend' | 'districts'): void {
+    if (this.activeTab === tab) return;
+    this.activeTab = tab;
+    this.pendingDistrictConfirm = null;
+    this.scrollEl.scrollTop = 0;
+    if (this.lastOpts) {
+      this.render(this.lastOpts, false);
+    }
   }
 
   private bindDelegatedEvents(): void {
@@ -122,6 +152,22 @@ export class SidebarFilter {
         return;
       }
 
+      const clearDefBtn = target.closest<HTMLButtonElement>('[data-clear-deferred]');
+      if (clearDefBtn) {
+        e.stopPropagation();
+        const id = clearDefBtn.dataset.clearDeferred;
+        if (id) this.callbacks.onClearDeferredMarker(id);
+        return;
+      }
+
+      const defRow = target.closest<HTMLElement>('[data-deferred-jump]');
+      if (defRow) {
+        const id = defRow.dataset.deferredJump;
+        const m = id ? this.lastDeferredLookup.get(id) : undefined;
+        if (m) this.callbacks.onSelectDeferredMarker(m);
+        return;
+      }
+
       const jumpBtn = target.closest<HTMLButtonElement>('[data-jump-district]');
       if (jumpBtn) {
         const name = jumpBtn.dataset.jumpDistrict;
@@ -152,11 +198,13 @@ export class SidebarFilter {
       pack: PackData | null;
       collectedIds: Set<string>;
       hiddenItemIds: Set<string>;
+      deferredMap: Record<string, string>;
+      onlyDeferred: boolean;
     },
     animateTabReveal = false,
   ): void {
     this.lastOpts = opts;
-    const { pack, collectedIds, hiddenItemIds } = opts;
+    const { pack, collectedIds, hiddenItemIds, deferredMap, onlyDeferred } = opts;
 
     // Preserve scroll position synchronously across all updates (Bug #8)
     const savedScrollTop = this.scrollEl.scrollTop;
@@ -182,11 +230,12 @@ export class SidebarFilter {
       return;
     }
 
-    const itemTotal = new Map<string, number>();
+    const meta = this.getOrBuildPackMeta(pack);
+    const itemTotal = meta.itemTotal;
     const itemCollected = new Map<string, number>();
-    let regionProgressTotal = 0;
+    const regionProgressTotal = meta.regionProgressTotal;
+    const gatherTotal = meta.gatherTotal;
     let regionProgressDone = 0;
-    let gatherTotal = 0;
     let gatherDone = 0;
 
     const districtStats = new Map<
@@ -194,22 +243,28 @@ export class SidebarFilter {
       { total: number; done: number; gatherTotal: number; uncollectedIds: string[] }
     >();
 
-    for (const m of pack.markers) {
-      itemTotal.set(m.itemId, (itemTotal.get(m.itemId) ?? 0) + 1);
+    const deferredList: Array<{ marker: MarkerRecord; reason: string }> = [];
+    this.lastDeferredLookup.clear();
+
+    const markers = pack.markers;
+    const regionFlags = meta.markerCountsForRegion;
+    for (let i = 0; i < markers.length; i++) {
+      const m = markers[i];
       const isDone = collectedIds.has(m.id);
       if (isDone) {
         itemCollected.set(m.itemId, (itemCollected.get(m.itemId) ?? 0) + 1);
+      } else if (Object.prototype.hasOwnProperty.call(deferredMap, m.id)) {
+        deferredList.push({ marker: m, reason: deferredMap[m.id] ?? '' });
+        this.lastDeferredLookup.set(m.id, m);
       }
 
-      const vis = getVisualSpec(m.itemId);
       const d = districtStats.get(m.resolvedRegion) ?? {
         total: 0,
         done: 0,
         gatherTotal: 0,
         uncollectedIds: [],
       };
-      if (vis.countsForRegionProgress) {
-        regionProgressTotal += 1;
+      if (regionFlags[i] === 1) {
         d.total += 1;
         if (isDone) {
           regionProgressDone += 1;
@@ -218,7 +273,6 @@ export class SidebarFilter {
           d.uncollectedIds.push(m.id);
         }
       } else {
-        gatherTotal += 1;
         d.gatherTotal += 1;
         if (isDone) gatherDone += 1;
       }
@@ -228,12 +282,14 @@ export class SidebarFilter {
     const overallPct =
       regionProgressTotal > 0 ? Math.round((regionProgressDone / regionProgressTotal) * 1000) / 10 : 0;
 
-    const activePreset = detectActivePreset(pack, hiddenItemIds);
+    const activePreset = onlyDeferred
+      ? 'deferred'
+      : detectActivePresetCached(meta.allItemIds, meta.recHidden, meta.cpHidden, hiddenItemIds);
 
     const contentHtml =
       this.activeTab === 'legend'
         ? this.renderLegendTab(
-            pack,
+            meta.orderedCats,
             itemTotal,
             itemCollected,
             hiddenItemIds,
@@ -243,6 +299,8 @@ export class SidebarFilter {
             regionProgressTotal,
             gatherDone,
             gatherTotal,
+            deferredList,
+            onlyDeferred,
           )
         : this.renderDistrictsTab(districtStats, overallPct, regionProgressDone, regionProgressTotal);
 
@@ -257,8 +315,56 @@ export class SidebarFilter {
     this.scrollEl.scrollTop = savedScrollTop;
   }
 
+  private getOrBuildPackMeta(pack: PackData) {
+    if (this.cachedPackMeta && this.cachedPackMeta.pack === pack) {
+      return this.cachedPackMeta;
+    }
+    const orderedCats = [...pack.categories].sort((a, b) => {
+      const ia = CATEGORY_DISPLAY_ORDER.indexOf(a.id as (typeof CATEGORY_DISPLAY_ORDER)[number]);
+      const ib = CATEGORY_DISPLAY_ORDER.indexOf(b.id as (typeof CATEGORY_DISPLAY_ORDER)[number]);
+      return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
+    });
+    const allItemIds = new Set<string>();
+    const itemTotal = new Map<string, number>();
+    const markerCountsForRegion = new Uint8Array(pack.markers.length);
+    let regionProgressTotal = 0;
+    let gatherTotal = 0;
+    for (let i = 0; i < pack.markers.length; i++) {
+      const m = pack.markers[i];
+      allItemIds.add(m.itemId);
+      itemTotal.set(m.itemId, (itemTotal.get(m.itemId) ?? 0) + 1);
+      if (getVisualSpec(m.itemId).countsForRegionProgress) {
+        markerCountsForRegion[i] = 1;
+        regionProgressTotal += 1;
+      } else {
+        gatherTotal += 1;
+      }
+    }
+    const recHidden = new Set<string>();
+    for (const id of DEFAULT_HIDDEN_REFRESHABLE_ITEMS) {
+      if (allItemIds.has(id)) recHidden.add(id);
+    }
+    const cpHidden = new Set<string>();
+    for (const id of allItemIds) {
+      const cat = getVisualSpec(id).categoryId;
+      if (cat !== 'chest' && cat !== 'explore') cpHidden.add(id);
+    }
+    this.cachedPackMeta = {
+      pack,
+      orderedCats,
+      allItemIds,
+      recHidden,
+      cpHidden,
+      itemTotal,
+      regionProgressTotal,
+      gatherTotal,
+      markerCountsForRegion,
+    };
+    return this.cachedPackMeta;
+  }
+
   private renderLegendTab(
-    pack: PackData,
+    orderedCats: PackData['categories'],
     itemTotal: Map<string, number>,
     itemCollected: Map<string, number>,
     hiddenItemIds: Set<string>,
@@ -268,13 +374,9 @@ export class SidebarFilter {
     regionTotal: number,
     gatherDone: number,
     gatherTotal: number,
+    deferredList: Array<{ marker: MarkerRecord; reason: string }>,
+    onlyDeferred: boolean,
   ): string {
-    const orderedCats = [...pack.categories].sort((a, b) => {
-      const ia = CATEGORY_DISPLAY_ORDER.indexOf(a.id as (typeof CATEGORY_DISPLAY_ORDER)[number]);
-      const ib = CATEGORY_DISPLAY_ORDER.indexOf(b.id as (typeof CATEGORY_DISPLAY_ORDER)[number]);
-      return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
-    });
-
     const groupsHtml = orderedCats
       .map((cat) => {
         const activeItems = cat.items.filter((it) => (itemTotal.get(it.id) ?? 0) > 0);
@@ -340,6 +442,34 @@ export class SidebarFilter {
       })
       .join('');
 
+    const bodyHtml = onlyDeferred
+      ? deferredList.length > 0
+        ? `
+          <div class="deferred-list-head">已标记「稍后再拿」（共 ${deferredList.length} 处 · 不计入完成度）</div>
+          <div class="deferred-list">
+            ${deferredList
+              .map(({ marker, reason }) => {
+                const titleText = marker.title ? `${marker.name} · ${marker.title}` : marker.name;
+                return `
+                  <div class="deferred-row" data-deferred-jump="${escapeHtml(marker.id)}" role="button">
+                    ${renderNativeMedallionHtml(marker.itemId, 28, false)}
+                    <div class="deferred-row-body">
+                      <div class="deferred-row-title">${escapeHtml(titleText)}</div>
+                      <div class="deferred-row-sub">${escapeHtml(marker.resolvedRegion)} · #${escapeHtml(marker.id)}</div>
+                    </div>
+                    ${reason ? `<span class="deferred-reason-chip">${escapeHtml(reason)}</span>` : ''}
+                    <button type="button" class="deferred-clear-btn" data-clear-deferred="${escapeHtml(marker.id)}" title="取消稍后再拿">
+                      ${iconHtml('x', 13)}
+                    </button>
+                  </div>
+                `;
+              })
+              .join('')}
+          </div>
+        `
+        : `<div class="deferred-empty">暂无标记「稍后再拿」的点位。<br/>可在点位详情、HUD 时钟按钮或按住 Alt+右键标记。</div>`
+      : groupsHtml;
+
     return `
       <div class="summary-card">
         <div class="summary-row">
@@ -352,12 +482,17 @@ export class SidebarFilter {
           <span>采集材料 ${gatherDone} / ${gatherTotal}</span>
         </div>
       </div>
-      <div class="preset-row">
+      <div class="preset-grid-2">
         <button type="button" class="preset-btn ${activePreset === 'recommended' ? 'active' : ''}" data-preset="recommended">推荐视图</button>
         <button type="button" class="preset-btn ${activePreset === 'chests_puzzles' ? 'active' : ''}" data-preset="chests_puzzles">宝箱与解谜</button>
         <button type="button" class="preset-btn ${activePreset === 'all' ? 'active' : ''}" data-preset="all">显示全部</button>
+        <button type="button" class="preset-btn is-deferred-preset ${activePreset === 'deferred' ? 'active' : ''}" data-preset="deferred">
+          ${iconHtml('clock', 13)}
+          <span>稍后再拿</span>
+          ${deferredList.length > 0 ? `<span class="preset-count-pill">${deferredList.length}</span>` : ''}
+        </button>
       </div>
-      ${groupsHtml}
+      ${bodyHtml}
     `;
   }
 
@@ -408,30 +543,19 @@ export class SidebarFilter {
   }
 }
 
-function detectActivePreset(pack: PackData, hiddenItemIds: Set<string>): FilterPreset | null {
-  const allItemIds = new Set<string>();
-  for (const m of pack.markers) allItemIds.add(m.itemId);
-
+function detectActivePresetCached(
+  allItemIds: Set<string>,
+  recHidden: Set<string>,
+  cpHidden: Set<string>,
+  hiddenItemIds: Set<string>,
+): FilterPreset | null {
   const visibleHidden = new Set<string>();
   for (const id of hiddenItemIds) {
     if (allItemIds.has(id)) visibleHidden.add(id);
   }
-
   if (visibleHidden.size === 0) return 'all';
-
-  const recHidden = new Set<string>();
-  for (const id of DEFAULT_HIDDEN_REFRESHABLE_ITEMS) {
-    if (allItemIds.has(id)) recHidden.add(id);
-  }
   if (setsEqual(visibleHidden, recHidden)) return 'recommended';
-
-  const cpHidden = new Set<string>();
-  for (const id of allItemIds) {
-    const cat = getVisualSpec(id).categoryId;
-    if (cat !== 'chest' && cat !== 'explore') cpHidden.add(id);
-  }
   if (setsEqual(visibleHidden, cpHidden)) return 'chests_puzzles';
-
   return null;
 }
 

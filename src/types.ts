@@ -12,6 +12,12 @@ export type HudHotkeyModifier = 'Alt' | 'Ctrl+Alt' | 'Shift+Alt';
 
 export type CaptureBackendMode = 'auto' | 'gdi' | 'wgc';
 
+export type CollapseMode = 'radar' | 'pill';
+
+export type HudDeferredMode = 'hide' | 'demote';
+
+export type DeferredReasonPreset = '缺前置' | '等时间' | '找不到' | '打不过';
+
 export interface MinimapRoiCalibration {
   cxRatio: number;
   cyRatio: number;
@@ -31,6 +37,7 @@ export interface AppConfig {
   configVersion?: number;
   hotkeyToggle: string;
   hotkeySync: string;
+  hotkeyFindNearest: string;
   autoSyncViewport: boolean;
   liveTrackPlayer: boolean;
   followPlayerCenter: boolean;
@@ -45,23 +52,34 @@ export interface AppConfig {
   hiddenItemIds: string[];
   expandedBounds: WindowRect | null;
   pillPosition: [number, number] | null;
+  collapseMode: CollapseMode;
+  radarBounds: WindowRect | null;
+  radarRotateWithHeading: boolean;
+  radarZoom: number;
+  radarOpacity: number;
   themeMode: ThemeMode;
   accentPreset: AccentPreset;
   hudEnabled: boolean;
   hudAlwaysShowDualScreen: boolean;
   hudRadiusPreset: HudRadiusPreset;
+  hudRadiusFrac: number;
   hudMaxItems: number;
   hudHotkeyEnabled: boolean;
   hudHotkeyModifier: HudHotkeyModifier;
   hudBounds: WindowRect | null;
+  hudDeferredMode: HudDeferredMode;
+  navAutoNext: boolean;
   elevationFilter: ElevationFilter;
   captureBackend: CaptureBackendMode;
   minimapRoiProfiles: Record<string, MinimapRoiCalibration>;
+  minimapCalibrationCompleted: boolean;
+  seenGuideIds: string[];
 }
 
 export interface ConfigPatch {
   hotkeyToggle?: string;
   hotkeySync?: string;
+  hotkeyFindNearest?: string;
   autoSyncViewport?: boolean;
   liveTrackPlayer?: boolean;
   followPlayerCenter?: boolean;
@@ -76,18 +94,28 @@ export interface ConfigPatch {
   hiddenItemIds?: string[];
   expandedBounds?: WindowRect | null;
   pillPosition?: [number, number] | null;
+  collapseMode?: CollapseMode;
+  radarBounds?: WindowRect | null;
+  radarRotateWithHeading?: boolean;
+  radarZoom?: number;
+  radarOpacity?: number;
   themeMode?: ThemeMode;
   accentPreset?: AccentPreset;
   hudEnabled?: boolean;
   hudAlwaysShowDualScreen?: boolean;
   hudRadiusPreset?: HudRadiusPreset;
+  hudRadiusFrac?: number;
   hudMaxItems?: number;
   hudHotkeyEnabled?: boolean;
   hudHotkeyModifier?: HudHotkeyModifier;
   hudBounds?: WindowRect | null;
+  hudDeferredMode?: HudDeferredMode;
+  navAutoNext?: boolean;
   elevationFilter?: ElevationFilter;
   captureBackend?: CaptureBackendMode;
   minimapRoiProfiles?: Record<string, MinimapRoiCalibration>;
+  minimapCalibrationCompleted?: boolean;
+  seenGuideIds?: string[];
 }
 
 export type TrackingAvailabilityStatus = 'idle' | 'tracking' | 'in_room' | 'unavailable';
@@ -183,6 +211,7 @@ export interface ProgressSummary {
   collectedIds: string[];
   notes: Record<string, string>;
   elevationOverrides: Record<string, ElevationLevel>;
+  deferred: Record<string, string>;
   history: ProgressSnapshotMeta[];
 }
 
@@ -350,6 +379,7 @@ export interface AppBootstrapPayload {
   selftestMode: boolean;
   playerPose: PlayerPosePayload;
   trackingAvailability: TrackingAvailabilityPayload;
+  navigationState: NavigationStatePayload;
   updateStatus: UpdateStatusPayload;
   packUpdateStatus: PackUpdateStatusPayload;
 }
@@ -383,6 +413,52 @@ export interface WindowAnimEvent {
   durationMs: number;
 }
 
+export type NavigationStage = 'direct' | 'to_sewer_entry' | 'switch_floor';
+
+export interface NavigationStatePayload {
+  active: boolean;
+  markerId: string | null;
+  itemId: string | null;
+  name: string | null;
+  region: string | null;
+  elevationLevel: ElevationLevel | null;
+  elevationShortLabel: string | null;
+  passwords: string[];
+  targetKind: 'surface' | 'indoor';
+  sceneId: string | null;
+  floorId: string | null;
+  floorLabel: string | null;
+  /** Real marker lat/lng in its own layer */
+  markerLatLng: [number, number] | null;
+  /** Effective guidance coordinate in the player's current layer (e.g., nearest sewer entry when on surface) */
+  effectiveKind: 'surface' | 'indoor';
+  effectiveLatLng: [number, number] | null;
+  stage: NavigationStage;
+  stageLabel: string;
+  stageSubtext: string | null;
+  distanceMeters: number | null;
+  autoMode: boolean;
+}
+
+export interface ProximityHudPinnedItem {
+  markerId: string;
+  slotIndex: number | null;
+  inProximity: boolean;
+  itemId: string;
+  name: string;
+  region: string;
+  elevationLevel: ElevationLevel;
+  elevationShortLabel: string;
+  stage: NavigationStage;
+  stageLabel: string;
+  stageSubtext: string | null;
+  relDeg: number;
+  dirLabel: string;
+  distanceText: string;
+  showArrow: boolean;
+  passwords: string[];
+}
+
 export interface ProximityHudItem {
   id: string;
   slotIndex: number;
@@ -403,6 +479,7 @@ export interface ProximityHudItem {
   noteExcerpt: string | null;
   image: string | null;
   isDemoted: boolean;
+  isDeferred: boolean;
 }
 
 export interface ProximityHudUndo {
@@ -422,6 +499,7 @@ export interface ProximityHudPayload {
   hotkeyModifier: HudHotkeyModifier;
   hotkeyConflictSlots: number[];
   undoHotkeyConflict: boolean;
+  pinned: ProximityHudPinnedItem | null;
   items: ProximityHudItem[];
   undo: ProximityHudUndo | null;
   updatedAtMs: number;
@@ -442,6 +520,68 @@ export interface HudBootstrapPayload {
   interactive: boolean;
   geometry: HudGeometry;
   snapshot: ProximityHudPayload;
+}
+
+export interface RadarGeometry {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  avoidedMinimap: boolean;
+}
+
+export interface RadarMarkerBrief {
+  id: string;
+  itemId: string;
+  name: string;
+  region: string;
+  lat: number;
+  lng: number;
+  sceneId: string | null;
+  floorId: string | null;
+  elevationLevel: ElevationLevel;
+  elevationShortLabel: string;
+  passwords: string[];
+  isDeferred: boolean;
+}
+
+export interface RadarSceneEntry {
+  sceneId: string;
+  sceneName: string;
+  lat: number;
+  lng: number;
+}
+
+export interface RadarFloorInfo {
+  sceneId: string;
+  sceneName: string;
+  floorId: string;
+  floorLabel: string;
+  img: string;
+  w: number;
+  h: number;
+}
+
+export interface RadarBootstrapPayload {
+  themeMode: ThemeMode;
+  accentPreset: AccentPreset;
+  interactive: boolean;
+  geometry: RadarGeometry;
+  rotateWithHeading: boolean;
+  zoom: number;
+  opacity: number;
+  showPlayerTrail: boolean;
+  trailWindowMinutes: number;
+  showElevationBadges: boolean;
+  mapWidth: number;
+  mapHeight: number;
+  packRevision: string;
+  floors: RadarFloorInfo[];
+  sewerEntries: RadarSceneEntry[];
+  markers: RadarMarkerBrief[];
+  playerPose: PlayerPosePayload;
+  trackingAvailability: TrackingAvailabilityPayload;
+  navigationState: NavigationStatePayload;
 }
 
 export interface TrackingDiagnosticSnapshot {

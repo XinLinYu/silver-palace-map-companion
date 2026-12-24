@@ -1,0 +1,80 @@
+@import './styles-tokens.css';
+
+/* Transparent root for the 40px circular floating orb window (?pill=1) */
+html.pill-window-mode,
+body.pill-window-mode,
+body.pill-window-mode #app {
+  background: transparent !important;
+}
+
+#miniPillHost:not([hidden]) {
+  width: 100%;
+  height: 100%;
+  display: block;
+  background: transparent;
+}
+
+/* 40px True-Transparent Minimalist Flat Floating Orb */
+.mini-pill-root {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: transparent;
+}
+
+.mini-pill-orb {
+  width: 38px;
+  height: 38px;
+  padding: 0;
+  border-radius: 50%;
+  border: 1.5px solid rgba(255, 255, 255, 0.18);
+  background: transparent;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  opacity: 0.5;
+  transition:
+    opacity 0.2s var(--ease-standard),
+    transform 0.24s var(--ease-spring),
+    border-color 0.2s var(--ease-standard);
+}
+
+.mini-pill-orb.is-appearing {
+  animation: spOrbAppear 0.28s var(--ease-spring) both;
+}
+
+@keyframes spOrbAppear {
+  0% {
+    opacity: 0;
+    transform: scale(0.55);
+  }
+  100% {
+    transform: scale(1);
+  }
+}
+
+.mini-pill-orb .brand-emblem-svg {
+  transition: transform 0.3s var(--ease-spring);
+}
+
+.mini-pill-orb.is-interactive {
+  opacity: 0.96;
+  border-color: rgba(59, 130, 246, 0.78);
+}
+
+.mini-pill-orb.is-interactive:hover {
+  transform: scale(1.05);
+  border-color: #60a5fa;
+}
+
+.mini-pill-orb.is-interactive:hover .brand-emblem-svg {
+  transform: rotate(20deg);
+}
+
+.mini-pill-orb.is-interactive:active {
+  transform: scale(0.92);
+  transition-duration: 0.08s;
+}

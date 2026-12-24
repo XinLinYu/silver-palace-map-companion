@@ -8,12 +8,17 @@ import {
 import { iconHtml } from '../icons';
 import { packAssetUrl, renderNativeMedallionHtml } from '../markerVisuals';
 import { localizeObjective } from '../searchMatch';
-import type { ElevationLevel, MarkerRecord } from '../types';
+import type { DeferredReasonPreset, ElevationLevel, MarkerRecord } from '../types';
+
+const DEFERRED_REASONS: readonly DeferredReasonPreset[] = ['缺前置', '等时间', '找不到', '打不过'];
 
 export interface DetailPopoverCallbacks {
   onClose: () => void;
   onSelectSibling: (marker: MarkerRecord) => void;
   onToggleCollected: (marker: MarkerRecord) => void;
+  onPinNavigation: (marker: MarkerRecord) => void;
+  onClearNavigation: () => void;
+  onSetDeferred: (markerId: string, deferred: boolean, reason: string) => void;
   onSaveNote: (markerId: string, note: string) => void;
   onSetElevation: (markerId: string, level: ElevationLevel | null) => void;
   onOpenLightbox: (imgUrl: string) => void;
@@ -25,6 +30,8 @@ export class DetailPopover {
   private callbacks: DetailPopoverCallbacks;
   private closeTimer: number | null = null;
   private currentMarkerId: string | null = null;
+  private currentMarkerRef: MarkerRecord | null = null;
+  private lastRenderKey = '';
 
   constructor(container: HTMLElement, callbacks: DetailPopoverCallbacks) {
     this.el = container;
@@ -36,6 +43,9 @@ export class DetailPopover {
     siblings: MarkerRecord[];
     collectedSet: Set<string>;
     elevationOverrides: Record<string, ElevationLevel>;
+    isPinned?: boolean;
+    isDeferred?: boolean;
+    deferredReason?: string;
     customNote?: string;
     itemLabel?: string;
     instant?: boolean;
@@ -45,6 +55,9 @@ export class DetailPopover {
       siblings,
       collectedSet,
       elevationOverrides,
+      isPinned = false,
+      isDeferred = false,
+      deferredReason = '',
       customNote,
       itemLabel,
       instant,
@@ -52,6 +65,8 @@ export class DetailPopover {
 
     if (!marker) {
       this.currentMarkerId = null;
+      this.currentMarkerRef = null;
+      this.lastRenderKey = '';
       if (this.el.hidden) {
         this.el.classList.remove('is-open', 'is-switching', 'is-closing');
         this.el.innerHTML = '';
@@ -85,7 +100,30 @@ export class DetailPopover {
 
     const wasHidden = this.el.hidden || this.el.classList.contains('is-closing');
     const markerChanged = this.currentMarkerId !== marker.id;
-    // Preserve unsaved note draft & caret position if re-rendered for the same marker while editing
+    const collected = collectedSet.has(marker.id);
+    const elev = resolveMarkerElevation(marker, elevationOverrides);
+    const sibKey = siblings
+      .map((s) => `${s.id}:${collectedSet.has(s.id) ? 1 : 0}:${elevationOverrides[s.id] ?? ''}`)
+      .join(',');
+    const renderKey = [
+      marker.id,
+      collected ? '1' : '0',
+      elev.level,
+      elev.isOverridden ? '1' : '0',
+      isPinned ? '1' : '0',
+      isDeferred ? '1' : '0',
+      deferredReason,
+      customNote ?? '',
+      itemLabel ?? '',
+      sibKey,
+    ].join('|');
+
+    if (!wasHidden && !markerChanged && this.currentMarkerRef === marker && renderKey === this.lastRenderKey) {
+      return;
+    }
+
+    // Preserve scroll position, unsaved note draft & caret position when re-rendering the same marker
+    const savedScrollTop = !markerChanged && !wasHidden ? this.el.scrollTop : 0;
     let preservedDraft: string | null = null;
     let preservedFocused = false;
     let preservedSelStart: number | null = null;
@@ -102,8 +140,9 @@ export class DetailPopover {
       }
     }
     this.currentMarkerId = marker.id;
+    this.currentMarkerRef = marker;
+    this.lastRenderKey = renderKey;
 
-    const collected = collectedSet.has(marker.id);
     this.el.classList.remove('is-closing');
     this.el.hidden = false;
     if (wasHidden) {
@@ -116,7 +155,6 @@ export class DetailPopover {
       this.el.classList.add('is-switching');
     }
 
-    const elev = resolveMarkerElevation(marker, elevationOverrides);
     const medallionHtml = renderNativeMedallionHtml(marker.itemId, 42, collected, elev.level);
 
     const siblingsHtml =
@@ -153,6 +191,11 @@ export class DetailPopover {
           <span>${escapeHtml(elevPillText)}</span>
         </span>
         ${elev.isOverridden ? '<span class="elev-custom-tag">已手动校准</span>' : ''}
+        ${
+          !collected && isDeferred
+            ? `<span class="detail-deferred-pill">${iconHtml('clock', 11)}<span>稍后再拿${deferredReason ? ` · ${escapeHtml(deferredReason)}` : ''}</span></span>`
+            : ''
+        }
       </div>
     `;
 
@@ -215,6 +258,34 @@ export class DetailPopover {
             .join('')}</div>`
         : '';
 
+    const quickNavDeferHtml = !collected
+      ? `
+      <div class="detail-quick-actions">
+        <button type="button" class="tb-btn detail-qa-btn ${isPinned ? 'active' : ''}" id="btnDetailPinNav">
+          ${iconHtml('navigation', 14)}
+          <span>${isPinned ? '正在追踪收集' : '追踪收集'}</span>
+        </button>
+        <button type="button" class="tb-btn detail-qa-btn ${isDeferred ? 'is-deferred-active' : ''}" id="btnDetailToggleDefer">
+          ${iconHtml('clock', 14)}
+          <span>${isDeferred ? '已标稍后再拿' : '稍后再拿'}</span>
+        </button>
+      </div>
+      ${
+        isDeferred
+          ? `<div class="detail-reason-box">
+               <span class="detail-reason-label">可选原因：</span>
+               <div class="detail-reason-pills">
+                 ${DEFERRED_REASONS.map(
+                   (r) =>
+                     `<button type="button" class="detail-reason-pill ${deferredReason === r ? 'active' : ''}" data-defer-reason="${r}">${r}</button>`,
+                 ).join('')}
+               </div>
+             </div>`
+          : ''
+      }
+    `
+      : '';
+
     this.el.innerHTML = `
       ${siblingsHtml}
       <div class="detail-head">
@@ -231,6 +302,7 @@ export class DetailPopover {
         <button type="button" class="tb-btn icon-only" id="btnCloseDetail" title="关闭">${iconHtml('x', 16)}</button>
       </div>
       ${passwordsHtml}
+      ${quickNavDeferHtml}
       ${objectiveHtml}
       ${noteHtml}
       ${rewardNoteHtml}
@@ -263,6 +335,26 @@ export class DetailPopover {
 
     this.el.querySelector('#btnToggleMarkerDone')?.addEventListener('click', () => {
       this.callbacks.onToggleCollected(marker);
+    });
+
+    this.el.querySelector('#btnDetailPinNav')?.addEventListener('click', () => {
+      if (isPinned) {
+        this.callbacks.onClearNavigation();
+      } else {
+        this.callbacks.onPinNavigation(marker);
+      }
+    });
+
+    this.el.querySelector('#btnDetailToggleDefer')?.addEventListener('click', () => {
+      this.callbacks.onSetDeferred(marker.id, !isDeferred, isDeferred ? '' : deferredReason);
+    });
+
+    this.el.querySelectorAll<HTMLButtonElement>('[data-defer-reason]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const picked = btn.dataset.deferReason ?? '';
+        const nextReason = deferredReason === picked ? '' : picked;
+        this.callbacks.onSetDeferred(marker.id, true, nextReason);
+      });
     });
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-elev-level]').forEach((btn) => {
@@ -326,6 +418,8 @@ export class DetailPopover {
         if (wrap) wrap.style.display = 'none';
       });
     }
+
+    this.el.scrollTop = savedScrollTop;
   }
 }
 

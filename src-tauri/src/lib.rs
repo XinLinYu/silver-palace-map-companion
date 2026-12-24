@@ -1,6 +1,7 @@
 pub mod diagnostics;
 pub mod hotkey_win32;
 pub mod minimap_tracker;
+pub mod navigation;
 pub mod pack_loader;
 pub mod proximity_hud;
 pub mod screen_capture;
@@ -24,15 +25,16 @@ use minimap_tracker::{
     now_epoch_ms, MinimapTrackerCore, PlayerPosePayload, TrackingAvailabilityPayload,
     TrackingAvailabilityTracker,
 };
+use navigation::{NavigationEngine, NavigationStatePayload};
 use pack_loader::{
     check_latest_upstream_sha, download_core_pack_for_ref, parse_pack_from_dir,
     read_installed_pack_ref, resolve_or_fetch_pack_asset, try_resolve_local_pack_asset, PackData,
     PackUpdateStatusPayload,
 };
 use proximity_hud::{
-    resolve_marker_elevation, HudGeometry, ProximityEngine, ProximityHudPayload,
-    HUD_DEFAULT_MAX_HEIGHT, HUD_DEFAULT_WIDTH, HUD_MAX_HEIGHT, HUD_MAX_WIDTH, HUD_MIN_HEIGHT,
-    HUD_MIN_WIDTH,
+    matches_elevation_filter, resolve_marker_elevation, HudGeometry, ProximityEngine,
+    ProximityHudPayload, HUD_DEFAULT_MAX_HEIGHT, HUD_DEFAULT_WIDTH, HUD_MAX_HEIGHT, HUD_MAX_WIDTH,
+    HUD_MIN_HEIGHT, HUD_MIN_WIDTH,
 };
 use screen_capture::{
     capture_game_rect_rgba_unified, capture_game_rect_rgba_unified_opts, capture_rect_rgba,
@@ -42,21 +44,23 @@ use screen_capture::{
     MinimapRoiSpec, ScreenRect,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use storage::{
-    aspect_bucket_key, load_config, load_progress, normalize_hud_hotkey_modifier, save_config,
-    save_progress, AppConfig, ConfigPatch, ImportSummary, MinimapRoiCalibration, ProgressStore,
-    ProgressSummary, WindowRect,
+    aspect_bucket_key, load_config, load_progress, normalize_elevation_filter,
+    normalize_hud_hotkey_modifier, save_config, save_progress, AppConfig, ConfigPatch,
+    ImportSummary, MinimapRoiCalibration, ProgressStore, ProgressSummary, WindowRect,
 };
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
 use updater::{
     cleanup_previous_update_artifacts, download_and_verify_update, fetch_latest_manifest,
-    is_newer_version, launch_staged_update_installer, UpdateStatusPayload, CURRENT_APP_VERSION,
+    find_pending_staged_update, is_newer_version, launch_staged_update_installer,
+    pending_update_to_status, try_apply_pending_update_on_startup, StartupUpdateOutcome,
+    UpdateStatusPayload, CURRENT_APP_VERSION, SKIP_STARTUP_UPDATE_ARG,
 };
 use vision_sync::{
     auto_detect_minimap_in_wide_crop, extract_hud_minimap_patch, HudGateReject, MapFeatureIndex,
@@ -98,6 +102,110 @@ pub struct HudBootstrapPayload {
     pub snapshot: ProximityHudPayload,
 }
 
+pub const RADAR_DEFAULT_SIZE: u32 = 220;
+pub const RADAR_MIN_SIZE: u32 = 160;
+pub const RADAR_MAX_SIZE: u32 = 420;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RadarGeometry {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub avoided_minimap: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RadarMarkerBrief {
+    pub id: String,
+    pub item_id: String,
+    pub name: String,
+    pub region: String,
+    pub lat: f64,
+    pub lng: f64,
+    pub scene_id: Option<String>,
+    pub floor_id: Option<String>,
+    pub elevation_level: String,
+    pub elevation_short_label: String,
+    pub passwords: Vec<String>,
+    pub is_deferred: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RadarSceneEntry {
+    pub scene_id: String,
+    pub scene_name: String,
+    pub lat: f64,
+    pub lng: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RadarFloorInfo {
+    pub scene_id: String,
+    pub scene_name: String,
+    pub floor_id: String,
+    pub floor_label: String,
+    pub img: String,
+    pub w: u32,
+    pub h: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RadarBootstrapPayload {
+    pub theme_mode: String,
+    pub accent_preset: String,
+    pub interactive: bool,
+    pub geometry: RadarGeometry,
+    pub rotate_with_heading: bool,
+    pub zoom: f32,
+    pub opacity: f32,
+    pub show_player_trail: bool,
+    pub trail_window_minutes: u32,
+    pub show_elevation_badges: bool,
+    pub map_width: u32,
+    pub map_height: u32,
+    pub pack_revision: String,
+    pub floors: Vec<RadarFloorInfo>,
+    pub sewer_entries: Vec<RadarSceneEntry>,
+    pub markers: Vec<RadarMarkerBrief>,
+    pub player_pose: PlayerPosePayload,
+    pub tracking_availability: TrackingAvailabilityPayload,
+    pub navigation_state: NavigationStatePayload,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RadarDataUpdatePayload {
+    pub rotate_with_heading: bool,
+    pub zoom: f32,
+    pub opacity: f32,
+    pub show_player_trail: bool,
+    pub trail_window_minutes: u32,
+    pub show_elevation_badges: bool,
+    pub map_width: u32,
+    pub map_height: u32,
+    pub pack_revision: String,
+    pub floors: Vec<RadarFloorInfo>,
+    pub sewer_entries: Vec<RadarSceneEntry>,
+    pub markers: Vec<RadarMarkerBrief>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RadarDisplaySettingsPayload {
+    pub rotate_with_heading: bool,
+    pub zoom: f32,
+    pub opacity: f32,
+    pub show_player_trail: bool,
+    pub trail_window_minutes: u32,
+    pub show_elevation_badges: bool,
+}
+
 pub struct AppState {
     pub data_dir: PathBuf,
     pub cache_dir: PathBuf,
@@ -108,6 +216,8 @@ pub struct AppState {
     pub vision_index: Mutex<Option<Arc<MapFeatureIndex>>>,
     pub tracker: Mutex<MinimapTrackerCore>,
     pub availability: Mutex<TrackingAvailabilityTracker>,
+    pub navigation: Mutex<NavigationEngine>,
+    pub last_nav_emitted: Mutex<NavigationStatePayload>,
     pub proximity_hud: Mutex<ProximityEngine>,
     pub update_status: Mutex<UpdateStatusPayload>,
     pub update_busy: AtomicBool,
@@ -120,6 +230,10 @@ pub struct AppState {
     pub mini_pill_mode: Mutex<bool>,
     pub pill_preferred: AtomicBool,
     pub pill_click_through: AtomicBool,
+    pub radar_visible: AtomicBool,
+    pub radar_data_dirty: AtomicBool,
+    pub radar_click_through: AtomicBool,
+    pub radar_resizing: AtomicBool,
     pub hud_visible: AtomicBool,
     pub hud_click_through: AtomicBool,
     pub hud_visible_height: AtomicU64,
@@ -138,6 +252,7 @@ pub struct AppState {
     pub diagnostic_wide_cache: Mutex<Option<CachedWideSnapshot>>,
     pub tray_items: Mutex<Option<(MenuItem<tauri::Wry>, MenuItem<tauri::Wry>)>>,
     pub selftest_mode: bool,
+    pub selftest_overlay_lock: AtomicBool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -305,6 +420,7 @@ pub struct AppBootstrapPayload {
     pub selftest_mode: bool,
     pub player_pose: PlayerPosePayload,
     pub tracking_availability: TrackingAvailabilityPayload,
+    pub navigation_state: NavigationStatePayload,
     pub update_status: UpdateStatusPayload,
     pub pack_update_status: PackUpdateStatusPayload,
 }
@@ -383,6 +499,22 @@ fn exe_sibling_dir(name: &str) -> Option<PathBuf> {
         .and_then(|p| p.parent().map(|d| d.join(name)))
 }
 
+/// Resolves the app data directory before Tauri initializes WebView2/windows so a pending staged
+/// update can be applied immediately with zero window flash.
+fn resolve_early_data_dir() -> Option<PathBuf> {
+    if let Some(env_dir) = std::env::var_os("SP_COMPANION_DATA_DIR") {
+        return Some(PathBuf::from(env_dir));
+    }
+    if let Some(portable) = exe_sibling_dir("portable-data").filter(|p| p.is_dir()) {
+        return Some(portable);
+    }
+    #[cfg(windows)]
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        return Some(PathBuf::from(appdata).join("com.silverpalace.mapcompanion"));
+    }
+    None
+}
+
 fn bundled_pack_dir() -> Option<PathBuf> {
     exe_sibling_dir("pack-data").filter(|p| {
         p.join("data.js").is_file() && p.join("assets").join("map.webp").is_file()
@@ -451,10 +583,10 @@ fn build_vision_index_in_background(app: AppHandle, pack: Arc<PackData>) {
                 if let Ok(mut guard) = state.vision_index.lock() {
                     *guard = Some(Arc::new(idx));
                 }
-                let _ = app.emit("vision-index-ready", true);
+                let _ = app.emit_to("main", "vision-index-ready", true);
             }
             Err(err) => {
-                let _ = app.emit("vision-index-error", err);
+                let _ = app.emit_to("main", "vision-index-error", err);
             }
         }
     });
@@ -876,7 +1008,8 @@ async fn animate_main_window_alpha(
 }
 
 fn emit_window_anim(app: &AppHandle, kind: &str, is_maximized: bool, duration_ms: u32) {
-    let _ = app.emit(
+    let _ = app.emit_to(
+        "main",
         "window-anim-state",
         WindowAnimEvent {
             kind: kind.to_string(),
@@ -1053,20 +1186,18 @@ fn configure_hud_window_exstyle(
             SetWindowLongPtrW(raw_hwnd, GWL_EXSTYLE, next_ex);
         }
 
+        let style_changed = next_style != style || next_ex != ex;
         let z_after = if always_on_top {
             HWND_TOPMOST
         } else {
             HWND_NOTOPMOST
         };
-        let _ = SetWindowPos(
-            raw_hwnd,
-            z_after,
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_NOSENDCHANGING,
-        );
+        let swp_flags = SWP_NOMOVE
+            | SWP_NOSIZE
+            | SWP_NOACTIVATE
+            | SWP_NOSENDCHANGING
+            | if style_changed { SWP_FRAMECHANGED } else { 0 };
+        let _ = SetWindowPos(raw_hwnd, z_after, 0, 0, 0, 0, swp_flags);
     }
 }
 
@@ -1339,6 +1470,373 @@ fn compute_hud_geometry_clamped(
     )
 }
 
+fn is_radar_collapse_mode(state: &AppState) -> bool {
+    state
+        .config
+        .lock()
+        .map(|c| c.collapse_mode == "radar")
+        .unwrap_or(true)
+}
+
+fn compute_radar_geometry_clamped(
+    radar_win: &tauri::WebviewWindow,
+    state: &AppState,
+    desired_logical_x: i32,
+    desired_logical_y: i32,
+    desired_width: u32,
+    desired_height: u32,
+) -> (RadarGeometry, WindowRect) {
+    let width = desired_width.clamp(RADAR_MIN_SIZE, RADAR_MAX_SIZE);
+    let height = desired_height.clamp(RADAR_MIN_SIZE, RADAR_MAX_SIZE);
+
+    let base_scale = radar_win.scale_factor().unwrap_or(1.0).max(0.5);
+    let probe_phys_x = (desired_logical_x as f64 * base_scale).round() as i32;
+    let probe_phys_y = (desired_logical_y as f64 * base_scale).round() as i32;
+    let (work, scale) = work_area_and_scale_for_phys_point(radar_win, probe_phys_x, probe_phys_y);
+
+    let margin = (8.0 * scale).round() as i32;
+    let phys_w = ((width as f64) * scale).round().max(120.0) as u32;
+    let phys_h = ((height as f64) * scale).round().max(120.0) as u32;
+    let min_x = work.x + margin;
+    let min_y = work.y + margin;
+    let max_x = (work.x + work.width as i32 - phys_w as i32 - margin).max(min_x);
+    let max_y = (work.y + work.height as i32 - phys_h as i32 - margin).max(min_y);
+
+    let mut phys_x = ((desired_logical_x as f64) * scale)
+        .round()
+        .clamp(min_x as f64, max_x as f64) as i32;
+    let mut phys_y = ((desired_logical_y as f64) * scale)
+        .round()
+        .clamp(min_y as f64, max_y as f64) as i32;
+
+    let mut avoided_minimap = false;
+    let game_client_opt = state
+        .last_game_client_rect
+        .lock()
+        .ok()
+        .and_then(|g| *g)
+        .or_else(|| screen_capture::primary_desktop_rect().ok());
+    if let Some(client_rc) = game_client_opt {
+        let (spec, _, _, _) = resolve_calibrated_roi_spec(state, client_rc);
+        let roi = spec.capture_rect;
+        let pad = (10.0 * scale).round() as i32;
+        let safe_roi = ScreenRect {
+            x: roi.x - pad,
+            y: roi.y - pad,
+            w: roi.w.saturating_add((pad * 2) as u32),
+            h: roi.h.saturating_add((pad * 2) as u32),
+        };
+        let radar_rc = ScreenRect {
+            x: phys_x,
+            y: phys_y,
+            w: phys_w,
+            h: phys_h,
+        };
+        if radar_rc.intersects(&safe_roi) {
+            avoided_minimap = true;
+            let shift_right = safe_roi.x + safe_roi.w as i32 + (12.0 * scale).round() as i32;
+            if shift_right <= max_x {
+                phys_x = shift_right;
+            } else {
+                let shift_down = safe_roi.y + safe_roi.h as i32 + (12.0 * scale).round() as i32;
+                phys_y = shift_down.clamp(min_y, max_y);
+            }
+        }
+    }
+
+    let logical_x = (phys_x as f64 / scale).round() as i32;
+    let logical_y = (phys_y as f64 / scale).round() as i32;
+    (
+        RadarGeometry {
+            x: logical_x,
+            y: logical_y,
+            width,
+            height,
+            avoided_minimap,
+        },
+        WindowRect {
+            x: phys_x,
+            y: phys_y,
+            width: phys_w,
+            height: phys_h,
+        },
+    )
+}
+
+fn resolve_current_radar_geometry(
+    radar_win: &tauri::WebviewWindow,
+    state: &AppState,
+) -> (RadarGeometry, WindowRect) {
+    let saved_bounds = state.config.lock().ok().and_then(|c| c.radar_bounds.clone());
+    if let Some(b) = saved_bounds {
+        return compute_radar_geometry_clamped(radar_win, state, b.x, b.y, b.width, b.height);
+    }
+
+    let scale = radar_win
+        .primary_monitor()
+        .ok()
+        .flatten()
+        .map(|m| m.scale_factor())
+        .unwrap_or_else(|| radar_win.scale_factor().unwrap_or(1.0))
+        .max(0.5);
+    let (default_x, default_y) = if let Ok(Some(mon)) = radar_win.primary_monitor() {
+        let mp = mon.position();
+        let ms = mon.size();
+        let right_log = ((mp.x + ms.width as i32) as f64 / scale).round() as i32;
+        let top_log = (mp.y as f64 / scale).round() as i32;
+        (right_log - RADAR_DEFAULT_SIZE as i32 - 18, top_log + 88)
+    } else {
+        (1660, 88)
+    };
+
+    compute_radar_geometry_clamped(
+        radar_win,
+        state,
+        default_x,
+        default_y,
+        RADAR_DEFAULT_SIZE,
+        RADAR_DEFAULT_SIZE,
+    )
+}
+
+fn hide_collapsed_overlay_windows(app: &AppHandle, state: &AppState, save_positions: bool) {
+    let was_radar_visible = state.radar_visible.swap(false, Ordering::SeqCst);
+    if let Some(pill_win) = app.get_webview_window("pill") {
+        if pill_win.is_visible().unwrap_or(false) {
+            if save_positions {
+                save_current_pill_position(&pill_win, state);
+            }
+            hide_pill_window_cleanly(&pill_win);
+        }
+    }
+    let mut hid_radar = was_radar_visible;
+    if let Some(radar_win) = app.get_webview_window("radar") {
+        if radar_win.is_visible().unwrap_or(false) {
+            hide_hud_window_cleanly(&radar_win);
+            hid_radar = true;
+        }
+    }
+    if hid_radar {
+        let _ = app.emit_to("radar", "radar-hidden", true);
+    }
+}
+
+fn build_radar_data_payload(state: &AppState) -> RadarDataUpdatePayload {
+    let cfg = state.config.lock().map(|c| c.clone()).unwrap_or_default();
+    let pack_opt = state.pack.lock().ok().and_then(|g| g.clone());
+    let pack_rev = state
+        .pack_update_status
+        .lock()
+        .ok()
+        .and_then(|s| s.current_ref.clone())
+        .unwrap_or_default();
+
+    let Some(pack) = pack_opt else {
+        return RadarDataUpdatePayload {
+            rotate_with_heading: cfg.radar_rotate_with_heading,
+            zoom: cfg.radar_zoom,
+            opacity: cfg.radar_opacity,
+            show_player_trail: cfg.show_player_trail,
+            trail_window_minutes: cfg.trail_window_minutes,
+            show_elevation_badges: cfg.show_elevation_badges,
+            map_width: 6144,
+            map_height: 4096,
+            pack_revision: pack_rev,
+            floors: Vec::new(),
+            sewer_entries: Vec::new(),
+            markers: Vec::new(),
+        };
+    };
+
+    let hidden_set: HashSet<&str> = cfg.hidden_item_ids.iter().map(String::as_str).collect();
+    let elev_filter = normalize_elevation_filter(&cfg.elevation_filter);
+
+    let mut floors = Vec::new();
+    let mut sewer_entries = Vec::new();
+    for scene in &pack.indoor.scenes {
+        for fl in &scene.floors {
+            floors.push(RadarFloorInfo {
+                scene_id: scene.id.clone(),
+                scene_name: scene.name.clone(),
+                floor_id: fl.id.clone(),
+                floor_label: fl.label.clone(),
+                img: fl.img.clone(),
+                w: fl.w,
+                h: fl.h,
+            });
+        }
+        for entry in &scene.entries {
+            sewer_entries.push(RadarSceneEntry {
+                scene_id: scene.id.clone(),
+                scene_name: scene.name.clone(),
+                lat: entry.pos[0],
+                lng: entry.pos[1],
+            });
+        }
+    }
+
+    let mut markers = Vec::with_capacity(pack.markers.len());
+    if let Ok(progress) = state.progress.lock() {
+        for m in &pack.markers {
+            if progress.collected_ids.contains(&m.id) {
+                continue;
+            }
+            if hidden_set.contains(m.item_id.as_str()) {
+                continue;
+            }
+            let elev = resolve_marker_elevation(m, &progress.elevation_overrides);
+            if !matches_elevation_filter(&elev.level, &elev_filter) {
+                continue;
+            }
+            let (lat, lng, scene_id, floor_id) = if let Some(ind) = &m.indoor {
+                let fl_h = pack.floor_height(&ind.s, &ind.f).unwrap_or(2048.0);
+                (
+                    fl_h - ind.y,
+                    ind.x,
+                    Some(ind.s.clone()),
+                    Some(ind.f.clone()),
+                )
+            } else {
+                (m.pos[0], m.pos[1], None, None)
+            };
+            markers.push(RadarMarkerBrief {
+                id: m.id.clone(),
+                item_id: m.item_id.clone(),
+                name: proximity_hud::format_hud_marker_name(m),
+                region: m.resolved_region.clone(),
+                lat,
+                lng,
+                scene_id,
+                floor_id,
+                elevation_level: elev.level,
+                elevation_short_label: elev.short_label,
+                passwords: m.passwords.clone(),
+                is_deferred: progress.deferred.contains_key(&m.id),
+            });
+        }
+    }
+
+    RadarDataUpdatePayload {
+        rotate_with_heading: cfg.radar_rotate_with_heading,
+        zoom: cfg.radar_zoom,
+        opacity: cfg.radar_opacity,
+        show_player_trail: cfg.show_player_trail,
+        trail_window_minutes: cfg.trail_window_minutes,
+        show_elevation_badges: cfg.show_elevation_badges,
+        map_width: pack.map_width,
+        map_height: pack.map_height,
+        pack_revision: pack_rev,
+        floors,
+        sewer_entries,
+        markers,
+    }
+}
+
+fn emit_radar_data_snapshot(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    if !state.radar_visible.load(Ordering::Relaxed) {
+        state.radar_data_dirty.store(true, Ordering::Release);
+        return;
+    }
+    state.radar_data_dirty.store(false, Ordering::Release);
+    let payload = build_radar_data_payload(&state);
+    let _ = app.emit_to("radar", "radar-data-updated", payload);
+}
+
+fn flush_radar_data_if_dirty(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    if state.radar_data_dirty.swap(false, Ordering::AcqRel) {
+        let payload = build_radar_data_payload(&state);
+        let _ = app.emit_to("radar", "radar-data-updated", payload);
+    }
+}
+
+fn emit_radar_display_settings(app: &AppHandle, cfg: &AppConfig) {
+    let state = app.state::<AppState>();
+    let payload = RadarDisplaySettingsPayload {
+        rotate_with_heading: cfg.radar_rotate_with_heading,
+        zoom: cfg.radar_zoom,
+        opacity: cfg.radar_opacity,
+        show_player_trail: cfg.show_player_trail,
+        trail_window_minutes: cfg.trail_window_minutes,
+        show_elevation_badges: cfg.show_elevation_badges,
+    };
+    if state.radar_visible.load(Ordering::Relaxed) {
+        let _ = app.emit_to("radar", "radar-settings-updated", payload);
+    } else {
+        // Still push lightweight ~130-byte settings so radar is already synced before reveal
+        let _ = app.emit_to("radar", "radar-settings-updated", payload);
+    }
+}
+
+fn resolve_and_emit_navigation_state(app: &AppHandle, force_emit: bool) -> NavigationStatePayload {
+    let state = app.state::<AppState>();
+
+    // Zero-allocation 8 Hz fast-path when no target is pinned and last emitted state is already inactive
+    if !force_emit {
+        let has_pin = state
+            .navigation
+            .lock()
+            .map(|n| n.pinned_id().is_some())
+            .unwrap_or(true);
+        if !has_pin {
+            let last_active = state
+                .last_nav_emitted
+                .lock()
+                .map(|l| l.active)
+                .unwrap_or(true);
+            if !last_active {
+                return NavigationStatePayload::inactive();
+            }
+        }
+    }
+
+    let avail_status = state
+        .availability
+        .lock()
+        .map(|a| a.status_str())
+        .unwrap_or("idle");
+    let in_room = avail_status == "in_room";
+    let pose_opt = state
+        .tracker
+        .lock()
+        .ok()
+        .and_then(|tr| tr.latest_hud_pose(in_room));
+    let pack_opt = state.pack.lock().ok().and_then(|g| g.clone());
+
+    let next_nav = match pack_opt.as_ref() {
+        Some(pack) => {
+            let Ok(progress_guard) = state.progress.lock() else {
+                return NavigationStatePayload::inactive();
+            };
+            let Ok(mut nav_guard) = state.navigation.lock() else {
+                return NavigationStatePayload::inactive();
+            };
+            nav_guard.resolve(pose_opt.as_ref(), pack, &progress_guard)
+        }
+        None => NavigationStatePayload::inactive(),
+    };
+
+    let changed = if let Ok(mut last) = state.last_nav_emitted.lock() {
+        if *last != next_nav {
+            *last = next_nav.clone();
+            true
+        } else {
+            false
+        }
+    } else {
+        true
+    };
+
+    if changed || force_emit {
+        let _ = app.emit_to("main", "navigation-state-updated", next_nav.clone());
+        if force_emit || state.radar_visible.load(Ordering::Relaxed) {
+            let _ = app.emit_to("radar", "navigation-state-updated", next_nav.clone());
+        }
+    }
+    next_nav
+}
+
 fn resolve_current_hud_geometry(
     hud_win: &tauri::WebviewWindow,
     state: &AppState,
@@ -1347,17 +1845,36 @@ fn resolve_current_hud_geometry(
     let vis_h = override_visible_height
         .unwrap_or_else(|| state.hud_visible_height.load(Ordering::Relaxed) as u32)
         .max(64);
-    let (saved_bounds, saved_pill_pos) = state
+    let (saved_bounds, saved_pill_pos, collapse_mode) = state
         .config
         .lock()
-        .map(|c| (c.hud_bounds.clone(), c.pill_position))
-        .unwrap_or((None, None));
+        .map(|c| (c.hud_bounds.clone(), c.pill_position, c.collapse_mode.clone()))
+        .unwrap_or((None, None, "radar".to_string()));
 
     if let Some(b) = saved_bounds {
         return compute_hud_geometry_clamped(hud_win, state, b.x, b.y, b.width, b.height, vis_h);
     }
 
-    // Default dock: directly beneath the floating orb on the right edge of the primary monitor
+    // When collapsed mode is Floating Minimap ("radar"), auto-stack HUD directly beneath radar
+    // (10px vertical gap, right-aligned) so the two overlays never collide by default.
+    if collapse_mode == "radar" {
+        if let Some(radar_win) = hud_win.app_handle().get_webview_window("radar") {
+            let (rg, _) = resolve_current_radar_geometry(&radar_win, state);
+            let default_x = rg.x + rg.width as i32 - HUD_DEFAULT_WIDTH as i32;
+            let default_y = rg.y + rg.height as i32 + 10;
+            return compute_hud_geometry_clamped(
+                hud_win,
+                state,
+                default_x,
+                default_y,
+                HUD_DEFAULT_WIDTH,
+                HUD_DEFAULT_MAX_HEIGHT,
+                vis_h,
+            );
+        }
+    }
+
+    // Default dock for floating orb mode: directly beneath the orb on the right edge
     let scale = hud_win
         .primary_monitor()
         .ok()
@@ -1434,24 +1951,42 @@ fn probe_and_emit_hud_hotkey_warning(app: &AppHandle, cfg: &AppConfig) {
 }
 
 fn sync_hud_window_and_hotkeys(app: &AppHandle, force_window_sync: bool) {
+    let nav_state = resolve_and_emit_navigation_state(app, false);
     let state = app.state::<AppState>();
-    let cfg = state.config.lock().map(|c| c.clone()).unwrap_or_default();
     let is_pill = state.mini_pill_mode.lock().map(|g| *g).unwrap_or(false);
     let main_hwnd_raw = state.main_hwnd.load(Ordering::Relaxed);
     let (main_visible, _) = query_main_window_visibility_and_rect(main_hwnd_raw);
     let avail_status = state
         .availability
         .lock()
-        .map(|a| a.payload().status)
-        .unwrap_or_else(|_| "idle".to_string());
+        .map(|a| a.status_str())
+        .unwrap_or("idle");
     let in_room = avail_status == "in_room";
 
+    // Zero-allocation fast-skip when HUD cannot be shown and is already hidden
+    let (hud_enabled, live_track, dual_screen) = state
+        .config
+        .lock()
+        .map(|c| (c.hud_enabled, c.live_track_player, c.hud_always_show_dual_screen))
+        .unwrap_or((true, true, false));
     let allow_visible = !state.selftest_mode
-        && cfg.hud_enabled
-        && cfg.live_track_player
-        && (is_pill || !main_visible || cfg.hud_always_show_dual_screen)
+        && hud_enabled
+        && live_track
+        && (is_pill || !main_visible || dual_screen)
         && (avail_status == "tracking" || avail_status == "in_room");
 
+    if !allow_visible && !force_window_sync && !state.hud_visible.load(Ordering::Relaxed) {
+        let has_undo = state
+            .proximity_hud
+            .lock()
+            .map(|e| e.has_active_undo(now_epoch_ms()))
+            .unwrap_or(false);
+        if !has_undo {
+            return;
+        }
+    }
+
+    let cfg = state.config.lock().map(|c| c.clone()).unwrap_or_default();
     let now = now_epoch_ms();
 
     // Fast path: when HUD cannot be shown, skip locking pack/progress/tracker entirely (zero clones!)
@@ -1476,11 +2011,12 @@ fn sync_hud_window_and_hotkeys(app: &AppHandle, force_window_sync: bool) {
                 let Ok(mut engine) = state.proximity_hud.lock() else {
                     return;
                 };
-                engine.evaluate(
+                engine.evaluate_with_navigation(
                     pose_opt.as_ref(),
                     pack,
                     &progress_guard,
                     &cfg,
+                    if nav_state.active { Some(&nav_state) } else { None },
                     true,
                     now,
                 )
@@ -1495,7 +2031,13 @@ fn sync_hud_window_and_hotkeys(app: &AppHandle, force_window_sync: bool) {
     };
 
     let active_slots = if payload.visible && cfg.hud_hotkey_enabled {
-        payload.items.len()
+        let pin_slot = payload
+            .pinned
+            .as_ref()
+            .and_then(|p| p.slot_index)
+            .map(|_| 1)
+            .unwrap_or(0);
+        pin_slot + payload.items.len()
     } else {
         0
     };
@@ -1511,8 +2053,8 @@ fn sync_hud_window_and_hotkeys(app: &AppHandle, force_window_sync: bool) {
     if let Ok(mut engine) = state.proximity_hud.lock() {
         if engine.apply_hotkey_conflicts(hk_report.failed_slots.clone(), hk_report.undo_failed) {
             should_emit = true;
+            payload = engine.current_snapshot();
         }
-        payload = engine.current_snapshot();
     }
 
     if !hk_report.failed_slots.is_empty() || hk_report.undo_failed {
@@ -1566,6 +2108,36 @@ fn sync_hud_window_and_hotkeys(app: &AppHandle, force_window_sync: bool) {
     }
 }
 
+fn handle_progress_mutated_for_navigation(app: &AppHandle, newly_deferred_id: Option<&str>) {
+    let state = app.state::<AppState>();
+    let cfg = state.config.lock().map(|c| c.clone()).unwrap_or_default();
+    let avail_status = state
+        .availability
+        .lock()
+        .map(|a| a.status_str())
+        .unwrap_or("idle");
+    let in_room = avail_status == "in_room";
+    let pose_opt = state
+        .tracker
+        .lock()
+        .ok()
+        .and_then(|tr| tr.latest_hud_pose(in_room));
+    let pack_opt = state.pack.lock().ok().and_then(|g| g.clone());
+    if let Some(pack) = pack_opt.as_ref() {
+        if let Ok(progress_guard) = state.progress.lock() {
+            if let Ok(mut nav_guard) = state.navigation.lock() {
+                let _ = nav_guard.on_progress_mutated_with_context(
+                    pose_opt.as_ref(),
+                    pack,
+                    &progress_guard,
+                    &cfg,
+                    newly_deferred_id,
+                );
+            }
+        }
+    }
+}
+
 fn perform_hud_quick_mark_marker(
     app: &AppHandle,
     marker_id: &str,
@@ -1575,7 +2147,7 @@ fn perform_hud_quick_mark_marker(
         .pack
         .lock()
         .ok()
-        .and_then(|g| g.as_ref().and_then(|p| p.markers.iter().find(|m| m.id == marker_id).cloned()));
+        .and_then(|g| g.as_ref().and_then(|p| p.marker_by_id(marker_id).cloned()));
 
     let (summary, elev_pair) = {
         let mut store = state
@@ -1596,7 +2168,9 @@ fn perform_hud_quick_mark_marker(
         }
     }
 
+    handle_progress_mutated_for_navigation(app, None);
     let _ = app.emit_to("main", "progress-synced", summary.clone());
+    emit_radar_data_snapshot(app);
     sync_hud_window_and_hotkeys(app, false);
 
     // Guarantee undo bar expires and unregisters Alt+X promptly after 5 seconds even if stationary/occluded
@@ -1646,6 +2220,7 @@ fn perform_hud_quick_undo(app: &AppHandle) -> Result<Option<ProgressSummary>, St
     };
 
     let _ = app.emit_to("main", "progress-synced", summary.clone());
+    emit_radar_data_snapshot(app);
     sync_hud_window_and_hotkeys(app, false);
     Ok(Some(summary))
 }
@@ -2133,11 +2708,7 @@ fn show_main_window_cleanly(app: &AppHandle, main_win: &tauri::WebviewWindow, st
     if let Ok(mut g) = state.mini_pill_mode.lock() {
         *g = false;
     }
-    if let Some(pill_win) = app.get_webview_window("pill") {
-        if pill_win.is_visible().unwrap_or(false) {
-            hide_pill_window_cleanly(&pill_win);
-        }
-    }
+    hide_collapsed_overlay_windows(app, state, false);
     if !dual_screen {
         state.hud_visible.store(false, Ordering::SeqCst);
         if let Some(hud_win) = app.get_webview_window("hud") {
@@ -2268,7 +2839,31 @@ fn lower_current_thread_priority() {
 #[cfg(not(windows))]
 fn lower_current_thread_priority() {}
 
-fn emit_player_pose_snapshot(app: &AppHandle) {
+fn emit_player_pose_targeted(
+    app: &AppHandle,
+    payload: PlayerPosePayload,
+    to_main: bool,
+    to_radar: bool,
+) {
+    match (to_main, to_radar) {
+        (true, true) => {
+            let _ = app.emit_to("main", "player-pose-updated", payload.clone());
+            let _ = app.emit_to("radar", "player-pose-updated", payload);
+        }
+        (true, false) => {
+            let _ = app.emit_to("main", "player-pose-updated", payload);
+        }
+        (false, true) => {
+            let _ = app.emit_to("radar", "player-pose-updated", payload);
+        }
+        (false, false) => {}
+    }
+}
+
+fn emit_player_pose_snapshot_for_targets(app: &AppHandle, to_main: bool, to_radar: bool) {
+    if !to_main && !to_radar {
+        return;
+    }
     let state = app.state::<AppState>();
     let (active, win_min) = state
         .config
@@ -2285,8 +2880,14 @@ fn emit_player_pose_snapshot(app: &AppHandle) {
         None
     };
     if let Some(payload) = payload_opt {
-        let _ = app.emit("player-pose-updated", payload);
+        emit_player_pose_targeted(app, payload, to_main, to_radar);
     }
+}
+
+fn emit_player_pose_snapshot(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    let radar_awake = state.radar_visible.load(Ordering::Relaxed);
+    emit_player_pose_snapshot_for_targets(app, true, radar_awake);
 }
 
 fn apply_viewport_player_calibration(app: &AppHandle, vp: &ViewportMatchResult) {
@@ -2323,7 +2924,8 @@ fn apply_viewport_player_calibration(app: &AppHandle, vp: &ViewportMatchResult) 
         None
     };
     if let Some(payload) = payload_opt {
-        let _ = app.emit("player-pose-updated", payload);
+        let radar_awake = state.radar_visible.load(Ordering::Relaxed);
+        emit_player_pose_targeted(app, payload, true, radar_awake);
     }
 }
 
@@ -2336,10 +2938,18 @@ fn start_pill_clickthrough_guard(app: AppHandle) {
         let mut watchdog_ticks: u32 = 0;
         loop {
             let state = app.state::<AppState>();
+            if state.selftest_overlay_lock.load(Ordering::Relaxed) {
+                tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+                continue;
+            }
             record_current_external_foreground(&state);
-            let is_pill = state.mini_pill_mode.lock().map(|g| *g).unwrap_or(false);
+            let is_collapsed = state.mini_pill_mode.lock().map(|g| *g).unwrap_or(false);
+            let use_radar = is_radar_collapse_mode(&state);
+            let is_pill_active = is_collapsed && !use_radar;
+            let is_radar_active =
+                (is_collapsed && use_radar) || state.radar_visible.load(Ordering::Relaxed);
             let is_hud = state.hud_visible.load(Ordering::Relaxed);
-            if !is_pill && !is_hud {
+            if !is_pill_active && !is_radar_active && !is_hud {
                 watchdog_ticks = 0;
                 tokio::time::sleep(std::time::Duration::from_millis(320)).await;
                 continue;
@@ -2348,6 +2958,7 @@ fn start_pill_clickthrough_guard(app: AppHandle) {
             let interactive = query_pill_should_be_interactive();
             let want_click_through = !interactive;
             let prev_pill_ct = state.pill_click_through.load(Ordering::Relaxed);
+            let prev_radar_ct = state.radar_click_through.load(Ordering::Relaxed);
             let prev_hud_ct = state.hud_click_through.load(Ordering::Relaxed);
             let always_on_top = state
                 .config
@@ -2356,13 +2967,19 @@ fn start_pill_clickthrough_guard(app: AppHandle) {
                 .unwrap_or(true);
             let busy = state.transition_busy.load(Ordering::Relaxed);
 
-            let update_pill = is_pill && want_click_through != prev_pill_ct;
+            let update_pill = is_pill_active && want_click_through != prev_pill_ct;
+            let update_radar = is_radar_active && want_click_through != prev_radar_ct;
             let update_hud = is_hud && want_click_through != prev_hud_ct;
 
-            if update_pill || update_hud {
+            if update_pill || update_radar || update_hud {
                 if update_pill {
                     state
                         .pill_click_through
+                        .store(want_click_through, Ordering::SeqCst);
+                }
+                if update_radar {
+                    state
+                        .radar_click_through
                         .store(want_click_through, Ordering::SeqCst);
                 }
                 if update_hud {
@@ -2381,6 +2998,15 @@ fn start_pill_clickthrough_guard(app: AppHandle) {
                             );
                         }
                     }
+                    if update_radar {
+                        if let Some(radar_win) = app_c.get_webview_window("radar") {
+                            configure_hud_window_exstyle(
+                                &radar_win,
+                                want_click_through,
+                                always_on_top,
+                            );
+                        }
+                    }
                     if update_hud {
                         if let Some(hud_win) = app_c.get_webview_window("hud") {
                             configure_hud_window_exstyle(
@@ -2393,6 +3019,9 @@ fn start_pill_clickthrough_guard(app: AppHandle) {
                 });
                 if update_pill {
                     let _ = app.emit_to("pill", "pill-interactive-changed", interactive);
+                }
+                if update_radar {
+                    let _ = app.emit_to("radar", "radar-interactive-changed", interactive);
                 }
                 if update_hud {
                     let _ = app.emit_to("hud", "hud-interactive-changed", interactive);
@@ -2407,9 +3036,10 @@ fn start_pill_clickthrough_guard(app: AppHandle) {
                     if st.transition_busy.load(Ordering::Relaxed) {
                         return;
                     }
-                    let still_pill = st.mini_pill_mode.lock().map(|g| *g).unwrap_or(false);
-                    if still_pill {
-                        // Self-heal broken mutual exclusion if `main` became visible while pill flag stayed true
+                    let still_collapsed = st.mini_pill_mode.lock().map(|g| *g).unwrap_or(false);
+                    let still_radar_mode = is_radar_collapse_mode(&st);
+                    if still_collapsed {
+                        // Self-heal broken mutual exclusion if `main` became visible while collapsed flag stayed true
                         if let Some(main_win) = app_w.get_webview_window("main") {
                             if main_win.is_visible().unwrap_or(false)
                                 && !main_win.is_minimized().unwrap_or(false)
@@ -2417,39 +3047,83 @@ fn start_pill_clickthrough_guard(app: AppHandle) {
                                 if let Ok(mut g) = st.mini_pill_mode.lock() {
                                     *g = false;
                                 }
-                                if let Some(pill_win) = app_w.get_webview_window("pill") {
-                                    hide_pill_window_cleanly(&pill_win);
-                                }
-                                let _ = app_w.emit("pill-mode-changed", false);
+                                hide_collapsed_overlay_windows(&app_w, &st, false);
+                                let _ = app_w.emit_to("main", "pill-mode-changed", false);
                                 return;
                             }
                         }
-                        if let Some(pill_win) = app_w.get_webview_window("pill") {
-                            let visible = pill_win.is_visible().unwrap_or(false);
-                            let scale = pill_win.scale_factor().unwrap_or(1.0);
-                            let pill_phys = (44.0 * scale).round() as i32;
-                            if let Ok(pos) = pill_win.outer_position() {
-                                let (cx, cy) = clamp_pos_to_monitor(
-                                    &pill_win, pos.x, pos.y, pill_phys, pill_phys,
-                                );
-                                if (cx - pos.x).abs() > 2 || (cy - pos.y).abs() > 2 {
-                                    move_pill_window_no_activate(&pill_win, cx, cy);
+                        if still_radar_mode {
+                            if let Some(pill_win) = app_w.get_webview_window("pill") {
+                                if pill_win.is_visible().unwrap_or(false) {
+                                    hide_pill_window_cleanly(&pill_win);
                                 }
-                            } else {
-                                position_pill_window(&pill_win, &st);
                             }
-                            if !visible {
-                                show_pill_window_no_activate(
-                                    &pill_win,
-                                    want_click_through,
-                                    always_on_top,
-                                );
-                            } else {
-                                configure_pill_window_exstyle(
-                                    &pill_win,
-                                    want_click_through,
-                                    always_on_top,
-                                );
+                            if !st.radar_resizing.load(Ordering::Relaxed) {
+                                if let Some(radar_win) = app_w.get_webview_window("radar") {
+                                    let visible = radar_win.is_visible().unwrap_or(false);
+                                    if !visible {
+                                        let (_, phys_rect) =
+                                            resolve_current_radar_geometry(&radar_win, &st);
+                                        apply_hud_window_rect_no_activate(
+                                            &radar_win,
+                                            &phys_rect,
+                                            always_on_top,
+                                        );
+                                        show_hud_window_no_activate(
+                                            &radar_win,
+                                            want_click_through,
+                                            always_on_top,
+                                        );
+                                        st.radar_visible.store(true, Ordering::SeqCst);
+                                        let _ = app_w.emit_to("radar", "radar-appear", true);
+                                    } else {
+                                        configure_hud_window_exstyle(
+                                            &radar_win,
+                                            want_click_through,
+                                            always_on_top,
+                                        );
+                                    }
+                                }
+                            }
+                        } else {
+                            let was_radar = st.radar_visible.swap(false, Ordering::SeqCst);
+                            let mut hid_radar = was_radar;
+                            if let Some(radar_win) = app_w.get_webview_window("radar") {
+                                if radar_win.is_visible().unwrap_or(false) {
+                                    hide_hud_window_cleanly(&radar_win);
+                                    hid_radar = true;
+                                }
+                            }
+                            if hid_radar {
+                                let _ = app_w.emit_to("radar", "radar-hidden", true);
+                            }
+                            if let Some(pill_win) = app_w.get_webview_window("pill") {
+                                let visible = pill_win.is_visible().unwrap_or(false);
+                                let scale = pill_win.scale_factor().unwrap_or(1.0);
+                                let pill_phys = (44.0 * scale).round() as i32;
+                                if let Ok(pos) = pill_win.outer_position() {
+                                    let (cx, cy) = clamp_pos_to_monitor(
+                                        &pill_win, pos.x, pos.y, pill_phys, pill_phys,
+                                    );
+                                    if (cx - pos.x).abs() > 2 || (cy - pos.y).abs() > 2 {
+                                        move_pill_window_no_activate(&pill_win, cx, cy);
+                                    }
+                                } else {
+                                    position_pill_window(&pill_win, &st);
+                                }
+                                if !visible {
+                                    show_pill_window_no_activate(
+                                        &pill_win,
+                                        want_click_through,
+                                        always_on_top,
+                                    );
+                                } else {
+                                    configure_pill_window_exstyle(
+                                        &pill_win,
+                                        want_click_through,
+                                        always_on_top,
+                                    );
+                                }
                             }
                         }
                     }
@@ -2459,8 +3133,13 @@ fn start_pill_clickthrough_guard(app: AppHandle) {
                         if let Some(hud_win) = app_w.get_webview_window("hud") {
                             let visible = hud_win.is_visible().unwrap_or(false);
                             if !visible {
-                                let (_, phys_rect) = resolve_current_hud_geometry(&hud_win, &st, None);
-                                apply_hud_window_rect_no_activate(&hud_win, &phys_rect, always_on_top);
+                                let (_, phys_rect) =
+                                    resolve_current_hud_geometry(&hud_win, &st, None);
+                                apply_hud_window_rect_no_activate(
+                                    &hud_win,
+                                    &phys_rect,
+                                    always_on_top,
+                                );
                                 show_hud_window_no_activate(
                                     &hud_win,
                                     want_click_through,
@@ -2488,7 +3167,13 @@ fn emit_availability_if_changed(
     change: Option<TrackingAvailabilityPayload>,
 ) {
     if let Some(payload) = change {
-        let _ = app.emit("tracking-availability-changed", payload);
+        let state = app.state::<AppState>();
+        if state.radar_visible.load(Ordering::Relaxed) {
+            let _ = app.emit_to("main", "tracking-availability-changed", payload.clone());
+            let _ = app.emit_to("radar", "tracking-availability-changed", payload);
+        } else {
+            let _ = app.emit_to("main", "tracking-availability-changed", payload);
+        }
     }
 }
 
@@ -2733,10 +3418,9 @@ fn start_minimap_tracker_loop(app: AppHandle) {
                         if let Ok(mut tr) = state.tracker.lock() {
                             tr.mark_occluded_gap();
                         }
-                        if find_game_window_hwnd().is_none() {
-                            let chg = state.availability.lock().ok().and_then(|mut a| a.on_idle());
-                            emit_availability_if_changed(&app, chg);
-                        }
+                        // `inspect_game_window` already checked all game windows (including minimized ones)
+                        let chg = state.availability.lock().ok().and_then(|mut a| a.on_idle());
+                        emit_availability_if_changed(&app, chg);
                         let desk = screen_capture::primary_desktop_rect().unwrap_or(ScreenRect {
                             x: 0,
                             y: 0,
@@ -2830,7 +3514,7 @@ fn start_minimap_tracker_loop(app: AppHandle) {
                             .lock()
                             .map(|a| a.is_unavailable())
                             .unwrap_or(false);
-                        if is_unavail && find_game_window_hwnd().is_none() {
+                        if is_unavail && game.is_fallback_fg {
                             if let Ok(mut g) = state.last_game_client_rect.lock() {
                                 *g = None;
                             }
@@ -3290,7 +3974,8 @@ fn start_minimap_tracker_loop(app: AppHandle) {
                             &match_res.target_kind,
                         );
                         let now = now_epoch_ms();
-                        let ui_awake = main_visible && !is_pill;
+                        let radar_awake = state.radar_visible.load(Ordering::Relaxed);
+                        let ui_awake = (main_visible && !is_pill) || radar_awake;
                         let payload_opt = if let Ok(mut tr) = state.tracker.lock() {
                             let changed = tr.ingest_observation(&match_res, now);
                             if tr.pending_hint().is_none() && next_sleep_ms == 80 {
@@ -3317,7 +4002,12 @@ fn start_minimap_tracker_loop(app: AppHandle) {
                         };
 
                         if let Some(payload) = payload_opt {
-                            let _ = app.emit("player-pose-updated", payload);
+                            emit_player_pose_targeted(
+                                &app,
+                                payload,
+                                main_visible && !is_pill,
+                                radar_awake,
+                            );
                         }
                     }
 
@@ -3377,7 +4067,7 @@ fn spawn_deferred_expand_vision_job(app: AppHandle, job: DeferredExpandVisionJob
                         None
                     };
                     if let Some(p) = pose_opt {
-                        let _ = app.emit("center-on-player", p);
+                        let _ = app.emit_to("main", "center-on-player", p);
                     }
                 }
                 DeferredExpandVisionJob::FullScreenMMap {
@@ -3392,7 +4082,7 @@ fn spawn_deferred_expand_vision_job(app: AppHandle, job: DeferredExpandVisionJob
                             emit_availability_if_changed(&app, chg);
                             apply_viewport_player_calibration(&app, &vp_res);
                             if allow_m_map_sync {
-                                let _ = app.emit("viewport-synced", vp_res);
+                                let _ = app.emit_to("main", "viewport-synced", vp_res);
                             }
                             return;
                         }
@@ -3424,7 +4114,7 @@ async fn perform_clean_viewport_sync(
         Some(idx) => idx,
         None => {
             let res = unready_vision_result();
-            let _ = app.emit("viewport-synced", res.clone());
+            let _ = app.emit_to("main", "viewport-synced", res.clone());
             return Ok(res);
         }
     };
@@ -3500,6 +4190,12 @@ async fn perform_clean_viewport_sync(
                     hid_pill = true;
                 }
             }
+            if let Some(radar_win) = app_c.get_webview_window("radar") {
+                if radar_win.is_visible().unwrap_or(false) {
+                    hide_hud_window_cleanly(&radar_win);
+                    hid_pill = true;
+                }
+            }
             (hid_main, hid_pill, is_pill)
         })
         .await?;
@@ -3541,7 +4237,14 @@ async fn perform_clean_viewport_sync(
                     show_main_window_cleanly(&app_c, &main_win, &st);
                 }
             } else if was_pill && did_hide_pill {
-                if let Some(pill_win) = app_c.get_webview_window("pill") {
+                if is_radar_collapse_mode(&st) {
+                    if let Some(radar_win) = app_c.get_webview_window("radar") {
+                        let ct = st.radar_click_through.load(Ordering::Relaxed);
+                        show_hud_window_no_activate(&radar_win, ct, always_on_top);
+                        st.radar_visible.store(true, Ordering::SeqCst);
+                        let _ = app_c.emit_to("radar", "radar-appear", true);
+                    }
+                } else if let Some(pill_win) = app_c.get_webview_window("pill") {
                     let ct = st.pill_click_through.load(Ordering::Relaxed);
                     show_pill_window_no_activate(&pill_win, ct, always_on_top);
                 }
@@ -3554,7 +4257,7 @@ async fn perform_clean_viewport_sync(
         .await;
 
         if should_expand {
-            let _ = app.emit("pill-mode-changed", false);
+            let _ = app.emit_to("main", "pill-mode-changed", false);
             sync_hud_window_and_hotkeys(&app, false);
         }
     }
@@ -3573,7 +4276,7 @@ async fn perform_clean_viewport_sync(
         emit_availability_if_changed(&app, chg);
     }
     apply_viewport_player_calibration(&app, &result);
-    let _ = app.emit("viewport-synced", result.clone());
+    let _ = app.emit_to("main", "viewport-synced", result.clone());
     Ok(result)
 }
 
@@ -3592,11 +4295,7 @@ fn show_main_window_at_zero_alpha(
     if let Ok(mut g) = state.mini_pill_mode.lock() {
         *g = false;
     }
-    if let Some(pill_win) = app.get_webview_window("pill") {
-        if pill_win.is_visible().unwrap_or(false) {
-            hide_pill_window_cleanly(&pill_win);
-        }
-    }
+    hide_collapsed_overlay_windows(app, state, false);
     if !dual_screen {
         state.hud_visible.store(false, Ordering::SeqCst);
         if let Some(hud_win) = app.get_webview_window("hud") {
@@ -3626,14 +4325,19 @@ fn show_main_window_at_zero_alpha(
     (is_max_now, opacity)
 }
 
-/// Shared collapse-to-pill implementation (caller must already hold `TransitionGuard`).
+/// Shared collapse implementation (caller must already hold `TransitionGuard`):
+/// reveals either Floating Minimap (`radar`) or Floating Orb (`pill`) per `config.collapse_mode`.
 async fn collapse_main_to_pill_inner(app: AppHandle) -> Result<bool, String> {
     let state = app.state::<AppState>();
-    // Start click-through on collapse so the pill never intercepts mouse input when returning
-    // to 3D gameplay; the 60ms guard immediately unlocks it if a visible cursor remains.
+    let use_radar = is_radar_collapse_mode(&state);
+    // Start click-through on collapse so overlays never intercept mouse input when returning
+    // to 3D gameplay; the 60ms guard immediately unlocks them if a visible cursor remains.
     let init_click_through = true;
     state
         .pill_click_through
+        .store(init_click_through, Ordering::SeqCst);
+    state
+        .radar_click_through
         .store(init_click_through, Ordering::SeqCst);
 
     let app_q = app.clone();
@@ -3661,15 +4365,24 @@ async fn collapse_main_to_pill_inner(app: AppHandle) -> Result<bool, String> {
         animate_main_window_alpha(&app, base_opacity, 0.0, 80, BEZIER_EXIT, false).await;
     }
 
+    if use_radar {
+        flush_radar_data_if_dirty(&app);
+        emit_player_pose_snapshot_for_targets(&app, false, true);
+        let avail_payload = state
+            .availability
+            .lock()
+            .map(|a| a.payload())
+            .unwrap_or_default();
+        let _ = app.emit_to("radar", "tracking-availability-changed", avail_payload);
+        let _ = resolve_and_emit_navigation_state(&app, true);
+    }
+
     let app_c = app.clone();
     on_main_thread(&app, move || -> Result<(), String> {
         let st = app_c.state::<AppState>();
         let main_win = app_c
             .get_webview_window("main")
             .ok_or_else(|| "主窗口不存在".to_string())?;
-        let pill_win = app_c
-            .get_webview_window("pill")
-            .ok_or_else(|| "浮球窗口不存在".to_string())?;
 
         let restore_target = resolve_restore_focus_target(&st);
         if let Ok(mut g) = st.mini_pill_mode.lock() {
@@ -3678,12 +4391,41 @@ async fn collapse_main_to_pill_inner(app: AppHandle) -> Result<bool, String> {
         st.minimized_by_anim.store(false, Ordering::SeqCst);
 
         // Hand foreground focus back to the game/external window and hide `main` BEFORE
-        // revealing `pill` via SW_SHOWNOACTIVATE so the pill can never steal focus.
+        // revealing the collapsed overlay via SW_SHOWNOACTIVATE so it can never steal focus.
         hide_main_and_restore_focus(&main_win, restore_target);
 
-        position_pill_window(&pill_win, &st);
-        disable_dwm_transitions(&pill_win);
-        show_pill_window_no_activate(&pill_win, init_click_through, always_on_top);
+        if use_radar {
+            if let Some(pill_win) = app_c.get_webview_window("pill") {
+                if pill_win.is_visible().unwrap_or(false) {
+                    hide_pill_window_cleanly(&pill_win);
+                }
+            }
+            if let Some(radar_win) = app_c.get_webview_window("radar") {
+                let (_, phys_rect) = resolve_current_radar_geometry(&radar_win, &st);
+                disable_dwm_transitions(&radar_win);
+                apply_hud_window_rect_no_activate(&radar_win, &phys_rect, always_on_top);
+                show_hud_window_no_activate(&radar_win, init_click_through, always_on_top);
+                st.radar_visible.store(true, Ordering::SeqCst);
+            }
+        } else {
+            let was_radar = st.radar_visible.swap(false, Ordering::SeqCst);
+            let mut hid_radar = was_radar;
+            if let Some(radar_win) = app_c.get_webview_window("radar") {
+                if radar_win.is_visible().unwrap_or(false) {
+                    hide_hud_window_cleanly(&radar_win);
+                    hid_radar = true;
+                }
+            }
+            if hid_radar {
+                let _ = app_c.emit_to("radar", "radar-hidden", true);
+            }
+            let pill_win = app_c
+                .get_webview_window("pill")
+                .ok_or_else(|| "浮球窗口不存在".to_string())?;
+            position_pill_window(&pill_win, &st);
+            disable_dwm_transitions(&pill_win);
+            show_pill_window_no_activate(&pill_win, init_click_through, always_on_top);
+        }
 
         if let Some(target) = restore_target {
             if is_own_or_empty_foreground() {
@@ -3694,11 +4436,16 @@ async fn collapse_main_to_pill_inner(app: AppHandle) -> Result<bool, String> {
     })
     .await??;
 
-    let _ = app.emit("pill-interactive-changed", false);
-    let _ = app.emit("pill-appear", true);
-    let _ = app.emit("pill-mode-changed", true);
+    if use_radar {
+        let _ = app.emit_to("radar", "radar-interactive-changed", false);
+        let _ = app.emit_to("radar", "radar-appear", true);
+    } else {
+        let _ = app.emit_to("pill", "pill-interactive-changed", false);
+        let _ = app.emit_to("pill", "pill-appear", true);
+    }
+    let _ = app.emit_to("main", "pill-mode-changed", true);
     emit_window_anim(&app, "idle", was_max, 0);
-    sync_hud_window_and_hotkeys(&app, false);
+    sync_hud_window_and_hotkeys(&app, true);
     Ok(true)
 }
 
@@ -3731,6 +4478,18 @@ async fn expand_main_window_smoothly(
             if pill_win.is_visible().unwrap_or(false) {
                 save_current_pill_position(&pill_win, &st);
                 if let (Ok(pos), Ok(sz)) = (pill_win.outer_position(), pill_win.outer_size()) {
+                    return Some(ScreenRect {
+                        x: pos.x,
+                        y: pos.y,
+                        w: sz.width.max(1),
+                        h: sz.height.max(1),
+                    });
+                }
+            }
+        }
+        if let Some(radar_win) = app_p.get_webview_window("radar") {
+            if radar_win.is_visible().unwrap_or(false) {
+                if let (Ok(pos), Ok(sz)) = (radar_win.outer_position(), radar_win.outer_size()) {
                     return Some(ScreenRect {
                         x: pos.x,
                         y: pos.y,
@@ -3814,9 +4573,8 @@ async fn expand_main_window_smoothly(
             if pill_overlaps_minimap {
                 let app_hp = app.clone();
                 let _ = on_main_thread(&app, move || {
-                    if let Some(pill_win) = app_hp.get_webview_window("pill") {
-                        hide_pill_window_cleanly(&pill_win);
-                    }
+                    let st = app_hp.state::<AppState>();
+                    hide_collapsed_overlay_windows(&app_hp, &st, false);
                 })
                 .await;
                 pill_hidden_already = true;
@@ -3959,9 +4717,8 @@ async fn expand_main_window_smoothly(
                     if pill_rect_opt.is_some() && !pill_hidden_already {
                         let app_hp = app.clone();
                         let _ = on_main_thread(&app, move || {
-                            if let Some(pill_win) = app_hp.get_webview_window("pill") {
-                                hide_pill_window_cleanly(&pill_win);
-                            }
+                            let st = app_hp.state::<AppState>();
+                            hide_collapsed_overlay_windows(&app_hp, &st, false);
                         })
                         .await;
                         pill_hidden_already = true;
@@ -4096,7 +4853,8 @@ async fn expand_main_window_smoothly(
 
     // Atomic pre-reveal handshake: frontend unpauses, centers/switches floor, renders markers &
     // track synchronously, waits 2x rAF for GPU composition, then invokes `confirm_expand_frame_ready`.
-    let _ = app.emit(
+    let _ = app.emit_to(
+        "main",
         "expand-prepare",
         ExpandPreparePayload {
             seq,
@@ -4108,7 +4866,7 @@ async fn expand_main_window_smoothly(
         },
     );
     if let Some(vp_res) = ready_viewport_sync {
-        let _ = app.emit("viewport-synced", vp_res);
+        let _ = app.emit_to("main", "viewport-synced", vp_res);
     }
 
     let _ = tokio::time::timeout(std::time::Duration::from_millis(140), ack_rx).await;
@@ -4212,6 +4970,42 @@ fn handle_hotkey_sync_now(app: &AppHandle) {
     });
 }
 
+fn perform_find_nearest_collectible(app: &AppHandle) -> NavigationStatePayload {
+    let state = app.state::<AppState>();
+    let cfg = state.config.lock().map(|c| c.clone()).unwrap_or_default();
+    let avail_status = state
+        .availability
+        .lock()
+        .map(|a| a.payload().status)
+        .unwrap_or_else(|_| "idle".to_string());
+    let in_room = avail_status == "in_room";
+    let pose_opt = state
+        .tracker
+        .lock()
+        .ok()
+        .and_then(|tr| tr.latest_hud_pose(in_room));
+    let pack_opt = state.pack.lock().ok().and_then(|g| g.clone());
+
+    if let Some(pack) = pack_opt.as_ref() {
+        if let Ok(progress_guard) = state.progress.lock() {
+            if let Ok(mut nav_guard) = state.navigation.lock() {
+                let _ = nav_guard.find_nearest(pose_opt.as_ref(), pack, &progress_guard, &cfg);
+            }
+        }
+    }
+
+    let next_nav = resolve_and_emit_navigation_state(app, true);
+    sync_hud_window_and_hotkeys(app, false);
+    next_nav
+}
+
+fn handle_hotkey_find_nearest(app: &AppHandle) {
+    let app_clone = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let _ = perform_find_nearest_collectible(&app_clone);
+    });
+}
+
 #[tauri::command]
 fn get_initial_state(state: State<'_, AppState>) -> AppBootstrapPayload {
     let _ = std::fs::write(state.data_dir.join("ui_ipc_ready.stamp"), b"ready");
@@ -4266,6 +5060,11 @@ fn get_initial_state(state: State<'_, AppState>) -> AppBootstrapPayload {
         .lock()
         .map(|a| a.payload())
         .unwrap_or_default();
+    let navigation_state = state
+        .last_nav_emitted
+        .lock()
+        .map(|n| n.clone())
+        .unwrap_or_default();
     let update_status = state
         .update_status
         .lock()
@@ -4293,6 +5092,7 @@ fn get_initial_state(state: State<'_, AppState>) -> AppBootstrapPayload {
         selftest_mode: state.selftest_mode,
         player_pose,
         tracking_availability,
+        navigation_state,
         update_status,
         pack_update_status,
     }
@@ -4303,7 +5103,7 @@ fn set_and_emit_pack_update_status(app: &AppHandle, next: PackUpdateStatusPayloa
     if let Ok(mut guard) = state.pack_update_status.lock() {
         *guard = next.clone();
     }
-    let _ = app.emit("pack-update-status", next);
+    let _ = app.emit_to("main", "pack-update-status", next);
 }
 
 fn invalidate_cached_vision_index_files(data_dir: &Path) {
@@ -4425,7 +5225,7 @@ async fn run_pack_update_check_and_apply(app: AppHandle, silent: bool) -> PackUp
         p.file = Some(prog.file.clone());
         p.stage = Some(prog.stage.clone());
         set_and_emit_pack_update_status(&app_prog, p);
-        let _ = app_prog.emit("pack-download-progress", prog);
+        let _ = app_prog.emit_to("main", "pack-download-progress", prog);
     })
     .await
     {
@@ -4482,6 +5282,7 @@ async fn run_pack_update_check_and_apply(app: AppHandle, silent: bool) -> PackUp
             set_and_emit_pack_update_status(&app, st.clone());
 
             let _ = app.emit_to("hud", "pack-revision-changed", revision.clone());
+            emit_radar_data_snapshot(&app);
             let _ = app.emit_to(
                 "main",
                 "pack-updated",
@@ -4533,7 +5334,7 @@ fn set_and_emit_update_status(app: &AppHandle, next: UpdateStatusPayload) {
     if let Ok(mut guard) = state.update_status.lock() {
         *guard = next.clone();
     }
-    let _ = app.emit("app-update-status", next);
+    let _ = app.emit_to("main", "app-update-status", next);
 }
 
 async fn run_update_check_and_download(app: AppHandle, silent: bool) -> UpdateStatusPayload {
@@ -4557,18 +5358,32 @@ async fn run_update_check_and_download(app: AppHandle, silent: bool) -> UpdateSt
     }
     let _busy_guard = UpdateBusyGuard(&state.update_busy);
 
+    let existing_ready = state.update_status.lock().ok().and_then(|u| {
+        if u.state == "ready" && u.staged_path.is_some() {
+            Some(u.clone())
+        } else {
+            None
+        }
+    });
+
     let mut st = UpdateStatusPayload::idle();
-    st.state = "checking".to_string();
-    set_and_emit_update_status(&app, st.clone());
+    if !(silent && existing_ready.is_some()) {
+        st.state = "checking".to_string();
+        set_and_emit_update_status(&app, st.clone());
+    }
 
     let manifest = match fetch_latest_manifest().await {
         Ok(m) => m,
         Err(err) => {
-            st.checked_at_ms = Some(now_epoch_ms());
             if silent {
+                if let Some(prev) = existing_ready {
+                    return prev;
+                }
+                st.checked_at_ms = Some(now_epoch_ms());
                 st.state = "idle".to_string();
                 st.error = None;
             } else {
+                st.checked_at_ms = Some(now_epoch_ms());
                 st.state = "error".to_string();
                 st.error = Some(err);
             }
@@ -4598,16 +5413,26 @@ async fn run_update_check_and_download(app: AppHandle, silent: bool) -> UpdateSt
     }
 
     // Newer version found -> automatically download in background via domestic mirrors
+    let same_ready_ver = existing_ready
+        .as_ref()
+        .and_then(|r| r.latest_version.as_deref())
+        .map(|v| updater::parse_semver_triplet(v) == updater::parse_semver_triplet(&manifest.version))
+        .unwrap_or(false);
     st.state = "downloading".to_string();
     st.total_bytes = manifest.size;
     st.progress_pct = 0;
     st.error = None;
-    set_and_emit_update_status(&app, st.clone());
+    if !(silent && same_ready_ver) {
+        set_and_emit_update_status(&app, st.clone());
+    }
 
     let data_dir = state.data_dir.clone();
     let app_prog = app.clone();
     let base_st = st.clone();
     match download_and_verify_update(&data_dir, &manifest, move |dl, total, pct| {
+        if silent && same_ready_ver && pct == 100 {
+            return;
+        }
         let mut p = base_st.clone();
         p.state = "downloading".to_string();
         p.downloaded_bytes = dl;
@@ -4631,6 +5456,11 @@ async fn run_update_check_and_download(app: AppHandle, silent: bool) -> UpdateSt
             st
         }
         Err(err) => {
+            if silent {
+                if let Some(prev) = existing_ready {
+                    return prev;
+                }
+            }
             st.state = "error".to_string();
             st.error = Some(err);
             set_and_emit_update_status(&app, st.clone());
@@ -4721,18 +5551,25 @@ fn get_player_tracking_state(state: State<'_, AppState>) -> PlayerPosePayload {
 }
 
 #[tauri::command]
-fn clear_player_trail(state: State<'_, AppState>) -> Result<PlayerPosePayload, String> {
+fn clear_player_trail(app: AppHandle, state: State<'_, AppState>) -> Result<PlayerPosePayload, String> {
     let (active, win_min) = state
         .config
         .lock()
         .map(|c| (c.live_track_player, c.trail_window_minutes))
         .unwrap_or((true, 10));
-    let mut tracker = state
-        .tracker
-        .lock()
-        .map_err(|_| "轨迹状态锁获取失败".to_string())?;
-    tracker.clear_trail();
-    Ok(tracker.build_payload(active, win_min, now_epoch_ms()))
+    let payload = {
+        let mut tracker = state
+            .tracker
+            .lock()
+            .map_err(|_| "轨迹状态锁获取失败".to_string())?;
+        tracker.clear_trail();
+        let p = tracker.build_payload(active, win_min, now_epoch_ms());
+        tracker.mark_full_snapshot_sent();
+        p
+    };
+    let radar_awake = state.radar_visible.load(Ordering::Relaxed);
+    emit_player_pose_targeted(&app, payload.clone(), true, radar_awake);
+    Ok(payload)
 }
 
 #[tauri::command]
@@ -4776,6 +5613,34 @@ async fn get_pill_window_metrics(app: AppHandle) -> Result<PillWindowMetrics, St
 }
 
 #[tauri::command]
+async fn get_radar_window_metrics(app: AppHandle) -> Result<PillWindowMetrics, String> {
+    let app_c = app.clone();
+    on_main_thread(&app, move || -> Result<PillWindowMetrics, String> {
+        let st = app_c.state::<AppState>();
+        let radar = app_c
+            .get_webview_window("radar")
+            .ok_or_else(|| "悬浮小地图窗口不存在".to_string())?;
+        let scale = radar.scale_factor().unwrap_or(1.0);
+        let sz = radar
+            .outer_size()
+            .map_err(|e| format!("读取小地图尺寸失败: {}", e))?;
+        let is_visible = radar.is_visible().unwrap_or(false);
+        let (has_layered, has_transparent_flag, has_noactivate) = read_pill_win32_flags(&radar);
+        Ok(PillWindowMetrics {
+            logical_width: sz.width as f64 / scale,
+            logical_height: sz.height as f64 / scale,
+            is_visible,
+            has_layered,
+            has_transparent_flag,
+            has_noactivate,
+            click_through_state: st.radar_click_through.load(Ordering::Relaxed),
+            own_process_foreground: is_own_process_foreground(),
+        })
+    })
+    .await?
+}
+
+#[tauri::command]
 async fn download_online_pack(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -4803,7 +5668,7 @@ async fn download_online_pack(
     let cache_dir = state.cache_dir.clone();
     let app_for_emit = app.clone();
     let outcome = download_core_pack_for_ref(&cache_dir, None, move |prog| {
-        let _ = app_for_emit.emit("pack-download-progress", prog);
+        let _ = app_for_emit.emit_to("main", "pack-download-progress", prog);
     })
     .await?;
 
@@ -4835,6 +5700,7 @@ async fn download_online_pack(
     st.checked_at_ms = Some(now_epoch_ms());
     set_and_emit_pack_update_status(&app, st);
     let _ = app.emit_to("hud", "pack-revision-changed", outcome.installed_ref);
+    emit_radar_data_snapshot(&app);
 
     build_vision_index_in_background(app, pack_arc.clone());
     Ok((*pack_arc).clone())
@@ -4875,6 +5741,7 @@ async fn select_local_pack_dir(
         "pack-revision-changed",
         local_ref.unwrap_or_else(|| now_epoch_ms().to_string()),
     );
+    emit_radar_data_snapshot(&app);
 
     build_vision_index_in_background(app, pack_arc.clone());
     Ok((*pack_arc).clone())
@@ -4907,7 +5774,9 @@ fn update_config(
         .config
         .lock()
         .map_err(|_| "配置锁获取失败".to_string())?;
-    let hotkeys_changed = patch.hotkey_toggle.is_some() || patch.hotkey_sync.is_some();
+    let hotkeys_changed = patch.hotkey_toggle.is_some()
+        || patch.hotkey_sync.is_some()
+        || patch.hotkey_find_nearest.is_some();
     let hud_hk_changed = patch.hud_hotkey_enabled.is_some() || patch.hud_hotkey_modifier.is_some();
     let hud_hk_reprobe = hotkeys_changed || hud_hk_changed || patch.hud_max_items.is_some();
     let capture_backend_changed = patch.capture_backend.is_some();
@@ -4915,6 +5784,15 @@ fn update_config(
     let opacity_changed = patch.window_opacity;
     let route_changed = patch.active_pack_dir.is_some() || patch.online_cache_mode.is_some();
     let theme_changed = patch.theme_mode.is_some() || patch.accent_preset.is_some();
+    let collapse_mode_changed = patch.collapse_mode.is_some();
+    let radar_markers_changed =
+        patch.hidden_item_ids.is_some() || patch.elevation_filter.is_some();
+    let radar_display_changed = patch.show_elevation_badges.is_some()
+        || patch.show_player_trail.is_some()
+        || patch.trail_window_minutes.is_some()
+        || patch.radar_rotate_with_heading.is_some()
+        || patch.radar_zoom.is_some()
+        || patch.radar_opacity.is_some();
     let live_track_turned_off = patch.live_track_player == Some(false);
 
     let eff_hud_enabled = patch.hud_hotkey_enabled.unwrap_or(cfg.hud_hotkey_enabled);
@@ -4932,6 +5810,10 @@ fn update_config(
         let (_, canonical) = validate_primary_hotkey_spec(raw_sync)?;
         patch.hotkey_sync = Some(canonical);
     }
+    if let Some(ref raw_find) = patch.hotkey_find_nearest {
+        let (_, canonical) = validate_primary_hotkey_spec(raw_find)?;
+        patch.hotkey_find_nearest = Some(canonical);
+    }
 
     let next_toggle = patch
         .hotkey_toggle
@@ -4943,12 +5825,18 @@ fn update_config(
         .as_deref()
         .unwrap_or(&cfg.hotkey_sync)
         .to_string();
+    let next_find = patch
+        .hotkey_find_nearest
+        .as_deref()
+        .unwrap_or(&cfg.hotkey_find_nearest)
+        .to_string();
 
     if hotkeys_changed || hud_hk_changed {
         let p_toggle = parse_hotkey_spec(&next_toggle)?;
         let p_sync = parse_hotkey_spec(&next_sync)?;
-        if p_toggle == p_sync {
-            return Err("呼出地图与对齐大地图不能设置为同一个快捷键".to_string());
+        let p_find = parse_hotkey_spec(&next_find)?;
+        if p_toggle == p_sync || p_toggle == p_find || p_sync == p_find {
+            return Err("三个全局快捷键不能设置为同一个组合键".to_string());
         }
         if let Some(msg) =
             check_primary_vs_hud_hotkey_conflict(&next_toggle, eff_hud_enabled, &eff_hud_mod)
@@ -4960,12 +5848,17 @@ fn update_config(
         {
             return Err(msg);
         }
+        if let Some(msg) =
+            check_primary_vs_hud_hotkey_conflict(&next_find, eff_hud_enabled, &eff_hud_mod)
+        {
+            return Err(msg);
+        }
     }
 
     if hotkeys_changed {
         if let Ok(hk) = state.hotkeys.lock() {
             if let Some(ctrl) = hk.as_ref() {
-                let status = ctrl.rebind(&next_toggle, &next_sync)?;
+                let status = ctrl.rebind(&next_toggle, &next_sync, &next_find)?;
                 if let Ok(mut st) = state.hotkey_status.lock() {
                     *st = status;
                 }
@@ -5032,6 +5925,14 @@ fn update_config(
                         configure_pill_window_exstyle(&p, ct, aot);
                     }
                 }
+                if let Some(r) = app_c.get_webview_window("radar") {
+                    #[cfg(not(windows))]
+                    let _ = r.set_always_on_top(aot);
+                    if r.is_visible().unwrap_or(false) {
+                        let ct = st.radar_click_through.load(Ordering::Relaxed);
+                        configure_hud_window_exstyle(&r, ct, aot);
+                    }
+                }
                 if let Some(h) = app_c.get_webview_window("hud") {
                     #[cfg(not(windows))]
                     let _ = h.set_always_on_top(aot);
@@ -5053,7 +5954,13 @@ fn update_config(
 
     let out = cfg.clone();
     drop(cfg);
-    sync_hud_window_and_hotkeys(&app, false);
+    let _ = app.emit_to("main", "config-updated", out.clone());
+    if radar_markers_changed || collapse_mode_changed {
+        emit_radar_data_snapshot(&app);
+    } else if radar_display_changed {
+        emit_radar_display_settings(&app, &out);
+    }
+    sync_hud_window_and_hotkeys(&app, collapse_mode_changed);
     if hud_hk_reprobe {
         probe_and_emit_hud_hotkey_warning(&app, &out);
     }
@@ -5519,6 +6426,7 @@ fn save_minimap_roi_calibration(
         .lock()
         .map_err(|_| "配置锁获取失败".to_string())?;
     cfg.minimap_roi_profiles.insert(bucket.clone(), clean.clone());
+    cfg.minimap_calibration_completed = true;
     save_config(&state.data_dir, &cfg)?;
     if let Ok(mut rt) = state.runtime_auto_roi.lock() {
         rt.remove(&bucket);
@@ -5620,37 +6528,52 @@ fn probe_primary_hotkey(
         }
     };
 
-    let (saved_other_spec, hud_enabled, hud_mod) = state
+    let (saved_toggle, saved_sync, saved_find, hud_enabled, hud_mod) = state
         .config
         .lock()
         .map(|c| {
-            let other = if role == "sync" {
-                c.hotkey_toggle.clone()
-            } else {
-                c.hotkey_sync.clone()
-            };
-            (other, c.hud_hotkey_enabled, c.hud_hotkey_modifier.clone())
+            (
+                c.hotkey_toggle.clone(),
+                c.hotkey_sync.clone(),
+                c.hotkey_find_nearest.clone(),
+                c.hud_hotkey_enabled,
+                c.hud_hotkey_modifier.clone(),
+            )
         })
-        .unwrap_or_else(|_| ("Alt+M".to_string(), true, "Alt".to_string()));
-    let other_spec = peer_spec
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(&saved_other_spec);
+        .unwrap_or_else(|_| {
+            (
+                "Alt+M".to_string(),
+                "Alt+S".to_string(),
+                "Alt+N".to_string(),
+                true,
+                "Alt".to_string(),
+            )
+        });
 
-    if let Ok(other_parsed) = parse_hotkey_spec(&other_spec) {
-        if parsed == other_parsed {
-            let other_label = if role == "sync" {
-                "呼出 / 收起地图"
-            } else {
-                "对齐游戏大地图"
-            };
-            return HotkeyProbeResult {
-                ok: false,
-                canonical: Some(canonical.clone()),
-                error: Some(format!("{} 与「{}」快捷键重复，请换用其他组合键", canonical, other_label)),
-                conflict_kind: Some("peer".to_string()),
-            };
+    let mut peers: Vec<(&str, String)> = Vec::new();
+    if role != "toggle" {
+        peers.push(("展开 / 收起地图", saved_toggle));
+    }
+    if role != "sync" {
+        peers.push(("对齐游戏大地图", saved_sync));
+    }
+    if role != "findNearest" {
+        peers.push(("寻找最近收集品", saved_find));
+    }
+    if let Some(explicit_peer) = peer_spec.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        peers.push(("其他快捷键", explicit_peer.to_string()));
+    }
+
+    for (label, peer_val) in peers {
+        if let Ok(other_parsed) = parse_hotkey_spec(&peer_val) {
+            if parsed == other_parsed {
+                return HotkeyProbeResult {
+                    ok: false,
+                    canonical: Some(canonical.clone()),
+                    error: Some(format!("{} 与「{}」快捷键重复，请换用其他组合键", canonical, label)),
+                    conflict_kind: Some("peer".to_string()),
+                };
+            }
         }
     }
 
@@ -5703,8 +6626,92 @@ fn set_markers_collected(
         save_progress(&state.data_dir, &store)?;
         store.to_summary()
     };
+    handle_progress_mutated_for_navigation(&app, None);
+    let _ = app.emit_to("main", "progress-synced", summary.clone());
+    emit_radar_data_snapshot(&app);
     sync_hud_window_and_hotkeys(&app, false);
     Ok(summary)
+}
+
+#[tauri::command]
+fn set_marker_deferred(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+    deferred: bool,
+    reason: Option<String>,
+) -> Result<ProgressSummary, String> {
+    let summary = {
+        let mut store = state
+            .progress
+            .lock()
+            .map_err(|_| "进度锁获取失败".to_string())?;
+        store.set_deferred(&id, deferred, reason.as_deref());
+        save_progress(&state.data_dir, &store)?;
+        store.to_summary()
+    };
+    handle_progress_mutated_for_navigation(&app, if deferred { Some(id.as_str()) } else { None });
+    let _ = app.emit_to("main", "progress-synced", summary.clone());
+    emit_radar_data_snapshot(&app);
+    sync_hud_window_and_hotkeys(&app, false);
+    Ok(summary)
+}
+
+#[tauri::command]
+fn pin_navigation_target(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    marker_id: String,
+) -> Result<NavigationStatePayload, String> {
+    if let Ok(mut nav) = state.navigation.lock() {
+        nav.pin_marker(marker_id, false);
+    }
+    let next = resolve_and_emit_navigation_state(&app, true);
+    sync_hud_window_and_hotkeys(&app, false);
+    Ok(next)
+}
+
+#[tauri::command]
+fn find_nearest_collectible(app: AppHandle) -> NavigationStatePayload {
+    perform_find_nearest_collectible(&app)
+}
+
+#[tauri::command]
+fn skip_navigation_target(app: AppHandle, state: State<'_, AppState>) -> NavigationStatePayload {
+    let cfg = state.config.lock().map(|c| c.clone()).unwrap_or_default();
+    let avail_status = state
+        .availability
+        .lock()
+        .map(|a| a.payload().status)
+        .unwrap_or_else(|_| "idle".to_string());
+    let in_room = avail_status == "in_room";
+    let pose_opt = state
+        .tracker
+        .lock()
+        .ok()
+        .and_then(|tr| tr.latest_hud_pose(in_room));
+    let pack_opt = state.pack.lock().ok().and_then(|g| g.clone());
+
+    if let Some(pack) = pack_opt.as_ref() {
+        if let Ok(progress_guard) = state.progress.lock() {
+            if let Ok(mut nav_guard) = state.navigation.lock() {
+                let _ = nav_guard.skip_current(pose_opt.as_ref(), pack, &progress_guard, &cfg);
+            }
+        }
+    }
+    let next = resolve_and_emit_navigation_state(&app, true);
+    sync_hud_window_and_hotkeys(&app, false);
+    next
+}
+
+#[tauri::command]
+fn clear_navigation_target(app: AppHandle, state: State<'_, AppState>) -> NavigationStatePayload {
+    if let Ok(mut nav) = state.navigation.lock() {
+        nav.clear();
+    }
+    let next = resolve_and_emit_navigation_state(&app, true);
+    sync_hud_window_and_hotkeys(&app, false);
+    next
 }
 
 #[tauri::command]
@@ -5743,6 +6750,7 @@ fn save_marker_elevation(
         save_progress(&state.data_dir, &store)?;
         store.to_summary()
     };
+    emit_radar_data_snapshot(&app);
     sync_hud_window_and_hotkeys(&app, false);
     Ok(summary)
 }
@@ -5786,6 +6794,8 @@ fn import_progress_json(
         save_progress(&state.data_dir, &store)?;
         summary
     };
+    handle_progress_mutated_for_navigation(&app, None);
+    emit_radar_data_snapshot(&app);
     sync_hud_window_and_hotkeys(&app, false);
     Ok(summary)
 }
@@ -5815,6 +6825,8 @@ fn restore_backup_snapshot(
         save_progress(&state.data_dir, &store)?;
         store.to_summary()
     };
+    handle_progress_mutated_for_navigation(&app, None);
+    emit_radar_data_snapshot(&app);
     sync_hud_window_and_hotkeys(&app, false);
     Ok(summary)
 }
@@ -5833,8 +6845,156 @@ fn reset_all_progress(
         save_progress(&state.data_dir, &store)?;
         store.to_summary()
     };
+    if let Ok(mut nav) = state.navigation.lock() {
+        nav.clear();
+    }
+    emit_radar_data_snapshot(&app);
     sync_hud_window_and_hotkeys(&app, false);
     Ok(summary)
+}
+
+#[tauri::command]
+async fn get_radar_initial_state(app: AppHandle) -> Result<RadarBootstrapPayload, String> {
+    let app_c = app.clone();
+    on_main_thread(&app, move || -> Result<RadarBootstrapPayload, String> {
+        let st = app_c.state::<AppState>();
+        let cfg = st.config.lock().map(|c| c.clone()).unwrap_or_default();
+        let interactive = !st.radar_click_through.load(Ordering::Relaxed);
+        let geometry = if let Some(radar_win) = app_c.get_webview_window("radar") {
+            resolve_current_radar_geometry(&radar_win, &st).0
+        } else {
+            RadarGeometry {
+                x: 1660,
+                y: 88,
+                width: RADAR_DEFAULT_SIZE,
+                height: RADAR_DEFAULT_SIZE,
+                avoided_minimap: false,
+            }
+        };
+        st.radar_data_dirty.store(false, Ordering::Release);
+        let data = build_radar_data_payload(&st);
+        let player_pose = st
+            .tracker
+            .lock()
+            .map(|t| t.build_payload(cfg.live_track_player, cfg.trail_window_minutes, now_epoch_ms()))
+            .unwrap_or_else(|_| PlayerPosePayload {
+                matched: false,
+                tracking_active: cfg.live_track_player,
+                target_kind: "none".to_string(),
+                scene_id: None,
+                floor_id: None,
+                lat_lng: None,
+                heading_deg: 0.0,
+                confidence: 0.0,
+                teleported: false,
+                updated_at_ms: now_epoch_ms(),
+                segments: Vec::new(),
+                trail_incremental: false,
+            });
+        let tracking_availability = st
+            .availability
+            .lock()
+            .map(|a| a.payload())
+            .unwrap_or_default();
+        let navigation_state = st
+            .last_nav_emitted
+            .lock()
+            .map(|n| n.clone())
+            .unwrap_or_default();
+
+        Ok(RadarBootstrapPayload {
+            theme_mode: cfg.theme_mode,
+            accent_preset: cfg.accent_preset,
+            interactive,
+            geometry,
+            rotate_with_heading: data.rotate_with_heading,
+            zoom: data.zoom,
+            opacity: data.opacity,
+            show_player_trail: data.show_player_trail,
+            trail_window_minutes: data.trail_window_minutes,
+            show_elevation_badges: data.show_elevation_badges,
+            map_width: data.map_width,
+            map_height: data.map_height,
+            pack_revision: data.pack_revision,
+            floors: data.floors,
+            sewer_entries: data.sewer_entries,
+            markers: data.markers,
+            player_pose,
+            tracking_availability,
+            navigation_state,
+        })
+    })
+    .await?
+}
+
+#[tauri::command]
+async fn radar_set_geometry(
+    app: AppHandle,
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    persist: bool,
+    resizing: Option<bool>,
+) -> Result<RadarGeometry, String> {
+    let app_c = app.clone();
+    let (geom, should_realign_hud) = on_main_thread(&app, move || -> Result<(RadarGeometry, bool), String> {
+        let st = app_c.state::<AppState>();
+        if let Some(r) = resizing {
+            st.radar_resizing.store(r, Ordering::SeqCst);
+        }
+        let radar_win = app_c
+            .get_webview_window("radar")
+            .ok_or_else(|| "悬浮小地图窗口不存在".to_string())?;
+        let (geom, phys_rect) =
+            compute_radar_geometry_clamped(&radar_win, &st, x, y, width, height);
+        let aot = st.config.lock().map(|c| c.always_on_top).unwrap_or(true);
+        apply_hud_window_rect_no_activate(&radar_win, &phys_rect, aot);
+
+        let mut realign_hud = false;
+        if persist {
+            if let Ok(mut cfg) = st.config.lock() {
+                cfg.radar_bounds = Some(WindowRect {
+                    x: geom.x,
+                    y: geom.y,
+                    width: geom.width,
+                    height: geom.height,
+                });
+                realign_hud = cfg.hud_bounds.is_none();
+                let _ = save_config(&st.data_dir, &cfg);
+            }
+        }
+        Ok((geom, realign_hud))
+    })
+    .await??;
+
+    if should_realign_hud {
+        sync_hud_window_and_hotkeys(&app, true);
+    }
+    Ok(geom)
+}
+
+#[tauri::command]
+async fn radar_reset_geometry(app: AppHandle) -> Result<RadarGeometry, String> {
+    let app_c = app.clone();
+    let geom = on_main_thread(&app, move || -> Result<RadarGeometry, String> {
+        let st = app_c.state::<AppState>();
+        if let Ok(mut cfg) = st.config.lock() {
+            cfg.radar_bounds = None;
+            let _ = save_config(&st.data_dir, &cfg);
+        }
+        let aot = st.config.lock().map(|c| c.always_on_top).unwrap_or(true);
+        let radar_win = app_c
+            .get_webview_window("radar")
+            .ok_or_else(|| "悬浮小地图窗口不存在".to_string())?;
+        let (geom, phys_rect) = resolve_current_radar_geometry(&radar_win, &st);
+        apply_hud_window_rect_no_activate(&radar_win, &phys_rect, aot);
+        Ok(geom)
+    })
+    .await??;
+    let _ = app.emit_to("radar", "radar-geometry-reset", geom.clone());
+    sync_hud_window_and_hotkeys(&app, true);
+    Ok(geom)
 }
 
 #[tauri::command]
@@ -6292,12 +7452,7 @@ async fn hide_to_tray(app: AppHandle) {
             .unwrap_or(false);
         let restore_target = resolve_restore_focus_target(&st);
         st.minimized_by_anim.store(false, Ordering::SeqCst);
-        if let Some(pill_win) = app_c.get_webview_window("pill") {
-            if pill_win.is_visible().unwrap_or(false) {
-                save_current_pill_position(&pill_win, &st);
-                hide_pill_window_cleanly(&pill_win);
-            }
-        }
+        hide_collapsed_overlay_windows(&app_c, &st, true);
         if let Some(main_win) = app_c.get_webview_window("main") {
             if main_win.is_visible().unwrap_or(false) {
                 save_current_expanded_rect(&main_win, &st);
@@ -6310,7 +7465,7 @@ async fn hide_to_tray(app: AppHandle) {
     .unwrap_or(false);
 
     if was_pill {
-        let _ = app.emit("pill-mode-changed", false);
+        let _ = app.emit_to("main", "pill-mode-changed", false);
     }
     if let Some((_, is_max, _)) = main_info {
         emit_window_anim(&app, "idle", is_max, 0);
@@ -6323,6 +7478,7 @@ async fn capture_selftest_screenshot(
     app: AppHandle,
     state: State<'_, AppState>,
     name: String,
+    window_label: Option<String>,
 ) -> Result<bool, String> {
     if !state.selftest_mode {
         return Ok(false);
@@ -6337,10 +7493,16 @@ async fn capture_selftest_screenshot(
     if clean_name.is_empty() {
         return Ok(false);
     }
+    let target_label = match window_label.as_deref() {
+        Some("hud") => "hud",
+        Some("radar") => "radar",
+        Some("pill") => "pill",
+        _ => "main",
+    };
 
     let app_q = app.clone();
     let rect_opt = on_main_thread(&app, move || {
-        let win = app_q.get_webview_window("main")?;
+        let win = app_q.get_webview_window(target_label)?;
         if !win.is_visible().unwrap_or(false) {
             return None;
         }
@@ -6371,6 +7533,119 @@ async fn capture_selftest_screenshot(
 }
 
 #[tauri::command]
+async fn selftest_preview_hud(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    show: bool,
+    interactive: Option<bool>,
+    width: Option<u32>,
+    max_height: Option<u32>,
+    visible_height: Option<u32>,
+    snapshot: Option<ProximityHudPayload>,
+) -> Result<bool, String> {
+    if !state.selftest_mode {
+        return Ok(false);
+    }
+    state.selftest_overlay_lock.store(show, Ordering::SeqCst);
+    let is_interactive = interactive.unwrap_or(false);
+    state
+        .hud_click_through
+        .store(!is_interactive, Ordering::SeqCst);
+    if let Some(snap) = snapshot {
+        let _ = app.emit_to("hud", "proximity-hud-updated", snap);
+    }
+    let _ = app.emit_to("hud", "hud-interactive-changed", is_interactive);
+    let app_c = app.clone();
+    on_main_thread(&app, move || {
+        let st = app_c.state::<AppState>();
+        let Some(hud_win) = app_c.get_webview_window("hud") else {
+            return false;
+        };
+        if !show {
+            hide_hud_window_cleanly(&hud_win);
+            return true;
+        }
+        let w = width.unwrap_or(HUD_DEFAULT_WIDTH).clamp(HUD_MIN_WIDTH, HUD_MAX_WIDTH);
+        let max_h = max_height
+            .unwrap_or(HUD_DEFAULT_MAX_HEIGHT)
+            .clamp(HUD_MIN_HEIGHT, HUD_MAX_HEIGHT);
+        let vis_h = visible_height.unwrap_or(max_h).clamp(80, max_h);
+        st.hud_visible_height.store(vis_h as u64, Ordering::SeqCst);
+        let (_, phys_rect) = compute_hud_geometry_clamped(&hud_win, &st, 120, 120, w, max_h, vis_h);
+        disable_dwm_transitions(&hud_win);
+        apply_hud_window_rect_no_activate(&hud_win, &phys_rect, true);
+        show_hud_window_no_activate(&hud_win, !is_interactive, true);
+        true
+    })
+    .await
+}
+
+#[tauri::command]
+async fn selftest_preview_radar(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    show: bool,
+    interactive: Option<bool>,
+    size: Option<u32>,
+    pose: Option<PlayerPosePayload>,
+    nav: Option<NavigationStatePayload>,
+    availability: Option<TrackingAvailabilityPayload>,
+) -> Result<bool, String> {
+    if !state.selftest_mode {
+        return Ok(false);
+    }
+    state.selftest_overlay_lock.store(show, Ordering::SeqCst);
+    let is_interactive = interactive.unwrap_or(false);
+    state
+        .radar_click_through
+        .store(!is_interactive, Ordering::SeqCst);
+    state.radar_visible.store(show, Ordering::SeqCst);
+
+    if show {
+        let data_payload = build_radar_data_payload(&state);
+        let _ = app.emit_to("radar", "radar-data-updated", data_payload);
+        if let Some(p) = pose {
+            let _ = app.emit_to("radar", "player-pose-updated", p);
+        }
+        if let Some(n) = nav {
+            let _ = app.emit_to("radar", "navigation-state-updated", n);
+        }
+        if let Some(a) = availability {
+            let _ = app.emit_to("radar", "tracking-availability-changed", a);
+        }
+    }
+
+    let app_c = app.clone();
+    let shown = on_main_thread(&app, move || {
+        let st = app_c.state::<AppState>();
+        let Some(radar_win) = app_c.get_webview_window("radar") else {
+            return false;
+        };
+        if !show {
+            hide_hud_window_cleanly(&radar_win);
+            return true;
+        }
+        let s = size
+            .unwrap_or(RADAR_DEFAULT_SIZE)
+            .clamp(RADAR_MIN_SIZE, RADAR_MAX_SIZE);
+        let (_, phys_rect) = compute_radar_geometry_clamped(&radar_win, &st, 120, 120, s, s);
+        disable_dwm_transitions(&radar_win);
+        apply_hud_window_rect_no_activate(&radar_win, &phys_rect, true);
+        show_hud_window_no_activate(&radar_win, !is_interactive, true);
+        true
+    })
+    .await?;
+
+    if show {
+        let _ = app.emit_to("radar", "radar-interactive-changed", is_interactive);
+        let _ = app.emit_to("radar", "radar-appear", true);
+    } else {
+        let _ = app.emit_to("radar", "radar-hidden", true);
+    }
+    Ok(shown)
+}
+
+#[tauri::command]
 fn finish_selftest(app: AppHandle, state: State<'_, AppState>, passed: bool, report_json: String) {
     let _ = std::fs::write(state.data_dir.join("selftest_report.json"), report_json);
     app.exit(if passed { 0 } else { 2 });
@@ -6380,6 +7655,25 @@ fn finish_selftest(app: AppHandle, state: State<'_, AppState>, passed: bool, rep
 pub fn run() {
     install_crash_diagnostics_panic_hook();
     let selftest_mode = std::env::args().any(|a| a == "--self-test");
+    let skip_startup_update = std::env::args().any(|a| a == SKIP_STARTUP_UPDATE_ARG);
+    let allow_startup_update = !selftest_mode
+        && !skip_startup_update
+        && (!cfg!(debug_assertions) || std::env::var_os("SP_FORCE_STARTUP_UPDATE").is_some());
+
+    let mut early_checked_data_dir: Option<PathBuf> = None;
+    if allow_startup_update {
+        if let Some(early_dir) = resolve_early_data_dir() {
+            match try_apply_pending_update_on_startup(&early_dir, CURRENT_APP_VERSION) {
+                StartupUpdateOutcome::AppliedAndExiting
+                | StartupUpdateOutcome::AlreadyInProgress => {
+                    return;
+                }
+                StartupUpdateOutcome::NonePending
+                | StartupUpdateOutcome::SkippedNotApplicable => {}
+            }
+            early_checked_data_dir = Some(early_dir);
+        }
+    }
 
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -6416,6 +7710,21 @@ pub fn run() {
                             hide_hud_window_cleanly(&hud_win);
                         } else {
                             let _ = window.hide();
+                        }
+                    }
+                    "radar" => {
+                        api.prevent_close();
+                        let app_handle = window.app_handle();
+                        let state = app_handle.state::<AppState>();
+                        let is_collapsed = state.mini_pill_mode.lock().map(|g| *g).unwrap_or(false);
+                        if !is_collapsed || !is_radar_collapse_mode(&state) {
+                            state.radar_visible.store(false, Ordering::SeqCst);
+                            if let Some(radar_win) = app_handle.get_webview_window("radar") {
+                                hide_hud_window_cleanly(&radar_win);
+                            } else {
+                                let _ = window.hide();
+                            }
+                            let _ = app_handle.emit_to("radar", "radar-hidden", true);
                         }
                     }
                     _ => {}
@@ -6488,10 +7797,8 @@ pub fn run() {
                             })
                             .unwrap_or(false);
                         if was_pill {
-                            if let Some(pill_win) = app_handle.get_webview_window("pill") {
-                                hide_pill_window_cleanly(&pill_win);
-                            }
-                            let _ = app_handle.emit("pill-mode-changed", false);
+                            hide_collapsed_overlay_windows(app_handle, &state, false);
+                            let _ = app_handle.emit_to("main", "pill-mode-changed", false);
                         }
                         // Ghost-window safety net: if main window is visible & unminimized outside
                         // an active transition, never allow its Win32 layered alpha to stay near 0.
@@ -6594,7 +7901,25 @@ pub fn run() {
             let cache_dir = data_dir.join("pack-cache");
             let _ = std::fs::create_dir_all(&cache_dir);
             let _ = PANIC_LOG_PATH.set(data_dir.join("crash_diagnostics.log"));
+            if allow_startup_update && early_checked_data_dir.as_deref() != Some(data_dir.as_path())
+            {
+                match try_apply_pending_update_on_startup(&data_dir, CURRENT_APP_VERSION) {
+                    StartupUpdateOutcome::AppliedAndExiting
+                    | StartupUpdateOutcome::AlreadyInProgress => {
+                        std::process::exit(0);
+                    }
+                    StartupUpdateOutcome::NonePending
+                    | StartupUpdateOutcome::SkippedNotApplicable => {}
+                }
+            }
             cleanup_previous_update_artifacts(&data_dir);
+            let init_update_status = if selftest_mode {
+                UpdateStatusPayload::idle()
+            } else {
+                find_pending_staged_update(&data_dir, CURRENT_APP_VERSION)
+                    .map(|p| pending_update_to_status(&p))
+                    .unwrap_or_else(UpdateStatusPayload::idle)
+            };
 
             let cfg = load_config(&data_dir);
             let progress = load_progress(&data_dir);
@@ -6624,9 +7949,11 @@ pub fn run() {
             let hk_controller = HotkeyController::start(
                 &cfg.hotkey_toggle,
                 &cfg.hotkey_sync,
+                &cfg.hotkey_find_nearest,
                 move |action| match action {
                     HotkeyAction::ToggleAndSync => handle_hotkey_toggle_and_sync(&handle_for_hk),
                     HotkeyAction::SyncNow => handle_hotkey_sync_now(&handle_for_hk),
+                    HotkeyAction::FindNearest => handle_hotkey_find_nearest(&handle_for_hk),
                     HotkeyAction::QuickMarkSlot(idx) => {
                         let app_q = handle_for_hk.clone();
                         tauri::async_runtime::spawn(async move {
@@ -6649,7 +7976,8 @@ pub fn run() {
                 .unwrap_or_else(|| HotkeyStatus {
                     toggle_registered: false,
                     sync_registered: false,
-                    warning: Some("全局快捷键被占用，可在设置中更换或使用边缘小浮球".to_string()),
+                    find_nearest_registered: false,
+                    warning: Some("全局快捷键被占用，可在设置中更换组合键".to_string()),
                 });
             let init_hud_hk_warning = if cfg.hud_hotkey_enabled {
                 hk_controller.as_ref().and_then(|c| {
@@ -6687,8 +8015,10 @@ pub fn run() {
                 vision_index: Mutex::new(None),
                 tracker: Mutex::new(MinimapTrackerCore::new()),
                 availability: Mutex::new(TrackingAvailabilityTracker::new()),
+                navigation: Mutex::new(NavigationEngine::new()),
+                last_nav_emitted: Mutex::new(NavigationStatePayload::inactive()),
                 proximity_hud: Mutex::new(ProximityEngine::new()),
-                update_status: Mutex::new(UpdateStatusPayload::idle()),
+                update_status: Mutex::new(init_update_status),
                 update_busy: AtomicBool::new(false),
                 pack_update_status: Mutex::new(init_pack_update_status),
                 pack_update_busy: AtomicBool::new(false),
@@ -6699,6 +8029,10 @@ pub fn run() {
                 mini_pill_mode: Mutex::new(false),
                 pill_preferred: AtomicBool::new(true),
                 pill_click_through: AtomicBool::new(true),
+                radar_visible: AtomicBool::new(false),
+                radar_data_dirty: AtomicBool::new(true),
+                radar_click_through: AtomicBool::new(true),
+                radar_resizing: AtomicBool::new(false),
                 hud_visible: AtomicBool::new(false),
                 hud_click_through: AtomicBool::new(true),
                 hud_visible_height: AtomicU64::new(180),
@@ -6717,6 +8051,7 @@ pub fn run() {
                 diagnostic_wide_cache: Mutex::new(None),
                 tray_items: Mutex::new(None),
                 selftest_mode,
+                selftest_overlay_lock: AtomicBool::new(false),
             });
 
             if let Some(pack) = pack_to_index {
@@ -6752,6 +8087,15 @@ pub fn run() {
                 let (_, phys_rect) = resolve_current_hud_geometry(&hud, &st, None);
                 apply_hud_window_rect_no_activate(&hud, &phys_rect, always_on_top);
                 configure_hud_window_exstyle(&hud, true, always_on_top);
+            }
+            if let Some(radar) = app.get_webview_window("radar") {
+                disable_dwm_transitions(&radar);
+                #[cfg(not(windows))]
+                let _ = radar.set_always_on_top(always_on_top);
+                let st = app.state::<AppState>();
+                let (_, phys_rect) = resolve_current_radar_geometry(&radar, &st);
+                apply_hud_window_rect_no_activate(&radar, &phys_rect, always_on_top);
+                configure_hud_window_exstyle(&radar, true, always_on_top);
             }
 
             start_pill_clickthrough_guard(app.handle().clone());
@@ -6793,7 +8137,7 @@ pub fn run() {
                 true,
                 None::<&str>,
             )?;
-            let item_pill = MenuItem::with_id(app, "pill", "切换罗盘小浮球", true, None::<&str>)?;
+            let item_pill = MenuItem::with_id(app, "pill", "切换悬浮小地图 / 浮球", true, None::<&str>)?;
             let item_quit = MenuItem::with_id(app, "quit", "退出寻迹图鉴", true, None::<&str>)?;
             let tray_menu =
                 Menu::with_items(app, &[&item_toggle, &item_sync, &item_pill, &item_quit])?;
@@ -6855,12 +8199,21 @@ pub fn run() {
             clear_player_trail,
             get_main_window_alpha,
             get_pill_window_metrics,
+            get_radar_window_metrics,
             get_hud_initial_state,
             hud_quick_mark_marker,
             hud_quick_undo,
             hud_open_marker_in_main,
             hud_set_geometry,
             hud_reset_geometry,
+            get_radar_initial_state,
+            radar_set_geometry,
+            radar_reset_geometry,
+            set_marker_deferred,
+            pin_navigation_target,
+            find_nearest_collectible,
+            skip_navigation_target,
+            clear_navigation_target,
             download_online_pack,
             select_local_pack_dir,
             trigger_viewport_sync,
@@ -6888,6 +8241,8 @@ pub fn run() {
             animate_minimize,
             hide_to_tray,
             capture_selftest_screenshot,
+            selftest_preview_hud,
+            selftest_preview_radar,
             finish_selftest,
         ])
         .run(tauri::generate_context!())

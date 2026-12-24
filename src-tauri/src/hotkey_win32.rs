@@ -6,6 +6,7 @@ use std::time::Duration;
 pub enum HotkeyAction {
     ToggleAndSync,
     SyncNow,
+    FindNearest,
     QuickMarkSlot(usize),
     QuickUndo,
 }
@@ -54,6 +55,7 @@ pub struct ParsedHotkey {
 pub struct HotkeyStatus {
     pub toggle_registered: bool,
     pub sync_registered: bool,
+    pub find_nearest_registered: bool,
     pub warning: Option<String>,
 }
 
@@ -268,7 +270,14 @@ pub fn parse_modifier_prefix(prefix: &str) -> Result<u32, String> {
     Ok(modifiers)
 }
 
-fn build_status(toggle_spec: &str, toggle_ok: bool, sync_spec: &str, sync_ok: bool) -> HotkeyStatus {
+fn build_status(
+    toggle_spec: &str,
+    toggle_ok: bool,
+    sync_spec: &str,
+    sync_ok: bool,
+    find_nearest_spec: &str,
+    find_nearest_ok: bool,
+) -> HotkeyStatus {
     let mut occupied = Vec::new();
     if !toggle_ok {
         occupied.push(toggle_spec.to_string());
@@ -276,17 +285,21 @@ fn build_status(toggle_spec: &str, toggle_ok: bool, sync_spec: &str, sync_ok: bo
     if !sync_ok {
         occupied.push(sync_spec.to_string());
     }
+    if !find_nearest_ok {
+        occupied.push(find_nearest_spec.to_string());
+    }
     let warning = if occupied.is_empty() {
         None
     } else {
         Some(format!(
-            "热键 {} 已被其他程序占用，可在设置中更换组合键或使用屏幕边缘迷你浮球",
+            "热键 {} 已被其他程序占用，可在设置中更换组合键",
             occupied.join(" / ")
         ))
     };
     HotkeyStatus {
         toggle_registered: toggle_ok,
         sync_registered: sync_ok,
+        find_nearest_registered: find_nearest_ok,
         warning,
     }
 }
@@ -294,8 +307,10 @@ fn build_status(toggle_spec: &str, toggle_ok: bool, sync_spec: &str, sync_ok: bo
 struct PendingRebind {
     toggle_spec: String,
     sync_spec: String,
+    find_nearest_spec: String,
     toggle: ParsedHotkey,
     sync: ParsedHotkey,
+    find_nearest: ParsedHotkey,
     reply: mpsc::Sender<HotkeyStatus>,
 }
 
@@ -356,6 +371,7 @@ unsafe fn apply_hud_hotkeys_win32(
     desired: &HudHotkeyDesired,
     cur_toggle: ParsedHotkey,
     cur_sync: ParsedHotkey,
+    cur_find_nearest: ParsedHotkey,
     cur_bindings: &mut [Option<ParsedHotkey>; 6],
 ) -> HudHotkeySyncReport {
     use std::ptr;
@@ -370,7 +386,7 @@ unsafe fn apply_hud_hotkeys_win32(
                 modifiers: mods,
                 vk: (b'1' + i as u8) as u32,
             };
-            if cand != cur_toggle && cand != cur_sync {
+            if cand != cur_toggle && cand != cur_sync && cand != cur_find_nearest {
                 target[i] = Some(cand);
             }
         }
@@ -379,7 +395,7 @@ unsafe fn apply_hud_hotkeys_win32(
                 modifiers: mods,
                 vk: HUD_UNDO_VK,
             };
-            if undo_cand != cur_toggle && undo_cand != cur_sync {
+            if undo_cand != cur_toggle && undo_cand != cur_sync && undo_cand != cur_find_nearest {
                 target[5] = Some(undo_cand);
             }
         }
@@ -434,6 +450,7 @@ unsafe fn probe_hud_hotkeys_win32(
     max_slots: usize,
     cur_toggle: ParsedHotkey,
     cur_sync: ParsedHotkey,
+    cur_find_nearest: ParsedHotkey,
     cur_bindings: &[Option<ParsedHotkey>; 6],
 ) -> HudHotkeySyncReport {
     use std::ptr;
@@ -450,7 +467,7 @@ unsafe fn probe_hud_hotkeys_win32(
     };
 
     let probe_one = |cand: ParsedHotkey| -> bool {
-        if cand == cur_toggle || cand == cur_sync {
+        if cand == cur_toggle || cand == cur_sync || cand == cur_find_nearest {
             return false;
         }
         if cur_bindings.iter().any(|b| *b == Some(cand)) {
@@ -520,7 +537,12 @@ impl HotkeyController {
     }
 
     #[cfg(windows)]
-    pub fn start<F>(toggle_spec: &str, sync_spec: &str, callback: F) -> Result<Self, String>
+    pub fn start<F>(
+        toggle_spec: &str,
+        sync_spec: &str,
+        find_nearest_spec: &str,
+        callback: F,
+    ) -> Result<Self, String>
     where
         F: Fn(HotkeyAction) + Send + 'static,
     {
@@ -531,10 +553,13 @@ impl HotkeyController {
 
         let toggle_spec_owned = toggle_spec.to_string();
         let sync_spec_owned = sync_spec.to_string();
+        let find_nearest_spec_owned = find_nearest_spec.to_string();
         let init_toggle = parse_hotkey_spec(toggle_spec)
             .unwrap_or_else(|_| parse_hotkey_spec("Alt+M").unwrap());
         let init_sync = parse_hotkey_spec(sync_spec)
             .unwrap_or_else(|_| parse_hotkey_spec("Alt+S").unwrap());
+        let init_find_nearest = parse_hotkey_spec(find_nearest_spec)
+            .unwrap_or_else(|_| parse_hotkey_spec("Alt+N").unwrap());
 
         let (cmd_tx, cmd_rx) = mpsc::channel::<HotkeyThreadCmd>();
         let last_hud_report: Arc<Mutex<HudHotkeySyncReport>> =
@@ -548,6 +573,7 @@ impl HotkeyController {
                 let tid = GetCurrentThreadId();
                 let mut cur_toggle = init_toggle;
                 let mut cur_sync = init_sync;
+                let mut cur_find_nearest = init_find_nearest;
                 let mut cur_hud_desired = HudHotkeyDesired::default();
                 let mut cur_hud_bindings: [Option<ParsedHotkey>; 6] = [None; 6];
                 let mut is_suspended = false;
@@ -555,11 +581,19 @@ impl HotkeyController {
                     RegisterHotKey(ptr::null_mut(), 1, cur_toggle.modifiers, cur_toggle.vk) != 0;
                 let mut sync_registered =
                     RegisterHotKey(ptr::null_mut(), 2, cur_sync.modifiers, cur_sync.vk) != 0;
+                let mut find_nearest_registered = RegisterHotKey(
+                    ptr::null_mut(),
+                    3,
+                    cur_find_nearest.modifiers,
+                    cur_find_nearest.vk,
+                ) != 0;
                 let status = build_status(
                     &toggle_spec_owned,
                     toggle_registered,
                     &sync_spec_owned,
                     sync_registered,
+                    &find_nearest_spec_owned,
+                    find_nearest_registered,
                 );
                 let _ = tx.send((tid, status));
 
@@ -569,6 +603,7 @@ impl HotkeyController {
                         match msg.wParam as i32 {
                             1 => callback(HotkeyAction::ToggleAndSync),
                             2 => callback(HotkeyAction::SyncNow),
+                            3 => callback(HotkeyAction::FindNearest),
                             id if (HUD_SLOT_BASE_ID..HUD_SLOT_BASE_ID + HUD_MAX_SLOTS as i32)
                                 .contains(&id) =>
                             {
@@ -587,7 +622,10 @@ impl HotkeyController {
                                     // Temporarily drop any HUD binding colliding with new primary hotkeys
                                     for idx in 0..6 {
                                         if let Some(b) = cur_hud_bindings[idx] {
-                                            if b == rebind.toggle || b == rebind.sync {
+                                            if b == rebind.toggle
+                                                || b == rebind.sync
+                                                || b == rebind.find_nearest
+                                            {
                                                 let hk_id = if idx < 5 {
                                                     HUD_SLOT_BASE_ID + idx as i32
                                                 } else {
@@ -600,6 +638,7 @@ impl HotkeyController {
                                     }
                                     UnregisterHotKey(ptr::null_mut(), 1);
                                     UnregisterHotKey(ptr::null_mut(), 2);
+                                    UnregisterHotKey(ptr::null_mut(), 3);
                                     let t_ok = RegisterHotKey(
                                         ptr::null_mut(),
                                         1,
@@ -612,16 +651,25 @@ impl HotkeyController {
                                         rebind.sync.modifiers,
                                         rebind.sync.vk,
                                     ) != 0;
+                                    let f_ok = RegisterHotKey(
+                                        ptr::null_mut(),
+                                        3,
+                                        rebind.find_nearest.modifiers,
+                                        rebind.find_nearest.vk,
+                                    ) != 0;
 
-                                    if t_ok && s_ok {
+                                    if t_ok && s_ok && f_ok {
                                         cur_toggle = rebind.toggle;
                                         cur_sync = rebind.sync;
+                                        cur_find_nearest = rebind.find_nearest;
                                         toggle_registered = true;
                                         sync_registered = true;
+                                        find_nearest_registered = true;
                                     } else {
-                                        // Roll back to previous bindings if either new binding failed
+                                        // Roll back to previous bindings if any new binding failed
                                         UnregisterHotKey(ptr::null_mut(), 1);
                                         UnregisterHotKey(ptr::null_mut(), 2);
+                                        UnregisterHotKey(ptr::null_mut(), 3);
                                         toggle_registered = RegisterHotKey(
                                             ptr::null_mut(),
                                             1,
@@ -634,11 +682,18 @@ impl HotkeyController {
                                             cur_sync.modifiers,
                                             cur_sync.vk,
                                         ) != 0;
+                                        find_nearest_registered = RegisterHotKey(
+                                            ptr::null_mut(),
+                                            3,
+                                            cur_find_nearest.modifiers,
+                                            cur_find_nearest.vk,
+                                        ) != 0;
                                     }
                                     let hud_rep = apply_hud_hotkeys_win32(
                                         &cur_hud_desired,
                                         cur_toggle,
                                         cur_sync,
+                                        cur_find_nearest,
                                         &mut cur_hud_bindings,
                                     );
                                     if let Ok(mut rep_guard) = last_hud_report_clone.lock() {
@@ -650,6 +705,8 @@ impl HotkeyController {
                                         t_ok,
                                         &rebind.sync_spec,
                                         s_ok,
+                                        &rebind.find_nearest_spec,
+                                        f_ok,
                                     );
                                     let _ = rebind.reply.send(st);
                                 }
@@ -662,6 +719,7 @@ impl HotkeyController {
                                             &cur_hud_desired,
                                             cur_toggle,
                                             cur_sync,
+                                            cur_find_nearest,
                                             &mut cur_hud_bindings,
                                         )
                                     };
@@ -678,6 +736,7 @@ impl HotkeyController {
                                         req.max_slots,
                                         cur_toggle,
                                         cur_sync,
+                                        cur_find_nearest,
                                         &cur_hud_bindings,
                                     );
                                     let _ = req.reply.send(report);
@@ -687,8 +746,10 @@ impl HotkeyController {
                                         is_suspended = true;
                                         UnregisterHotKey(ptr::null_mut(), 1);
                                         UnregisterHotKey(ptr::null_mut(), 2);
+                                        UnregisterHotKey(ptr::null_mut(), 3);
                                         toggle_registered = false;
                                         sync_registered = false;
+                                        find_nearest_registered = false;
                                         for idx in 0..6 {
                                             if cur_hud_bindings[idx].is_some() {
                                                 let hk_id = if idx < 5 {
@@ -714,10 +775,17 @@ impl HotkeyController {
                                             cur_sync.modifiers,
                                             cur_sync.vk,
                                         ) != 0;
+                                        find_nearest_registered = RegisterHotKey(
+                                            ptr::null_mut(),
+                                            3,
+                                            cur_find_nearest.modifiers,
+                                            cur_find_nearest.vk,
+                                        ) != 0;
                                         let report = apply_hud_hotkeys_win32(
                                             &cur_hud_desired,
                                             cur_toggle,
                                             cur_sync,
+                                            cur_find_nearest,
                                             &mut cur_hud_bindings,
                                         );
                                         if let Ok(mut rep_guard) = last_hud_report_clone.lock() {
@@ -730,6 +798,8 @@ impl HotkeyController {
                                     let owned_by_us = !is_suspended
                                         && ((req.candidate == cur_toggle && toggle_registered)
                                             || (req.candidate == cur_sync && sync_registered)
+                                            || (req.candidate == cur_find_nearest
+                                                && find_nearest_registered)
                                             || cur_hud_bindings
                                                 .iter()
                                                 .any(|b| *b == Some(req.candidate)));
@@ -768,6 +838,7 @@ impl HotkeyController {
                 }
                 UnregisterHotKey(ptr::null_mut(), 1);
                 UnregisterHotKey(ptr::null_mut(), 2);
+                UnregisterHotKey(ptr::null_mut(), 3);
             })
             .map_err(|e| format!("启动热键线程失败: {}", e))?;
 
@@ -785,7 +856,12 @@ impl HotkeyController {
     }
 
     #[cfg(not(windows))]
-    pub fn start<F>(_toggle_spec: &str, _sync_spec: &str, _callback: F) -> Result<Self, String>
+    pub fn start<F>(
+        _toggle_spec: &str,
+        _sync_spec: &str,
+        _find_nearest_spec: &str,
+        _callback: F,
+    ) -> Result<Self, String>
     where
         F: Fn(HotkeyAction) + Send + 'static,
     {
@@ -795,6 +871,7 @@ impl HotkeyController {
             initial_status: HotkeyStatus {
                 toggle_registered: true,
                 sync_registered: true,
+                find_nearest_registered: true,
                 warning: None,
             },
         })
@@ -964,18 +1041,25 @@ impl HotkeyController {
         }
     }
 
-    pub fn rebind(&self, toggle_spec: &str, sync_spec: &str) -> Result<HotkeyStatus, String> {
+    pub fn rebind(
+        &self,
+        toggle_spec: &str,
+        sync_spec: &str,
+        find_nearest_spec: &str,
+    ) -> Result<HotkeyStatus, String> {
         let toggle = parse_hotkey_spec(toggle_spec)?;
         let sync = parse_hotkey_spec(sync_spec)?;
-        if toggle == sync {
-            return Err("呼出热键与重拍同步热键不能设置为同一个组合键".to_string());
+        let find_nearest = parse_hotkey_spec(find_nearest_spec)?;
+        if toggle == sync || toggle == find_nearest || sync == find_nearest {
+            return Err("三个全局快捷键不能设置为同一个组合键".to_string());
         }
         #[cfg(not(windows))]
         {
-            let _ = (toggle_spec, sync_spec);
+            let _ = (toggle_spec, sync_spec, find_nearest_spec);
             return Ok(HotkeyStatus {
                 toggle_registered: true,
                 sync_registered: true,
+                find_nearest_registered: true,
                 warning: None,
             });
         }
@@ -985,8 +1069,10 @@ impl HotkeyController {
             self.dispatch_cmd(HotkeyThreadCmd::Rebind(PendingRebind {
                 toggle_spec: toggle_spec.to_string(),
                 sync_spec: sync_spec.to_string(),
+                find_nearest_spec: find_nearest_spec.to_string(),
                 toggle,
                 sync,
+                find_nearest,
                 reply: tx,
             }));
             let st = rx
@@ -1057,18 +1143,30 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn live_win32_hotkey_conflict_is_detected_and_cleaned_up() {
-        let ctrl1 = HotkeyController::start("Ctrl+Alt+Shift+F11", "Ctrl+Alt+Shift+F12", |_| {})
-            .expect("first hotkey controller should start");
+        let ctrl1 = HotkeyController::start(
+            "Ctrl+Alt+Shift+F11",
+            "Ctrl+Alt+Shift+F12",
+            "Ctrl+Alt+Shift+F5",
+            |_| {},
+        )
+        .expect("first hotkey controller should start");
         assert!(ctrl1.initial_status().toggle_registered);
         assert!(ctrl1.initial_status().sync_registered);
+        assert!(ctrl1.initial_status().find_nearest_registered);
         assert!(ctrl1.initial_status().warning.is_none());
 
         // Second controller trying to claim identical hotkeys must detect OS conflict cleanly
         // AND probing its own unregistered toggle hotkey must honestly report false (not ours!)
-        let ctrl2 = HotkeyController::start("Ctrl+Alt+Shift+F11", "Ctrl+Alt+Shift+F12", |_| {})
-            .expect("second hotkey controller should start");
+        let ctrl2 = HotkeyController::start(
+            "Ctrl+Alt+Shift+F11",
+            "Ctrl+Alt+Shift+F12",
+            "Ctrl+Alt+Shift+F5",
+            |_| {},
+        )
+        .expect("second hotkey controller should start");
         assert!(!ctrl2.initial_status().toggle_registered);
         assert!(!ctrl2.initial_status().sync_registered);
+        assert!(!ctrl2.initial_status().find_nearest_registered);
         assert!(ctrl2.initial_status().warning.is_some());
         let occupied_f11 = parse_hotkey_spec("Ctrl+Alt+Shift+F11").unwrap();
         assert!(
@@ -1076,24 +1174,47 @@ mod tests {
             "Unregistered startup conflict hotkey must not report available on probe"
         );
 
-        // Rebinding ctrl1 to identical toggle/sync must error cleanly
-        assert!(ctrl1.rebind("Ctrl+Alt+Shift+F10", "Ctrl+Alt+Shift+F10").is_err());
+        // Rebinding ctrl1 to identical hotkeys must error cleanly
+        assert!(ctrl1
+            .rebind(
+                "Ctrl+Alt+Shift+F10",
+                "Ctrl+Alt+Shift+F10",
+                "Ctrl+Alt+Shift+F5"
+            )
+            .is_err());
+        assert!(ctrl1
+            .rebind(
+                "Ctrl+Alt+Shift+F10",
+                "Ctrl+Alt+Shift+F9",
+                "Ctrl+Alt+Shift+F10"
+            )
+            .is_err());
 
         // Suspending ctrl1 must temporarily free its hotkeys so a recorder can receive them
         ctrl1.set_suspended(true);
-        let probe_while_suspended =
-            HotkeyController::start("Ctrl+Alt+Shift+F11", "Ctrl+Alt+Shift+F12", |_| {})
-                .expect("probe while suspended");
+        let probe_while_suspended = HotkeyController::start(
+            "Ctrl+Alt+Shift+F11",
+            "Ctrl+Alt+Shift+F12",
+            "Ctrl+Alt+Shift+F5",
+            |_| {},
+        )
+        .expect("probe while suspended");
         assert!(probe_while_suspended.initial_status().toggle_registered);
         assert!(probe_while_suspended.initial_status().sync_registered);
+        assert!(probe_while_suspended.initial_status().find_nearest_registered);
         drop(probe_while_suspended);
         ctrl1.set_suspended(false);
 
         // Single hotkey probe must report free vs occupied accurately
         let free_hk = parse_hotkey_spec("Ctrl+Alt+Shift+F7").unwrap();
         assert!(ctrl1.probe_single_hotkey(free_hk));
-        let blocker = HotkeyController::start("Ctrl+Alt+Shift+F7", "Ctrl+Alt+Shift+F6", |_| {})
-            .expect("blocker");
+        let blocker = HotkeyController::start(
+            "Ctrl+Alt+Shift+F7",
+            "Ctrl+Alt+Shift+F6",
+            "Ctrl+Alt+Shift+F4",
+            |_| {},
+        )
+        .expect("blocker");
         assert!(!ctrl1.probe_single_hotkey(free_hk));
         drop(blocker);
 
@@ -1106,10 +1227,16 @@ mod tests {
     fn hud_dynamic_hotkeys_register_release_and_avoid_primary_conflicts() {
         // Use Shift+Alt (distinct from user apps) and intentionally collide slot 2 (Shift+Alt+2)
         // with primary sync hotkey to verify conflict avoidance & failed_slots reporting!
-        let ctrl = HotkeyController::start("Ctrl+Alt+Shift+F9", "Shift+Alt+2", |_| {})
-            .expect("hotkey controller should start");
+        let ctrl = HotkeyController::start(
+            "Ctrl+Alt+Shift+F9",
+            "Shift+Alt+2",
+            "Ctrl+Alt+Shift+F3",
+            |_| {},
+        )
+        .expect("hotkey controller should start");
         assert!(ctrl.initial_status().toggle_registered);
         assert!(ctrl.initial_status().sync_registered);
+        assert!(ctrl.initial_status().find_nearest_registered);
 
         // Probe must detect Shift+Alt+2 primary collision while Shift+Alt+1/3/X are free
         let probe_init = ctrl.probe_hud_hotkeys("Shift+Alt", 3);
@@ -1119,8 +1246,13 @@ mod tests {
         assert!(!probe_init.undo_failed);
 
         // Occupy Shift+Alt+X externally to verify live undo conflict detection
-        let blocker = HotkeyController::start("Shift+Alt+X", "Ctrl+Alt+Shift+F8", |_| {})
-            .expect("blocker controller should start");
+        let blocker = HotkeyController::start(
+            "Shift+Alt+X",
+            "Ctrl+Alt+Shift+F8",
+            "Ctrl+Alt+Shift+F2",
+            |_| {},
+        )
+        .expect("blocker controller should start");
         assert!(blocker.initial_status().toggle_registered);
 
         let rep_blocked = ctrl
@@ -1151,8 +1283,13 @@ mod tests {
         assert!(!rep1.undo_failed);
 
         // Verify slot 0 (Shift+Alt+1) and undo (Shift+Alt+X) are genuinely claimed in OS
-        let probe_conflict = HotkeyController::start("Shift+Alt+1", "Shift+Alt+X", |_| {})
-            .expect("probe controller");
+        let probe_conflict = HotkeyController::start(
+            "Shift+Alt+1",
+            "Shift+Alt+X",
+            "Ctrl+Alt+Shift+F1",
+            |_| {},
+        )
+        .expect("probe controller");
         assert!(!probe_conflict.initial_status().toggle_registered);
         assert!(!probe_conflict.initial_status().sync_registered);
         drop(probe_conflict);
@@ -1167,8 +1304,13 @@ mod tests {
         assert!(!rep0.undo_failed);
 
         // Now Shift+Alt+1 and Shift+Alt+X must be 100% free in the OS again!
-        let probe_free = HotkeyController::start("Shift+Alt+1", "Shift+Alt+X", |_| {})
-            .expect("probe free controller");
+        let probe_free = HotkeyController::start(
+            "Shift+Alt+1",
+            "Shift+Alt+X",
+            "Ctrl+Alt+Shift+F1",
+            |_| {},
+        )
+        .expect("probe free controller");
         assert!(probe_free.initial_status().toggle_registered);
         assert!(probe_free.initial_status().sync_registered);
         drop(probe_free);

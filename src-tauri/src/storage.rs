@@ -8,7 +8,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 static STORAGE_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 pub const POINT_ID_SCHEME: &str = "region-blocks-v1";
-pub const CURRENT_CONFIG_VERSION: u32 = 2;
+pub const CURRENT_CONFIG_VERSION: u32 = 3;
 pub const DEFAULT_HIDDEN_REFRESHABLE_ITEMS: &[&str] = &[
     "gather_whitesand",
     "gather_snail",
@@ -31,6 +31,11 @@ pub const VALID_ELEVATION_FILTERS: &[&str] = &[
     "all", "elevated", "indoor", "ground", "low", "unknown",
 ];
 pub const VALID_CAPTURE_BACKENDS: &[&str] = &["auto", "gdi", "wgc"];
+pub const VALID_COLLAPSE_MODES: &[&str] = &["radar", "pill"];
+pub const VALID_HUD_DEFERRED_MODES: &[&str] = &["hide", "demote"];
+pub const HUD_RADIUS_FRAC_MIN: f32 = 0.20;
+pub const HUD_RADIUS_FRAC_MAX: f32 = 0.80;
+pub const DEFAULT_HUD_RADIUS_FRAC: f32 = 0.36;
 const MAX_HISTORY_SNAPSHOTS: usize = 5;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -144,6 +149,108 @@ fn default_capture_backend() -> String {
     "auto".to_string()
 }
 
+fn default_hotkey_find_nearest() -> String {
+    "Alt+N".to_string()
+}
+
+fn default_collapse_mode() -> String {
+    "radar".to_string()
+}
+
+fn default_radar_zoom() -> f32 {
+    1.0
+}
+
+fn default_radar_opacity() -> f32 {
+    0.92
+}
+
+fn default_hud_deferred_mode() -> String {
+    "hide".to_string()
+}
+
+pub fn normalize_collapse_mode(raw: &str) -> String {
+    let lower = raw.trim().to_ascii_lowercase();
+    if VALID_COLLAPSE_MODES.contains(&lower.as_str()) {
+        lower
+    } else {
+        default_collapse_mode()
+    }
+}
+
+pub fn normalize_hud_deferred_mode(raw: &str) -> String {
+    let lower = raw.trim().to_ascii_lowercase();
+    if VALID_HUD_DEFERRED_MODES.contains(&lower.as_str()) {
+        lower
+    } else {
+        default_hud_deferred_mode()
+    }
+}
+
+pub fn radius_frac_from_preset(preset: &str) -> f32 {
+    match preset.trim().to_ascii_lowercase().as_str() {
+        "near" => 0.24,
+        "far" => 0.52,
+        _ => DEFAULT_HUD_RADIUS_FRAC,
+    }
+}
+
+pub fn radius_preset_from_frac(frac: f32) -> String {
+    if frac <= 0.29 {
+        "near".to_string()
+    } else if frac >= 0.45 {
+        "far".to_string()
+    } else {
+        "medium".to_string()
+    }
+}
+
+pub fn normalize_hud_radius_frac(val: f32) -> f32 {
+    if val.is_finite() {
+        val.clamp(HUD_RADIUS_FRAC_MIN, HUD_RADIUS_FRAC_MAX)
+    } else {
+        DEFAULT_HUD_RADIUS_FRAC
+    }
+}
+
+pub fn normalize_radar_zoom(val: f32) -> f32 {
+    if val.is_finite() {
+        val.clamp(0.60, 2.20)
+    } else {
+        default_radar_zoom()
+    }
+}
+
+pub fn normalize_radar_opacity(val: f32) -> f32 {
+    if val.is_finite() {
+        val.clamp(0.45, 1.0)
+    } else {
+        default_radar_opacity()
+    }
+}
+
+pub fn sanitize_deferred_reason(raw: &str) -> String {
+    raw.trim().chars().take(24).collect()
+}
+
+pub fn normalize_seen_guide_ids(raw: Vec<String>) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for item in raw {
+        let trimmed: String = item.trim().chars().take(64).collect();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if seen.insert(trimmed.clone()) {
+            out.push(trimmed);
+            if out.len() >= 128 {
+                break;
+            }
+        }
+    }
+    out
+}
+
 pub fn normalize_capture_backend(raw: &str) -> String {
     let lower = raw.trim().to_ascii_lowercase();
     if VALID_CAPTURE_BACKENDS.contains(&lower.as_str()) {
@@ -217,6 +324,8 @@ pub struct AppConfig {
     pub config_version: u32,
     pub hotkey_toggle: String,
     pub hotkey_sync: String,
+    #[serde(default = "default_hotkey_find_nearest")]
+    pub hotkey_find_nearest: String,
     pub auto_sync_viewport: bool,
     #[serde(default = "default_true_bool")]
     pub live_track_player: bool,
@@ -238,6 +347,16 @@ pub struct AppConfig {
     pub expanded_bounds: Option<WindowRect>,
     #[serde(default)]
     pub pill_position: Option<[i32; 2]>,
+    #[serde(default = "default_collapse_mode")]
+    pub collapse_mode: String,
+    #[serde(default)]
+    pub radar_bounds: Option<WindowRect>,
+    #[serde(default)]
+    pub radar_rotate_with_heading: bool,
+    #[serde(default = "default_radar_zoom")]
+    pub radar_zoom: f32,
+    #[serde(default = "default_radar_opacity")]
+    pub radar_opacity: f32,
     #[serde(default = "default_true_bool")]
     pub was_maximized: bool,
     #[serde(default = "default_theme_mode")]
@@ -250,6 +369,8 @@ pub struct AppConfig {
     pub hud_always_show_dual_screen: bool,
     #[serde(default = "default_hud_radius_preset")]
     pub hud_radius_preset: String,
+    #[serde(default)]
+    pub hud_radius_frac: f32,
     #[serde(default = "default_hud_max_items")]
     pub hud_max_items: u8,
     #[serde(default = "default_true_bool")]
@@ -258,12 +379,20 @@ pub struct AppConfig {
     pub hud_hotkey_modifier: String,
     #[serde(default)]
     pub hud_bounds: Option<WindowRect>,
+    #[serde(default = "default_hud_deferred_mode")]
+    pub hud_deferred_mode: String,
+    #[serde(default = "default_true_bool")]
+    pub nav_auto_next: bool,
     #[serde(default = "default_elevation_filter")]
     pub elevation_filter: String,
     #[serde(default = "default_capture_backend")]
     pub capture_backend: String,
     #[serde(default)]
     pub minimap_roi_profiles: BTreeMap<String, MinimapRoiCalibration>,
+    #[serde(default)]
+    pub minimap_calibration_completed: bool,
+    #[serde(default)]
+    pub seen_guide_ids: Vec<String>,
 }
 
 impl Default for AppConfig {
@@ -272,6 +401,7 @@ impl Default for AppConfig {
             config_version: CURRENT_CONFIG_VERSION,
             hotkey_toggle: "Alt+M".to_string(),
             hotkey_sync: "Alt+S".to_string(),
+            hotkey_find_nearest: default_hotkey_find_nearest(),
             auto_sync_viewport: true,
             live_track_player: true,
             follow_player_center: true,
@@ -286,19 +416,29 @@ impl Default for AppConfig {
             hidden_item_ids: default_hidden_items(),
             expanded_bounds: None,
             pill_position: None,
+            collapse_mode: default_collapse_mode(),
+            radar_bounds: None,
+            radar_rotate_with_heading: false,
+            radar_zoom: default_radar_zoom(),
+            radar_opacity: default_radar_opacity(),
             was_maximized: true,
             theme_mode: default_theme_mode(),
             accent_preset: default_accent_preset(),
             hud_enabled: true,
             hud_always_show_dual_screen: false,
             hud_radius_preset: default_hud_radius_preset(),
+            hud_radius_frac: DEFAULT_HUD_RADIUS_FRAC,
             hud_max_items: default_hud_max_items(),
             hud_hotkey_enabled: true,
             hud_hotkey_modifier: default_hud_hotkey_modifier(),
             hud_bounds: None,
+            hud_deferred_mode: default_hud_deferred_mode(),
+            nav_auto_next: true,
             elevation_filter: default_elevation_filter(),
             capture_backend: default_capture_backend(),
             minimap_roi_profiles: BTreeMap::new(),
+            minimap_calibration_completed: false,
+            seen_guide_ids: Vec::new(),
         }
     }
 }
@@ -308,6 +448,7 @@ impl Default for AppConfig {
 pub struct ConfigPatch {
     pub hotkey_toggle: Option<String>,
     pub hotkey_sync: Option<String>,
+    pub hotkey_find_nearest: Option<String>,
     pub auto_sync_viewport: Option<bool>,
     pub live_track_player: Option<bool>,
     pub follow_player_center: Option<bool>,
@@ -322,18 +463,28 @@ pub struct ConfigPatch {
     pub hidden_item_ids: Option<Vec<String>>,
     pub expanded_bounds: Option<Option<WindowRect>>,
     pub pill_position: Option<Option<[i32; 2]>>,
+    pub collapse_mode: Option<String>,
+    pub radar_bounds: Option<Option<WindowRect>>,
+    pub radar_rotate_with_heading: Option<bool>,
+    pub radar_zoom: Option<f32>,
+    pub radar_opacity: Option<f32>,
     pub theme_mode: Option<String>,
     pub accent_preset: Option<String>,
     pub hud_enabled: Option<bool>,
     pub hud_always_show_dual_screen: Option<bool>,
     pub hud_radius_preset: Option<String>,
+    pub hud_radius_frac: Option<f32>,
     pub hud_max_items: Option<u8>,
     pub hud_hotkey_enabled: Option<bool>,
     pub hud_hotkey_modifier: Option<String>,
     pub hud_bounds: Option<Option<WindowRect>>,
+    pub hud_deferred_mode: Option<String>,
+    pub nav_auto_next: Option<bool>,
     pub elevation_filter: Option<String>,
     pub capture_backend: Option<String>,
     pub minimap_roi_profiles: Option<BTreeMap<String, MinimapRoiCalibration>>,
+    pub minimap_calibration_completed: Option<bool>,
+    pub seen_guide_ids: Option<Vec<String>>,
 }
 
 impl AppConfig {
@@ -343,6 +494,9 @@ impl AppConfig {
         }
         if let Some(v) = patch.hotkey_sync {
             self.hotkey_sync = v;
+        }
+        if let Some(v) = patch.hotkey_find_nearest {
+            self.hotkey_find_nearest = v;
         }
         if let Some(v) = patch.auto_sync_viewport {
             self.auto_sync_viewport = v;
@@ -386,6 +540,21 @@ impl AppConfig {
         if let Some(v) = patch.pill_position {
             self.pill_position = v;
         }
+        if let Some(v) = patch.collapse_mode {
+            self.collapse_mode = normalize_collapse_mode(&v);
+        }
+        if let Some(v) = patch.radar_bounds {
+            self.radar_bounds = v;
+        }
+        if let Some(v) = patch.radar_rotate_with_heading {
+            self.radar_rotate_with_heading = v;
+        }
+        if let Some(v) = patch.radar_zoom {
+            self.radar_zoom = normalize_radar_zoom(v);
+        }
+        if let Some(v) = patch.radar_opacity {
+            self.radar_opacity = normalize_radar_opacity(v);
+        }
         if let Some(v) = patch.theme_mode {
             self.theme_mode = normalize_theme_mode(&v);
         }
@@ -399,7 +568,16 @@ impl AppConfig {
             self.hud_always_show_dual_screen = v;
         }
         if let Some(v) = patch.hud_radius_preset {
-            self.hud_radius_preset = normalize_hud_radius_preset(&v);
+            let norm = normalize_hud_radius_preset(&v);
+            if patch.hud_radius_frac.is_none() {
+                self.hud_radius_frac = radius_frac_from_preset(&norm);
+            }
+            self.hud_radius_preset = norm;
+        }
+        if let Some(v) = patch.hud_radius_frac {
+            let norm = normalize_hud_radius_frac(v);
+            self.hud_radius_frac = norm;
+            self.hud_radius_preset = radius_preset_from_frac(norm);
         }
         if let Some(v) = patch.hud_max_items {
             self.hud_max_items = v.clamp(1, 5);
@@ -412,6 +590,12 @@ impl AppConfig {
         }
         if let Some(v) = patch.hud_bounds {
             self.hud_bounds = v;
+        }
+        if let Some(v) = patch.hud_deferred_mode {
+            self.hud_deferred_mode = normalize_hud_deferred_mode(&v);
+        }
+        if let Some(v) = patch.nav_auto_next {
+            self.nav_auto_next = v;
         }
         if let Some(v) = patch.elevation_filter {
             self.elevation_filter = normalize_elevation_filter(&v);
@@ -426,6 +610,12 @@ impl AppConfig {
                 .map(|(k, v)| (k.trim().to_string(), v.sanitized()))
                 .collect();
         }
+        if let Some(done) = patch.minimap_calibration_completed {
+            self.minimap_calibration_completed = done;
+        }
+        if let Some(ids) = patch.seen_guide_ids {
+            self.seen_guide_ids = normalize_seen_guide_ids(ids);
+        }
     }
 }
 
@@ -438,6 +628,8 @@ pub struct ProgressSnapshot {
     pub notes: BTreeMap<String, String>,
     #[serde(default)]
     pub elevation_overrides: BTreeMap<String, String>,
+    #[serde(default)]
+    pub deferred: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -447,6 +639,8 @@ pub struct ProgressStore {
     pub notes: BTreeMap<String, String>,
     #[serde(default)]
     pub elevation_overrides: BTreeMap<String, String>,
+    #[serde(default)]
+    pub deferred: BTreeMap<String, String>,
     pub history: Vec<ProgressSnapshot>,
 }
 
@@ -457,6 +651,8 @@ pub struct ProgressSummary {
     pub notes: BTreeMap<String, String>,
     #[serde(default)]
     pub elevation_overrides: BTreeMap<String, String>,
+    #[serde(default)]
+    pub deferred: BTreeMap<String, String>,
     pub history: Vec<ProgressSnapshotMeta>,
 }
 
@@ -510,6 +706,7 @@ impl ProgressStore {
             collected_ids: self.collected_ids.iter().cloned().collect(),
             notes: self.notes.clone(),
             elevation_overrides: self.elevation_overrides.clone(),
+            deferred: self.deferred.clone(),
             history,
         }
     }
@@ -521,6 +718,7 @@ impl ProgressStore {
             ids: self.collected_ids.iter().cloned().collect(),
             notes: self.notes.clone(),
             elevation_overrides: self.elevation_overrides.clone(),
+            deferred: self.deferred.clone(),
         };
         self.history.insert(0, snap);
         if self.history.len() > MAX_HISTORY_SNAPSHOTS {
@@ -535,10 +733,22 @@ impl ProgressStore {
         for id in ids {
             let norm = migrate_point_id(id);
             if collected {
-                self.collected_ids.insert(norm);
+                self.collected_ids.insert(norm.clone());
+                self.deferred.remove(&norm);
             } else {
                 self.collected_ids.remove(&norm);
             }
+        }
+    }
+
+    pub fn set_deferred(&mut self, id: &str, deferred: bool, reason: Option<&str>) {
+        let norm = migrate_point_id(id);
+        if deferred {
+            self.collected_ids.remove(&norm);
+            let clean = reason.map(sanitize_deferred_reason).unwrap_or_default();
+            self.deferred.insert(norm, clean);
+        } else {
+            self.deferred.remove(&norm);
         }
     }
 
@@ -585,12 +795,19 @@ impl ProgressStore {
             .filter(|(_, v)| VALID_ELEVATION_LEVELS.contains(&v.as_str()))
             .map(|(k, v)| (migrate_point_id(&k), v))
             .collect();
+        self.deferred = target
+            .deferred
+            .into_iter()
+            .map(|(k, v)| (migrate_point_id(&k), sanitize_deferred_reason(&v)))
+            .filter(|(k, _)| !self.collected_ids.contains(k))
+            .collect();
         Ok(())
     }
 
     pub fn reset_all(&mut self) {
         self.push_snapshot("reset");
         self.collected_ids.clear();
+        self.deferred.clear();
     }
 
     pub fn export_gucia_json(&self, all_marker_ids: &[String]) -> String {
@@ -627,6 +844,17 @@ impl ProgressStore {
                 serde_json::Value::Object(elev_map),
             );
         }
+        if !self.deferred.is_empty() {
+            let mut def_map = serde_json::Map::new();
+            for (k, v) in &self.deferred {
+                if !self.collected_ids.contains(k) {
+                    def_map.insert(k.clone(), serde_json::Value::String(v.clone()));
+                }
+            }
+            if !def_map.is_empty() {
+                root.insert("__deferred".to_string(), serde_json::Value::Object(def_map));
+            }
+        }
         serde_json::to_string_pretty(&serde_json::Value::Object(root))
             .unwrap_or_else(|_| "{}".to_string())
     }
@@ -639,6 +867,7 @@ impl ProgressStore {
         let mut next_collected: BTreeSet<String> = self.collected_ids.clone();
         let mut next_notes: BTreeMap<String, String> = self.notes.clone();
         let mut next_elevations: BTreeMap<String, String> = self.elevation_overrides.clone();
+        let mut next_deferred: BTreeMap<String, String> = self.deferred.clone();
         let mut imported_collected = 0usize;
         let mut imported_notes = 0usize;
 
@@ -649,7 +878,9 @@ impl ProgressStore {
                     let id = item
                         .as_str()
                         .ok_or_else(|| "数组格式进度包含非字符串点位 ID".to_string())?;
-                    next_collected.insert(migrate_point_id(id));
+                    let norm = migrate_point_id(id);
+                    next_deferred.remove(&norm);
+                    next_collected.insert(norm);
                     imported_collected += 1;
                 }
             }
@@ -691,6 +922,19 @@ impl ProgressStore {
                         }
                         continue;
                     }
+                    if k == "__deferred" {
+                        if let Some(def_obj) = v.as_object() {
+                            for (dk, dv) in def_obj {
+                                let norm = migrate_point_id(dk);
+                                if let Some(s) = dv.as_str() {
+                                    next_deferred.insert(norm, sanitize_deferred_reason(s));
+                                } else if dv.as_bool() == Some(true) {
+                                    next_deferred.insert(norm, String::new());
+                                }
+                            }
+                        }
+                        continue;
+                    }
                     if let Some(flag) = v.as_bool() {
                         let norm = migrate_point_id(k);
                         if flag {
@@ -705,10 +949,13 @@ impl ProgressStore {
             _ => return Err("进度文件根节点必须为 JSON 对象或数组".to_string()),
         }
 
+        next_deferred.retain(|k, _| !next_collected.contains(k));
+
         self.push_snapshot("import");
         self.collected_ids = next_collected;
         self.notes = next_notes;
         self.elevation_overrides = next_elevations;
+        self.deferred = next_deferred;
 
         Ok(ImportSummary {
             imported_collected,
@@ -736,22 +983,45 @@ pub fn load_config(data_dir: &Path) -> AppConfig {
         return AppConfig::default();
     };
 
-    if cfg.config_version < CURRENT_CONFIG_VERSION {
-        cfg.config_version = CURRENT_CONFIG_VERSION;
+    let mut migrated = false;
+    if cfg.config_version < 2 {
         for &item in DEFAULT_HIDDEN_REFRESHABLE_ITEMS {
             if !cfg.hidden_item_ids.iter().any(|s| s == item) {
                 cfg.hidden_item_ids.push(item.to_string());
             }
         }
         cfg.trail_window_minutes = cfg.trail_window_minutes.clamp(3, 30);
+        migrated = true;
+    }
+    if cfg.config_version < 3 {
+        cfg.collapse_mode = default_collapse_mode();
+        migrated = true;
+    }
+
+    cfg.hud_radius_preset = normalize_hud_radius_preset(&cfg.hud_radius_preset);
+    if cfg.hud_radius_frac <= 0.01 || !cfg.hud_radius_frac.is_finite() {
+        cfg.hud_radius_frac = radius_frac_from_preset(&cfg.hud_radius_preset);
+    } else {
+        cfg.hud_radius_frac = normalize_hud_radius_frac(cfg.hud_radius_frac);
+        cfg.hud_radius_preset = radius_preset_from_frac(cfg.hud_radius_frac);
+    }
+
+    if migrated {
+        cfg.config_version = CURRENT_CONFIG_VERSION;
         let _ = save_config(data_dir, &cfg);
     }
 
+    if cfg.hotkey_find_nearest.trim().is_empty() {
+        cfg.hotkey_find_nearest = default_hotkey_find_nearest();
+    }
+    cfg.collapse_mode = normalize_collapse_mode(&cfg.collapse_mode);
+    cfg.radar_zoom = normalize_radar_zoom(cfg.radar_zoom);
+    cfg.radar_opacity = normalize_radar_opacity(cfg.radar_opacity);
     cfg.theme_mode = normalize_theme_mode(&cfg.theme_mode);
     cfg.accent_preset = normalize_accent_preset(&cfg.accent_preset);
-    cfg.hud_radius_preset = normalize_hud_radius_preset(&cfg.hud_radius_preset);
     cfg.hud_max_items = cfg.hud_max_items.clamp(1, 5);
     cfg.hud_hotkey_modifier = normalize_hud_hotkey_modifier(&cfg.hud_hotkey_modifier);
+    cfg.hud_deferred_mode = normalize_hud_deferred_mode(&cfg.hud_deferred_mode);
     cfg.elevation_filter = normalize_elevation_filter(&cfg.elevation_filter);
     cfg.capture_backend = normalize_capture_backend(&cfg.capture_backend);
     cfg.minimap_roi_profiles
@@ -759,6 +1029,7 @@ pub fn load_config(data_dir: &Path) -> AppConfig {
     for cal in cfg.minimap_roi_profiles.values_mut() {
         *cal = cal.sanitized();
     }
+    cfg.seen_guide_ids = normalize_seen_guide_ids(cfg.seen_guide_ids);
 
     cfg
 }
@@ -1115,6 +1386,197 @@ mod tests {
         fs::write(progress_path(&tmp_dir), prog_bom).unwrap();
         let loaded_prog = load_progress(&tmp_dir);
         assert!(loaded_prog.collected_ids.contains("SF0006"));
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn v2_config_migrates_to_v3_radar_default_and_continuous_hud_radius() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "sp_test_v2_to_v3_cfg_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).unwrap();
+
+        let v2_json = r#"{
+            "configVersion": 2,
+            "hotkeyToggle": "Alt+M",
+            "hotkeySync": "Alt+S",
+            "autoSyncViewport": true,
+            "hideCollected": true,
+            "alwaysOnTop": true,
+            "windowOpacity": 0.96,
+            "activePackDir": null,
+            "onlineCacheMode": true,
+            "hiddenItemIds": [],
+            "expandedBounds": null,
+            "hudRadiusPreset": "far"
+        }"#;
+        fs::write(config_path(&tmp_dir), v2_json).unwrap();
+
+        let mut cfg = load_config(&tmp_dir);
+        assert_eq!(cfg.config_version, CURRENT_CONFIG_VERSION);
+        assert_eq!(cfg.collapse_mode, "radar");
+        assert_eq!(cfg.hotkey_find_nearest, "Alt+N");
+        assert!((cfg.hud_radius_frac - 0.52).abs() < 1e-4);
+        assert_eq!(cfg.hud_deferred_mode, "hide");
+        assert!(cfg.nav_auto_next);
+
+        // User switching back to pill persists across reloads
+        cfg.apply_patch(ConfigPatch {
+            collapse_mode: Some("pill".to_string()),
+            hud_radius_frac: Some(0.68),
+            radar_rotate_with_heading: Some(true),
+            radar_zoom: Some(1.4),
+            radar_opacity: Some(0.82),
+            ..Default::default()
+        });
+        assert_eq!(cfg.collapse_mode, "pill");
+        assert!((cfg.hud_radius_frac - 0.68).abs() < 1e-4);
+        assert_eq!(cfg.hud_radius_preset, "far");
+        save_config(&tmp_dir, &cfg).unwrap();
+
+        let reloaded = load_config(&tmp_dir);
+        assert_eq!(reloaded.collapse_mode, "pill");
+        assert!(reloaded.radar_rotate_with_heading);
+        assert!((reloaded.hud_radius_frac - 0.68).abs() < 1e-4);
+        assert!((reloaded.radar_zoom - 1.4).abs() < 1e-4);
+        assert!((reloaded.radar_opacity - 0.82).abs() < 1e-4);
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn deferred_markers_round_trip_gucia_and_clear_on_collect() {
+        let mut store = ProgressStore::default();
+        store.set_deferred("SF0208", true, Some("缺前置"));
+        store.set_deferred("RR0103", true, Some(""));
+        assert_eq!(store.deferred.get("SF0208").map(String::as_str), Some("缺前置"));
+        assert_eq!(store.deferred.get("RR0102").map(String::as_str), Some(""));
+
+        let exported = store.export_gucia_json(&["SF0208".to_string(), "RR0102".to_string()]);
+        let parsed: serde_json::Value = serde_json::from_str(&exported).unwrap();
+        assert_eq!(parsed["SF0208"], false);
+        assert_eq!(parsed["__deferred"]["SF0208"], "缺前置");
+        assert_eq!(parsed["__deferred"]["RR0102"], "");
+
+        let mut target = ProgressStore::default();
+        target.import_gucia_json(&exported).unwrap();
+        assert_eq!(target.deferred.get("SF0208").map(String::as_str), Some("缺前置"));
+        assert_eq!(target.deferred.get("RR0102").map(String::as_str), Some(""));
+
+        // Collecting a deferred marker automatically clears deferred status
+        target.set_collected(&["SF0208".to_string()], true, Some("single"));
+        assert!(target.collected_ids.contains("SF0208"));
+        assert!(!target.deferred.contains_key("SF0208"));
+
+        // Restoring snapshot restores deferred status cleanly
+        target.restore_snapshot(0).unwrap();
+        assert!(!target.collected_ids.contains("SF0208"));
+        assert_eq!(target.deferred.get("SF0208").map(String::as_str), Some("缺前置"));
+    }
+
+    #[test]
+    fn seen_guide_ids_defaults_empty_dedups_and_persists() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "sp_test_seen_guide_ids_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).unwrap();
+
+        // Existing v1.3.0 config without seenGuideIds loads as empty
+        let legacy_json = r#"{
+            "configVersion": 3,
+            "hotkeyToggle": "Alt+M",
+            "hotkeySync": "Alt+S",
+            "autoSyncViewport": true,
+            "hideCollected": true,
+            "alwaysOnTop": true,
+            "windowOpacity": 0.96,
+            "activePackDir": null,
+            "onlineCacheMode": true,
+            "hiddenItemIds": [],
+            "expandedBounds": null
+        }"#;
+        fs::write(config_path(&tmp_dir), legacy_json).unwrap();
+
+        let mut cfg = load_config(&tmp_dir);
+        assert!(cfg.seen_guide_ids.is_empty());
+
+        cfg.apply_patch(ConfigPatch {
+            seen_guide_ids: Some(vec![
+                " v130_map_search ".to_string(),
+                "".to_string(),
+                "v130_marker_actions".to_string(),
+                "v130_map_search".to_string(),
+                "   ".to_string(),
+            ]),
+            ..Default::default()
+        });
+        assert_eq!(
+            cfg.seen_guide_ids,
+            vec!["v130_map_search".to_string(), "v130_marker_actions".to_string()]
+        );
+
+        save_config(&tmp_dir, &cfg).unwrap();
+        let reloaded = load_config(&tmp_dir);
+        assert_eq!(
+            reloaded.seen_guide_ids,
+            vec!["v130_map_search".to_string(), "v130_marker_actions".to_string()]
+        );
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn minimap_calibration_completed_defaults_false_for_upgrades_and_persists() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "sp_test_minimap_calib_done_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).unwrap();
+
+        // Even an older config that already saved a minimapRoiProfiles entry must default to false
+        let legacy_json = r#"{
+            "configVersion": 3,
+            "hotkeyToggle": "Alt+M",
+            "hotkeySync": "Alt+S",
+            "autoSyncViewport": true,
+            "hideCollected": true,
+            "alwaysOnTop": true,
+            "windowOpacity": 0.96,
+            "activePackDir": null,
+            "onlineCacheMode": true,
+            "hiddenItemIds": [],
+            "expandedBounds": null,
+            "minimapRoiProfiles": {
+                "21:9": {
+                    "cxRatio": 0.20,
+                    "cyRatio": 0.13,
+                    "rRatio": 0.07,
+                    "manual": true,
+                    "refResolution": "3440x1440"
+                }
+            }
+        }"#;
+        fs::write(config_path(&tmp_dir), legacy_json).unwrap();
+
+        let mut cfg = load_config(&tmp_dir);
+        assert!(!cfg.minimap_calibration_completed);
+        assert!(cfg.minimap_roi_profiles.contains_key("21:9"));
+
+        cfg.apply_patch(ConfigPatch {
+            minimap_calibration_completed: Some(true),
+            ..Default::default()
+        });
+        assert!(cfg.minimap_calibration_completed);
+
+        save_config(&tmp_dir, &cfg).unwrap();
+        let reloaded = load_config(&tmp_dir);
+        assert!(reloaded.minimap_calibration_completed);
 
         let _ = fs::remove_dir_all(&tmp_dir);
     }

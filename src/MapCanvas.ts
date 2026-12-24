@@ -1,5 +1,9 @@
 import L from 'leaflet';
-import { CanvasMarkerLayer, type MarkerStack } from './CanvasMarkerLayer';
+import {
+  CanvasMarkerLayer,
+  type MarkerStack,
+  type PickedMarkerSpotlight,
+} from './CanvasMarkerLayer';
 import { matchesElevationFilter, resolveMarkerElevation } from './elevation';
 import { getVisualSpec, packAssetUrl } from './markerVisuals';
 import {
@@ -15,6 +19,7 @@ import type {
   IndoorFloor,
   IndoorScene,
   MarkerRecord,
+  NavigationStatePayload,
   PackData,
   PlayerPosePayload,
   ViewportMatchResult,
@@ -23,6 +28,7 @@ import type {
 export interface MapCanvasCallbacks {
   onSelectMarker: (marker: MarkerRecord | null, siblings: MarkerRecord[]) => void;
   onQuickToggleCollected: (marker: MarkerRecord) => void;
+  onQuickToggleDeferred: (marker: MarkerRecord) => void;
   onViewChange: (view: ActiveMapView) => void;
   onBoxSelectMarkers: (ids: string[]) => void;
   onFollowLockChange: (locked: boolean, hasPose: boolean) => void;
@@ -59,6 +65,8 @@ export class MapCanvas {
   private fitWholeRafId: number | null = null;
 
   private collectedSet = new Set<string>();
+  private deferredMap: Record<string, string> = {};
+  private onlyDeferred = false;
   private hiddenItems = new Set<string>();
   private hideCollected = true;
   private elevationOverrides: Record<string, ElevationLevel> = {};
@@ -68,11 +76,14 @@ export class MapCanvas {
   private searchQuery = '';
   private searchMatchIdSet: ReadonlySet<string> | null = null;
   private selectedId: string | null = null;
+  private navigationState: NavigationStatePayload | null = null;
   private paused = false;
 
   private activeImgW = 6144;
   private activeImgH = 4096;
   private searchHaystackById = new Map<string, string>();
+  private surfaceMarkers: MarkerRecord[] = [];
+  private indoorMarkersByKey = new Map<string, MarkerRecord[]>();
   private preloadedFloorUrls = new Set<string>();
   private retiringOverlay: L.ImageOverlay | null = null;
   private retiringOverlayTimer: number | null = null;
@@ -93,6 +104,18 @@ export class MapCanvas {
     Array.from({ length: 16 }, () => []);
 
   private visibleMarkersMap = new Map<string, { marker: MarkerRecord; latLng: L.LatLng }>();
+
+  // Temporary non-destructive showcase override for Feature Guide marker steps (never mutates user config/progress)
+  private guideShowcaseOverride: {
+    stepId: string;
+    markerId: string;
+    forceShowElevationBadge: boolean;
+  } | null = null;
+  private guideViewportRestore: {
+    center: L.LatLng;
+    zoom: number;
+    followLocked: boolean;
+  } | null = null;
 
   // Shift+Drag box selection state
   private boxRectEl: HTMLDivElement | null = null;
@@ -185,6 +208,9 @@ export class MapCanvas {
       onQuickToggleCollected: (rep) => {
         this.callbacks.onQuickToggleCollected(rep);
       },
+      onQuickToggleDeferred: (rep) => {
+        this.callbacks.onQuickToggleDeferred(rep);
+      },
       onClearSelection: () => {
         if (this.selectedId) {
           const prevCollected = this.hideCollected && this.collectedSet.has(this.selectedId);
@@ -247,6 +273,16 @@ export class MapCanvas {
   public setSelectedIdOnly(selectedId: string | null): void {
     this.selectedId = selectedId;
     this.markerCanvas.setSelectedId(selectedId);
+  }
+
+  public setDeferredState(deferredMap: Record<string, string>, onlyDeferred: boolean): void {
+    this.deferredMap = deferredMap;
+    this.onlyDeferred = onlyDeferred;
+  }
+
+  public setNavigationState(nav: NavigationStatePayload | null): void {
+    this.navigationState = nav;
+    this.scheduleTrackRedraw();
   }
 
   /** Synchronously repaints both marker and track canvases (used during flicker-free expand handshake). */
@@ -377,10 +413,13 @@ export class MapCanvas {
     }
     if (pose.trailIncremental && this.playerPose && this.playerPose.segments.length > 0) {
       const prevSegs = this.playerPose.segments;
-      const deltaSeg = pose.segments[0];
-      if (deltaSeg && deltaSeg.points.length > 0) {
+      for (let s = 0; s < pose.segments.length; s++) {
+        const deltaSeg = pose.segments[s];
+        if (!deltaSeg || deltaSeg.points.length === 0) continue;
         const tailSeg = prevSegs[prevSegs.length - 1];
         if (
+          tailSeg &&
+          !pose.teleported &&
           tailSeg.targetKind === deltaSeg.targetKind &&
           tailSeg.sceneId === deltaSeg.sceneId &&
           tailSeg.floorId === deltaSeg.floorId
@@ -392,7 +431,7 @@ export class MapCanvas {
             tailSeg.points.splice(0, tailSeg.points.length - 7200);
           }
         } else {
-          prevSegs.push(deltaSeg);
+          prevSegs.push({ ...deltaSeg, points: [...deltaSeg.points] });
         }
       }
       this.playerPose = {
@@ -613,12 +652,39 @@ export class MapCanvas {
     });
   }
 
+  private rebuildLayerMarkerPartitions(pack: PackData): void {
+    this.searchHaystackById.clear();
+    const surface: MarkerRecord[] = [];
+    const indoorMap = new Map<string, MarkerRecord[]>();
+    for (let i = 0; i < pack.markers.length; i++) {
+      const m = pack.markers[i];
+      this.searchHaystackById.set(m.id, buildMarkerStaticHaystack(m));
+      if (!m.indoor) {
+        surface.push(m);
+      } else {
+        const key = `${m.indoor.s}::${m.indoor.f}`;
+        let list = indoorMap.get(key);
+        if (!list) {
+          list = [];
+          indoorMap.set(key, list);
+        }
+        list.push(m);
+      }
+    }
+    this.surfaceMarkers = surface;
+    this.indoorMarkersByKey = indoorMap;
+  }
+
+  private getActiveLayerMarkers(): readonly MarkerRecord[] {
+    if (this.activeView.kind === 'surface') {
+      return this.surfaceMarkers;
+    }
+    return this.indoorMarkersByKey.get(`${this.activeView.sceneId}::${this.activeView.floorId}`) ?? [];
+  }
+
   public setPack(pack: PackData): void {
     this.pack = pack;
-    this.searchHaystackById.clear();
-    for (const m of pack.markers) {
-      this.searchHaystackById.set(m.id, buildMarkerStaticHaystack(m));
-    }
+    this.rebuildLayerMarkerPartitions(pack);
     this.setView({ kind: 'surface' }, true);
   }
 
@@ -629,10 +695,7 @@ export class MapCanvas {
   public refreshPackInPlace(pack: PackData, mapImagesChanged: boolean): void {
     const prevPack = this.pack;
     this.pack = pack;
-    this.searchHaystackById.clear();
-    for (const m of pack.markers) {
-      this.searchHaystackById.set(m.id, buildMarkerStaticHaystack(m));
-    }
+    this.rebuildLayerMarkerPartitions(pack);
 
     if (!prevPack) {
       this.setView({ kind: 'surface' }, true);
@@ -835,17 +898,15 @@ export class MapCanvas {
 
   private hasAnyMatchingMarkerUnclipped(): boolean {
     if (!this.pack) return false;
-    for (const m of this.pack.markers) {
-      if (this.activeView.kind === 'surface') {
-        if (m.indoor) continue;
-      } else if (
-        !m.indoor ||
-        m.indoor.s !== this.activeView.sceneId ||
-        m.indoor.f !== this.activeView.floorId
-      ) {
-        continue;
+    const layerMarkers = this.getActiveLayerMarkers();
+    for (let i = 0; i < layerMarkers.length; i++) {
+      const m = layerMarkers[i];
+      const isCollected = this.collectedSet.has(m.id);
+      if (this.hideCollected && isCollected && m.id !== this.selectedId) continue;
+      if (this.onlyDeferred) {
+        const isDef = Object.prototype.hasOwnProperty.call(this.deferredMap, m.id) && !isCollected;
+        if (!isDef && m.id !== this.selectedId) continue;
       }
-      if (this.hideCollected && this.collectedSet.has(m.id) && m.id !== this.selectedId) continue;
       const elev = resolveMarkerElevation(m, this.elevationOverrides);
       if (this.searchQuery) {
         if (this.searchMatchIdSet) {
@@ -857,8 +918,12 @@ export class MapCanvas {
           }
         }
       }
-      if (this.hiddenItems.has(m.itemId) && m.id !== this.selectedId && !this.searchQuery) continue;
-      if (!matchesElevationFilter(elev.level, this.elevationFilter) && m.id !== this.selectedId) continue;
+      if (!this.onlyDeferred && this.hiddenItems.has(m.itemId) && m.id !== this.selectedId && !this.searchQuery) {
+        continue;
+      }
+      if (!this.onlyDeferred && !matchesElevationFilter(elev.level, this.elevationFilter) && m.id !== this.selectedId) {
+        continue;
+      }
       return true;
     }
     return false;
@@ -1124,25 +1189,24 @@ export class MapCanvas {
         : undefined;
 
     const visibleEntries: { marker: MarkerRecord; latLng: L.LatLng }[] = [];
+    const layerMarkers = this.getActiveLayerMarkers();
+    const isSurface = this.activeView.kind === 'surface';
+    if (!isSurface && !currentFloor) {
+      this.lastRenderedStacks = [];
+      this.markerCanvas.setData([], this.selectedId);
+      return;
+    }
 
-    for (const m of this.pack.markers) {
-      let latLng: L.LatLng;
-      if (this.activeView.kind === 'surface') {
-        if (m.indoor) continue;
-        latLng = L.latLng(m.pos[0], m.pos[1]);
-      } else {
-        if (
-          !m.indoor ||
-          m.indoor.s !== this.activeView.sceneId ||
-          m.indoor.f !== this.activeView.floorId ||
-          !currentFloor
-        ) {
-          continue;
-        }
-        latLng = L.latLng(currentFloor.h - m.indoor.y, m.indoor.x);
-      }
+    for (let i = 0; i < layerMarkers.length; i++) {
+      const m = layerMarkers[i];
+      const latLng = isSurface
+        ? L.latLng(m.pos[0], m.pos[1])
+        : L.latLng(currentFloor!.h - m.indoor!.y, m.indoor!.x);
+
+      const isGuideShowcase = this.guideShowcaseOverride?.markerId === m.id;
 
       if (
+        !isGuideShowcase &&
         this.activeSyncedBounds &&
         !boundsContainsWithEps(this.activeSyncedBounds, latLng, 2)
       ) {
@@ -1150,10 +1214,15 @@ export class MapCanvas {
       }
 
       const isCollected = this.collectedSet.has(m.id);
-      if (this.hideCollected && isCollected && m.id !== this.selectedId) continue;
+      if (!isGuideShowcase && this.hideCollected && isCollected && m.id !== this.selectedId) continue;
+
+      if (!isGuideShowcase && this.onlyDeferred) {
+        const isDef = Object.prototype.hasOwnProperty.call(this.deferredMap, m.id) && !isCollected;
+        if (!isDef && m.id !== this.selectedId) continue;
+      }
 
       const elev = resolveMarkerElevation(m, this.elevationOverrides);
-      if (this.searchQuery) {
+      if (!isGuideShowcase && this.searchQuery) {
         if (this.searchMatchIdSet) {
           if (!this.searchMatchIdSet.has(m.id)) continue;
         } else {
@@ -1166,11 +1235,22 @@ export class MapCanvas {
         }
       }
 
-      if (this.hiddenItems.has(m.itemId) && m.id !== this.selectedId && !this.searchQuery) {
+      if (
+        !isGuideShowcase &&
+        !this.onlyDeferred &&
+        this.hiddenItems.has(m.itemId) &&
+        m.id !== this.selectedId &&
+        !this.searchQuery
+      ) {
         continue;
       }
 
-      if (!matchesElevationFilter(elev.level, this.elevationFilter) && m.id !== this.selectedId) {
+      if (
+        !isGuideShowcase &&
+        !this.onlyDeferred &&
+        !matchesElevationFilter(elev.level, this.elevationFilter) &&
+        m.id !== this.selectedId
+      ) {
         continue;
       }
 
@@ -1214,7 +1294,12 @@ export class MapCanvas {
       const items = sortedPairs.map((p) => p.entry.marker);
       const itemElevations = sortedPairs.map((p) => p.elev);
 
+      const showcaseId = this.guideShowcaseOverride?.markerId ?? null;
       const repIdx = (() => {
+        if (showcaseId) {
+          const showIdx = items.findIndex((x) => x.id === showcaseId);
+          if (showIdx >= 0) return showIdx;
+        }
         const selIdx = items.findIndex((x) => x.id === this.selectedId);
         if (selIdx >= 0) return selIdx;
         const uncolIdx = items.findIndex((x) => !this.collectedSet.has(x.id));
@@ -1224,7 +1309,13 @@ export class MapCanvas {
       const repEntry = sortedPairs[repIdx].entry;
       const rep = repEntry.marker;
       const repElevation = itemElevations[repIdx];
-      const isCollected = this.collectedSet.has(rep.id);
+      const isShowcased = showcaseId !== null && rep.id === showcaseId;
+      const isCollected = isShowcased ? false : this.collectedSet.has(rep.id);
+      const forceShowElevationBadge =
+        isShowcased && Boolean(this.guideShowcaseOverride?.forceShowElevationBadge);
+      const isDeferred =
+        !isCollected && Object.prototype.hasOwnProperty.call(this.deferredMap, rep.id);
+      const deferredReason = isDeferred ? (this.deferredMap[rep.id] ?? '') : '';
       const vis = getVisualSpec(rep.itemId);
       const firstPassword =
         items.find((x) => x.passwords.length > 0 && !this.collectedSet.has(x.id))?.passwords[0] ??
@@ -1248,8 +1339,11 @@ export class MapCanvas {
         repElevation,
         itemElevations,
         isCollected,
+        isDeferred,
+        deferredReason,
         firstPassword,
         priority,
+        forceShowElevationBadge,
       });
     }
 
@@ -1283,6 +1377,7 @@ export class MapCanvas {
     if (size.x <= 0 || size.y <= 0) return;
 
     const pose = this.playerPose;
+    const nav = this.navigationState;
     const poseOnActiveView = Boolean(
       !this.poseUnavailable &&
         pose &&
@@ -1296,8 +1391,26 @@ export class MapCanvas {
         this.showPlayerTrail &&
         pose.segments.some((s) => this.segmentMatchesActiveView(s.targetKind, s.sceneId, s.floorId)),
     );
+    const navTargetOnActiveView = (() => {
+      if (!nav || !nav.active) return null;
+      if (this.activeView.kind === 'surface') {
+        if (nav.effectiveKind === 'surface' && nav.effectiveLatLng) {
+          return { latLng: nav.effectiveLatLng, isSewerEntry: nav.stage === 'to_sewer_entry' };
+        }
+        return null;
+      }
+      if (
+        nav.targetKind === 'indoor' &&
+        nav.sceneId === this.activeView.sceneId &&
+        nav.floorId === this.activeView.floorId &&
+        nav.markerLatLng
+      ) {
+        return { latLng: nav.markerLatLng, isSewerEntry: false };
+      }
+      return null;
+    })();
 
-    if (!poseOnActiveView && !hasActiveSegments) {
+    if (!poseOnActiveView && !hasActiveSegments && !navTargetOnActiveView) {
       if (this.trackCanvasDirty) {
         const dpr = Math.min(window.devicePixelRatio || 1, 2.0);
         this.trackCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
@@ -1326,8 +1439,6 @@ export class MapCanvas {
     ctx.clearRect(0, 0, size.x, size.y);
     this.trackCanvasDirty = true;
 
-    if (!pose) return;
-
     // Inline CRS.Simple affine projection computed once per frame (0 L.Point allocations)
     const pOrigin = this.map.latLngToContainerPoint([0, 0]);
     const pLng = this.map.latLngToContainerPoint([0, 1000]);
@@ -1336,6 +1447,60 @@ export class MapCanvas {
     const oy = pOrigin.y;
     const sx = (pLng.x - ox) * 0.001;
     const sy = (pLat.y - oy) * 0.001;
+
+    // 0. Active tracking dashed guide line & target halo ring
+    if (navTargetOnActiveView) {
+      const tx = ox + navTargetOnActiveView.latLng[1] * sx;
+      const ty = oy + navTargetOnActiveView.latLng[0] * sy;
+      const accentColor = navTargetOnActiveView.isSewerEntry ? '#2dd4bf' : '#60a5fa';
+
+      if (poseOnActiveView && pose?.latLng) {
+        const px = ox + pose.latLng[1] * sx;
+        const py = oy + pose.latLng[0] * sy;
+        ctx.save();
+        ctx.strokeStyle = 'rgba(10, 14, 22, 0.72)';
+        ctx.lineWidth = 4.6;
+        ctx.setLineDash([8, 6]);
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.moveTo(px, py);
+        ctx.lineTo(tx, ty);
+        ctx.stroke();
+
+        ctx.strokeStyle = accentColor;
+        ctx.lineWidth = 2.4;
+        ctx.beginPath();
+        ctx.moveTo(px, py);
+        ctx.lineTo(tx, ty);
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      if (tx >= -48 && tx <= size.x + 48 && ty >= -48 && ty <= size.y + 48) {
+        ctx.save();
+        ctx.beginPath();
+        ctx.arc(tx, ty, 24, 0, Math.PI * 2);
+        ctx.strokeStyle = accentColor;
+        ctx.lineWidth = 2.2;
+        ctx.setLineDash([5, 4]);
+        ctx.stroke();
+
+        ctx.beginPath();
+        ctx.arc(tx, ty, 30, 0, Math.PI * 2);
+        ctx.strokeStyle = navTargetOnActiveView.isSewerEntry
+          ? 'rgba(45, 212, 191, 0.32)'
+          : 'rgba(96, 165, 250, 0.34)';
+        ctx.lineWidth = 1.6;
+        ctx.setLineDash([]);
+        ctx.stroke();
+        ctx.restore();
+      }
+    }
+
+    if (!pose) {
+      this.lastTrackRenderMs = performance.now() - t0;
+      return;
+    }
 
     const nowMs = Math.max(Date.now(), pose.updatedAtMs);
     const windowMs = this.trailWindowMinutes * 60_000;
@@ -1749,6 +1914,214 @@ export class MapCanvas {
       this.syncFlashLayer.clearLayers();
       this.syncFlashTimer = null;
     }, 1500);
+  }
+
+  public ensureGuideMarkerSpotlight(opts: {
+    stepId: string;
+    preferElevationBadge?: boolean;
+    avoidLeftPx?: number;
+    excludeMarkerIds?: ReadonlySet<string>;
+  }): PickedMarkerSpotlight | null {
+    if (!this.pack) return null;
+    const preferElev = Boolean(opts.preferElevationBadge);
+
+    // Same-step re-measure (e.g. window resize): keep tracking the exact marker already showcased
+    if (this.guideShowcaseOverride?.stepId === opts.stepId) {
+      const existing = this.markerCanvas.getMarkerSpotlightById(
+        this.guideShowcaseOverride.markerId,
+        { avoidLeftPx: opts.avoidLeftPx },
+      );
+      if (existing) return existing;
+    }
+
+    // Switching from another marker step: remove prior temporary showcase before scanning natural markers
+    if (this.guideShowcaseOverride && this.guideShowcaseOverride.stepId !== opts.stepId) {
+      this.guideShowcaseOverride = null;
+      this.renderMarkers();
+      this.markerCanvas.renderNow();
+    }
+
+    // Tier 1: Prefer an already-visible marker in the current unobstructed viewport (zero disruption)
+    const natural = this.markerCanvas.pickVisibleMarkerSpotlight({
+      preferElevationBadge: preferElev,
+      requireElevationBadge: preferElev,
+      avoidLeftPx: opts.avoidLeftPx,
+      excludeMarkerIds: opts.excludeMarkerIds,
+    });
+    if (natural) {
+      return natural;
+    }
+
+    // Collect all markers belonging to the active layer (ignoring collected / filter / search hides)
+    const currentFloor =
+      this.activeView.kind === 'indoor'
+        ? this.findFloor(this.activeView.sceneId, this.activeView.floorId)
+        : undefined;
+    const layerCandidates: Array<{
+      marker: MarkerRecord;
+      latLng: L.LatLng;
+      hasElev: boolean;
+      elevLevel: ElevationLevel;
+      pt: L.Point;
+    }> = [];
+
+    for (const m of this.pack.markers) {
+      let latLng: L.LatLng;
+      if (this.activeView.kind === 'surface') {
+        if (m.indoor) continue;
+        latLng = L.latLng(m.pos[0], m.pos[1]);
+      } else {
+        if (
+          !m.indoor ||
+          m.indoor.s !== this.activeView.sceneId ||
+          m.indoor.f !== this.activeView.floorId ||
+          !currentFloor
+        ) {
+          continue;
+        }
+        latLng = L.latLng(currentFloor.h - m.indoor.y, m.indoor.x);
+      }
+      const elev = resolveMarkerElevation(m, this.elevationOverrides);
+      layerCandidates.push({
+        marker: m,
+        latLng,
+        hasElev: elev.level !== 'ground',
+        elevLevel: elev.level,
+        pt: this.map.latLngToContainerPoint(latLng),
+      });
+    }
+    if (layerCandidates.length === 0) return null;
+
+    const containerRect = this.map.getContainer().getBoundingClientRect();
+    const cw = containerRect.width;
+    const ch = containerRect.height;
+    const minX = Math.min(cw * 0.45, Math.max(40, (opts.avoidLeftPx ?? 0) + 34));
+    const maxX = cw - 40;
+    const minY = 52;
+    const maxY = ch - 52;
+    const idealX = minX + Math.max(1, maxX - minX) * 0.48;
+    const idealY = minY + Math.max(1, maxY - minY) * 0.46;
+    const maxCenterDist = Math.max(1, Math.hypot((maxX - minX) * 0.5, (maxY - minY) * 0.5));
+
+    const scoreCandidate = (
+      c: (typeof layerCandidates)[number],
+      inViewport: boolean,
+    ): number => {
+      let score = 0;
+      if (preferElev) {
+        score += c.hasElev ? 120 : -80;
+        if (c.elevLevel === 'high' || c.elevLevel === 'air' || c.elevLevel === 'indoor') {
+          score += 18;
+        }
+      }
+      if (c.marker.itemId === 'chest_gold' || c.marker.itemId === 'chest_safe' || c.marker.itemId === 'chest_sky') {
+        score += 16;
+      }
+      if (!this.collectedSet.has(c.marker.id)) {
+        score += 12;
+      }
+      if (opts.excludeMarkerIds?.has(c.marker.id)) {
+        score -= 60;
+      }
+      const dist = Math.hypot(c.pt.x - idealX, c.pt.y - idealY);
+      score -= inViewport ? (dist / maxCenterDist) * 24 : dist * 0.02;
+      return score;
+    };
+
+    // Tier 2: Marker exists inside the current viewport (just hidden by 100% collected / filters / badges-off)
+    const inViewAll = layerCandidates.filter(
+      (c) => c.pt.x >= minX && c.pt.x <= maxX && c.pt.y >= minY && c.pt.y <= maxY,
+    );
+    const inViewQualified = preferElev ? inViewAll.filter((c) => c.hasElev) : inViewAll;
+
+    if (inViewQualified.length > 0) {
+      let best = inViewQualified[0];
+      let bestScore = scoreCandidate(best, true);
+      for (let i = 1; i < inViewQualified.length; i++) {
+        const sc = scoreCandidate(inViewQualified[i], true);
+        if (sc > bestScore) {
+          bestScore = sc;
+          best = inViewQualified[i];
+        }
+      }
+      this.guideShowcaseOverride = {
+        stepId: opts.stepId,
+        markerId: best.marker.id,
+        forceShowElevationBadge: preferElev,
+      };
+      this.renderMarkers();
+      this.markerCanvas.renderNow();
+      return this.markerCanvas.getMarkerSpotlightById(best.marker.id, {
+        avoidLeftPx: opts.avoidLeftPx,
+      });
+    }
+
+    // Tier 3: Viewport panned to empty area (or underground floor has no in-view badged marker) —
+    // temporarily center on the nearest real marker and restore exact user viewport when leaving!
+    const pool = preferElev
+      ? layerCandidates.filter((c) => c.hasElev)
+      : layerCandidates;
+    const effectivePool = pool.length > 0 ? pool : layerCandidates;
+    let best = effectivePool[0];
+    let bestScore = scoreCandidate(best, false);
+    for (let i = 1; i < effectivePool.length; i++) {
+      const sc = scoreCandidate(effectivePool[i], false);
+      if (sc > bestScore) {
+        bestScore = sc;
+        best = effectivePool[i];
+      }
+    }
+
+    if (!this.guideViewportRestore) {
+      this.guideViewportRestore = {
+        center: this.map.getCenter(),
+        zoom: this.map.getZoom(),
+        followLocked: this.followLocked,
+      };
+    }
+    this.followLocked = false;
+
+    this.guideShowcaseOverride = {
+      stepId: opts.stepId,
+      markerId: best.marker.id,
+      forceShowElevationBadge: preferElev,
+    };
+
+    const targetZoom = Math.max(this.map.getZoom(), -0.8);
+    const projMarker = this.map.project(best.latLng, targetZoom);
+    const shiftedCenter = this.map.unproject(
+      L.point(projMarker.x - (opts.avoidLeftPx ?? 0) * 0.5, projMarker.y),
+      targetZoom,
+    );
+    this.map.setView(shiftedCenter, targetZoom, { animate: false });
+    this.renderMarkers();
+    this.markerCanvas.renderNow();
+
+    return this.markerCanvas.getMarkerSpotlightById(best.marker.id, {
+      avoidLeftPx: opts.avoidLeftPx,
+      allowEdge: true,
+    });
+  }
+
+  public clearGuideMarkerShowcase(): void {
+    if (!this.guideShowcaseOverride && !this.guideViewportRestore) return;
+    this.guideShowcaseOverride = null;
+    if (this.guideViewportRestore) {
+      const restore = this.guideViewportRestore;
+      this.guideViewportRestore = null;
+      this.map.setView(restore.center, restore.zoom, { animate: false });
+      this.followLocked = restore.followLocked;
+    }
+    this.renderMarkers();
+    this.markerCanvas.renderNow();
+  }
+
+  public pickVisibleMarkerSpotlight(opts: {
+    preferElevationBadge?: boolean;
+    avoidLeftPx?: number;
+    excludeMarkerIds?: ReadonlySet<string>;
+  } = {}): PickedMarkerSpotlight | null {
+    return this.markerCanvas.pickVisibleMarkerSpotlight(opts);
   }
 }
 

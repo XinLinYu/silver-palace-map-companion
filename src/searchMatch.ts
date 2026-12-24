@@ -177,26 +177,32 @@ export function clusterByRadius<T>(
   radiusPx = STACK_MERGE_RADIUS_PX,
 ): SpatialCluster<T>[] {
   const cellSize = Math.max(radiusPx, 1);
-  const grid = new Map<string, SpatialCluster<T>[]>();
+  const radiusSq = radiusPx * radiusPx;
+  const grid = new Map<number, SpatialCluster<T>[]>();
   const clusters: SpatialCluster<T>[] = [];
 
-  for (const item of entries) {
+  for (let i = 0; i < entries.length; i++) {
+    const item = entries[i];
     const lat = getLat(item);
     const lng = getLng(item);
     const cx = Math.floor(lng / cellSize);
     const cy = Math.floor(lat / cellSize);
 
     let bestCluster: SpatialCluster<T> | null = null;
-    let bestDist = Infinity;
+    let bestDistSq = Infinity;
 
     for (let dy = -1; dy <= 1; dy++) {
+      const rowKey = (cy + dy + 32768) * 65536;
       for (let dx = -1; dx <= 1; dx++) {
-        const cell = grid.get(`${cy + dy}:${cx + dx}`);
+        const cell = grid.get(rowKey + (cx + dx + 32768));
         if (!cell) continue;
-        for (const cl of cell) {
-          const d = Math.hypot(lat - cl.seedLat, lng - cl.seedLng);
-          if (d <= radiusPx && d < bestDist) {
-            bestDist = d;
+        for (let j = 0; j < cell.length; j++) {
+          const cl = cell[j];
+          const dLat = lat - cl.seedLat;
+          const dLng = lng - cl.seedLng;
+          const dSq = dLat * dLat + dLng * dLng;
+          if (dSq <= radiusSq && dSq < bestDistSq) {
+            bestDistSq = dSq;
             bestCluster = cl;
           }
         }
@@ -213,7 +219,7 @@ export function clusterByRadius<T>(
         items: [item],
       };
       clusters.push(cl);
-      const cellKey = `${cy}:${cx}`;
+      const cellKey = (cy + 32768) * 65536 + (cx + 32768);
       const bucket = grid.get(cellKey);
       if (bucket) bucket.push(cl);
       else grid.set(cellKey, [cl]);

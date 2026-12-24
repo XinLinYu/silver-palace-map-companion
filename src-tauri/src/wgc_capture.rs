@@ -224,8 +224,17 @@ mod win_impl {
     }
 
     /// Queries per-monitor Windows HDR state & SDR white level (nits) for the monitor containing `rect`.
-    /// Pure Win32 `QueryDisplayConfig` + `DisplayConfigGetDeviceInfo` (no GPU device needed).
+    /// Pure Win32 `QueryDisplayConfig` + `DisplayConfigGetDeviceInfo` (no GPU device needed),
+    /// cached per-monitor handle for 2s so 8Hz tracking avoids repeated kernel display queries
+    /// while still reacting promptly to Win+Alt+B HDR toggles.
     pub fn detect_monitor_hdr_info(rect: ScreenRect) -> MonitorHdrInfo {
+        struct HdrCacheEntry {
+            hmon_raw: isize,
+            info: MonitorHdrInfo,
+            checked_at: Instant,
+        }
+        static HDR_CACHE: OnceLock<Mutex<Option<HdrCacheEntry>>> = OnceLock::new();
+
         unsafe {
             let win_rc = RECT {
                 left: rect.x,
@@ -237,7 +246,34 @@ mod win_impl {
             if hmon.is_invalid() {
                 return MonitorHdrInfo::default();
             }
+            let hmon_raw = hmon.0 as isize;
+            let cache_mutex = HDR_CACHE.get_or_init(|| Mutex::new(None));
+            if let Ok(guard) = cache_mutex.lock() {
+                if let Some(entry) = guard.as_ref() {
+                    if entry.hmon_raw == hmon_raw
+                        && entry.checked_at.elapsed() < Duration::from_secs(2)
+                    {
+                        return entry.info;
+                    }
+                }
+            }
 
+            let info = detect_monitor_hdr_info_uncached(hmon);
+            if let Ok(mut guard) = cache_mutex.lock() {
+                *guard = Some(HdrCacheEntry {
+                    hmon_raw,
+                    info,
+                    checked_at: Instant::now(),
+                });
+            }
+            info
+        }
+    }
+
+    unsafe fn detect_monitor_hdr_info_uncached(
+        hmon: windows::Win32::Graphics::Gdi::HMONITOR,
+    ) -> MonitorHdrInfo {
+        {
             let mut mi: MONITORINFOEXW = std::mem::zeroed();
             mi.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
             if !GetMonitorInfoW(hmon, &mut mi.monitorInfo as *mut _ as *mut _).as_bool() {

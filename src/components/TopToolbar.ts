@@ -5,9 +5,7 @@ import { renderNativeMedallionHtml } from '../markerVisuals';
 import type {
   ActiveMapView,
   AppConfig,
-  ElevationFilter,
   ElevationLevel,
-  HudRadiusPreset,
   MarkerRecord,
   PackData,
   UpdateStatusPayload,
@@ -21,24 +19,14 @@ export interface TopToolbarCallbacks {
   onSearchChange: (q: string) => void;
   onPickSearchMarker: (marker: MarkerRecord) => void;
   onInstallUpdate: () => void;
+  onFindNearest: () => void;
   onToggleFollowPlayer: () => void;
   onSyncNow: () => void;
   onToggleHideCollected: () => void;
-  onToggleLiveTrack: () => void;
-  onToggleShowTrail: () => void;
-  onChangeTrailWindow: (minutes: number) => void;
-  onToggleShowElevationBadges: () => void;
-  onChangeElevationFilter: (filter: ElevationFilter) => void;
-  onToggleHudEnabled: () => void;
-  onChangeHudRadiusPreset: (preset: HudRadiusPreset) => void;
-  onClearTrail: () => void;
-  onOpenDiagnosticModal: () => void;
-  onToggleAutoSync: () => void;
-  onOpacityChange: (val: number) => void;
   onToggleThemeMode: () => void;
+  onOpenFeatureGuide: () => void;
   onOpenSettings: () => void;
   onCollapseToPill: () => void;
-  onHideToTray: () => void;
   onToggleMaximize: () => void;
   onMinimizeWindow: () => void;
 }
@@ -48,7 +36,6 @@ export interface TopToolbarRenderOpts {
   pack: PackData | null;
   collectedIds: Set<string>;
   elevationOverrides: Record<string, ElevationLevel>;
-  elevationFilter: ElevationFilter;
   activeView: ActiveMapView;
   searchQuery: string;
   searchMatches: MarkerRecord[];
@@ -57,6 +44,7 @@ export interface TopToolbarRenderOpts {
   syncing: boolean;
   followLocked: boolean;
   hasPlayerPose: boolean;
+  hasActiveNav: boolean;
   isMaximized: boolean;
   sidebarCollapsed: boolean;
   updateStatus: UpdateStatusPayload;
@@ -68,7 +56,6 @@ export class TopToolbar {
 
   private dropdownOpen = false;
   private highlightedIdx = 0;
-  private displayPopoverOpen = false;
   private updatePopoverOpen = false;
   private lastOpts: TopToolbarRenderOpts | null = null;
 
@@ -76,19 +63,18 @@ export class TopToolbar {
   private searchInputEl: HTMLInputElement | null = null;
   private searchDropdownEl: HTMLElement | null = null;
   private searchNavEl: HTMLElement | null = null;
-  private displayPopoverEl: HTMLElement | null = null;
   private updateMenuWrapEl: HTMLElement | null = null;
   private updatePopoverEl: HTMLElement | null = null;
   private layerSelect!: CustomSelect;
   private districtSelect!: CustomSelect;
-  private displayCloseTimer: number | null = null;
   private updateCloseTimer: number | null = null;
   private searchCloseTimer: number | null = null;
-  private opacityDebounceTimer: number | null = null;
+  private lastBtnFindNearestKey = '';
   private lastBtnFollowKey = '';
   private lastBtnSyncKey = '';
   private lastBtnHideKey = '';
   private lastBtnThemeKey = '';
+  private lastBtnPillKey = '';
   private lastBtnMaxKey = '';
   private lastBtnUpdateKey = '';
   private lastDropdownRenderKey = '';
@@ -109,18 +95,12 @@ export class TopToolbar {
       if (this.dropdownOpen && !target?.closest('.search-combo')) {
         this.closeSearchDropdown();
       }
-      if (this.displayPopoverOpen && !target?.closest('.display-menu-wrap')) {
-        this.closeDisplayPopover();
-      }
       if (this.updatePopoverOpen && !target?.closest('.update-menu-wrap')) {
         this.closeUpdatePopover();
       }
     });
 
     window.addEventListener('resize', () => {
-      if (this.displayPopoverOpen && this.displayPopoverEl) {
-        this.clampFloatingPopover(this.displayPopoverEl, 680);
-      }
       if (this.updatePopoverOpen && this.updatePopoverEl) {
         this.clampFloatingPopover(this.updatePopoverEl, 380);
       }
@@ -138,10 +118,6 @@ export class TopToolbar {
     }
     if (this.districtSelect?.isOpen()) {
       this.districtSelect.close();
-      dismissed = true;
-    }
-    if (this.displayPopoverOpen) {
-      this.closeDisplayPopover();
       dismissed = true;
     }
     if (this.updatePopoverOpen) {
@@ -193,26 +169,18 @@ export class TopToolbar {
           </button>
           <div class="update-popover" id="updatePopover" hidden></div>
         </div>
+        <button type="button" class="tb-btn" id="btnFindNearest" title="寻找最近收集品"></button>
         <button type="button" class="tb-btn" id="btnFollowPlayer" title="自动居中并跟随人物位置"></button>
         <button type="button" class="tb-btn" id="btnSyncNow" title="对齐游戏内已打开的大地图"></button>
         <button type="button" class="tb-btn" id="btnHideCollected" title="显示或隐藏已收集点位"></button>
-        <div class="display-menu-wrap">
-          <button type="button" class="tb-btn" id="btnDisplayMenu" title="调整轨迹、高度与透明度">
-            ${iconHtml('sliders', 15)}
-            <span>轨迹与显示</span>
-          </button>
-          <div class="display-popover" id="displayPopover" hidden></div>
-        </div>
         <button type="button" class="tb-btn icon-only" id="btnThemeMode" title="切换暗色 / 亮色模式"></button>
-        <button type="button" class="tb-btn" id="btnSettings" title="更新、外观、数据与快捷键">
+        <button type="button" class="tb-btn icon-only" id="btnFeatureGuide" title="新功能引导">${iconHtml('helpCircle', 15)}</button>
+        <button type="button" class="tb-btn" id="btnSettings" title="小地图、HUD、显示轨迹、定位与数据设置">
           ${iconHtml('settings', 15)}
           <span>设置</span>
         </button>
         <span class="tb-divider"></span>
-        <button type="button" class="tb-btn gold-soft" id="btnPill" title="收起为罗盘小浮球">
-          ${iconHtml('minimize2', 15)}
-          <span>浮球</span>
-        </button>
+        <button type="button" class="tb-btn gold-soft" id="btnPill" title="收起窗口"></button>
       </div>
       <div class="win-controls" id="winControls">
         <button type="button" class="win-btn" id="btnWinMin" title="最小化">${iconHtml('minus', 15)}</button>
@@ -225,7 +193,6 @@ export class TopToolbar {
     this.searchInputEl = this.el.querySelector('#tbSearchInput');
     this.searchDropdownEl = this.el.querySelector('#searchDropdown');
     this.searchNavEl = this.el.querySelector('#searchNavGroup');
-    this.displayPopoverEl = this.el.querySelector('#displayPopover');
     this.updateMenuWrapEl = this.el.querySelector('#updateMenuWrap');
     this.updatePopoverEl = this.el.querySelector('#updatePopover');
 
@@ -235,7 +202,7 @@ export class TopToolbar {
       const target = e.target as HTMLElement;
       if (
         target.closest(
-          'button, input, select, .sp-select, .search-combo, .display-menu-wrap, .update-menu-wrap, .win-controls',
+          'button, input, select, .sp-select, .search-combo, .update-menu-wrap, .win-controls',
         )
       ) {
         return;
@@ -261,7 +228,6 @@ export class TopToolbar {
       maxMenuHeight: 420,
       onBeforeOpen: () => {
         this.closeSelectMenus(this.layerSelect);
-        if (this.displayPopoverOpen) this.closeDisplayPopover();
         if (this.updatePopoverOpen) this.closeUpdatePopover();
         if (this.dropdownOpen) this.closeSearchDropdown();
       },
@@ -287,7 +253,6 @@ export class TopToolbar {
       maxMenuHeight: 440,
       onBeforeOpen: () => {
         this.closeSelectMenus(this.districtSelect);
-        if (this.displayPopoverOpen) this.closeDisplayPopover();
         if (this.updatePopoverOpen) this.closeUpdatePopover();
         if (this.dropdownOpen) this.closeSearchDropdown();
       },
@@ -396,6 +361,9 @@ export class TopToolbar {
         this.openUpdatePopover();
       }
     });
+    this.el.querySelector('#btnFindNearest')?.addEventListener('click', () => {
+      this.callbacks.onFindNearest();
+    });
     this.el.querySelector('#btnFollowPlayer')?.addEventListener('click', () => {
       this.callbacks.onToggleFollowPlayer();
     });
@@ -405,15 +373,11 @@ export class TopToolbar {
     this.el.querySelector('#btnHideCollected')?.addEventListener('click', () => {
       this.callbacks.onToggleHideCollected();
     });
-    this.el.querySelector('#btnDisplayMenu')?.addEventListener('click', () => {
-      if (this.displayPopoverOpen) {
-        this.closeDisplayPopover();
-      } else {
-        this.openDisplayPopover();
-      }
-    });
     this.el.querySelector('#btnThemeMode')?.addEventListener('click', () => {
       this.callbacks.onToggleThemeMode();
+    });
+    this.el.querySelector('#btnFeatureGuide')?.addEventListener('click', () => {
+      this.callbacks.onOpenFeatureGuide();
     });
     this.el.querySelector('#btnSettings')?.addEventListener('click', () => {
       this.callbacks.onOpenSettings();
@@ -434,35 +398,9 @@ export class TopToolbar {
     });
   }
 
-  private openDisplayPopover(): void {
-    if (!this.displayPopoverEl) return;
-    this.closeSelectMenus();
-    if (this.updatePopoverOpen) this.closeUpdatePopover();
-    if (this.dropdownOpen) this.closeSearchDropdown();
-    if (this.displayCloseTimer !== null) {
-      window.clearTimeout(this.displayCloseTimer);
-      this.displayCloseTimer = null;
-    }
-    this.displayPopoverOpen = true;
-    this.el.querySelector('#btnDisplayMenu')?.classList.add('active');
-    if (this.lastOpts) {
-      this.renderDisplayPopover(
-        this.lastOpts.config,
-        this.lastOpts.elevationFilter,
-        this.lastOpts.activeView.kind === 'indoor',
-      );
-    }
-    this.displayPopoverEl.classList.remove('is-closing', 'is-open');
-    this.displayPopoverEl.hidden = false;
-    void this.displayPopoverEl.offsetWidth;
-    this.displayPopoverEl.classList.add('is-open');
-    this.clampFloatingPopover(this.displayPopoverEl, 680);
-  }
-
   private openUpdatePopover(): void {
     if (!this.updatePopoverEl || !this.lastOpts) return;
     this.closeSelectMenus();
-    if (this.displayPopoverOpen) this.closeDisplayPopover();
     if (this.dropdownOpen) this.closeSearchDropdown();
     if (this.updateCloseTimer !== null) {
       window.clearTimeout(this.updateCloseTimer);
@@ -519,7 +457,7 @@ export class TopToolbar {
       </div>
       <div class="upd-pop-notes">${notesLines}</div>
       <div class="upd-pop-foot">
-        <span class="upd-pop-hint">自动保留地图缓存与收集进度</span>
+        <span class="upd-pop-hint">保留进度 · 下次打开自动更新</span>
         <button type="button" class="tb-btn primary" id="btnPopoverInstallUpdate">立即重启更新</button>
       </div>
     `;
@@ -529,30 +467,6 @@ export class TopToolbar {
         this.closeUpdatePopover(true);
         this.callbacks.onInstallUpdate();
       });
-  }
-
-  private closeDisplayPopover(immediate = false): void {
-    this.displayPopoverOpen = false;
-    const hasElevFilter = Boolean(this.lastOpts && this.lastOpts.elevationFilter !== 'all');
-    this.el.querySelector('#btnDisplayMenu')?.classList.toggle('active', hasElevFilter);
-    const pop = this.displayPopoverEl;
-    if (!pop || pop.hidden) return;
-    if (this.displayCloseTimer !== null) {
-      window.clearTimeout(this.displayCloseTimer);
-      this.displayCloseTimer = null;
-    }
-    if (immediate) {
-      pop.classList.remove('is-open', 'is-closing');
-      pop.hidden = true;
-      return;
-    }
-    pop.classList.remove('is-open');
-    pop.classList.add('is-closing');
-    this.displayCloseTimer = window.setTimeout(() => {
-      pop.classList.remove('is-closing');
-      pop.hidden = true;
-      this.displayCloseTimer = null;
-    }, 160);
   }
 
   private closeSearchDropdown(immediate = false): void {
@@ -748,6 +662,17 @@ export class TopToolbar {
       }
     }
 
+    const btnFind = this.el.querySelector('#btnFindNearest') as HTMLButtonElement | null;
+    if (btnFind) {
+      const findKey = `${opts.hasActiveNav ? 1 : 0}:${config.hotkeyFindNearest}`;
+      if (findKey !== this.lastBtnFindNearestKey) {
+        this.lastBtnFindNearestKey = findKey;
+        btnFind.className = `tb-btn ${opts.hasActiveNav ? 'active' : ''}`;
+        btnFind.title = `寻找最近收集品（${config.hotkeyFindNearest}）`;
+        btnFind.innerHTML = `${iconHtml('navigation', 14)}<span class="tb-label-full">寻找最近收集品</span><span class="tb-label-compact">最近收集</span>`;
+      }
+    }
+
     const btnFollow = this.el.querySelector('#btnFollowPlayer') as HTMLButtonElement | null;
     if (btnFollow) {
       const activeFollow = config.liveTrackPlayer && followLocked;
@@ -791,20 +716,6 @@ export class TopToolbar {
       }
     }
 
-    const isUnderground = activeView.kind === 'indoor';
-    const btnDisplay = this.el.querySelector('#btnDisplayMenu') as HTMLButtonElement | null;
-    if (btnDisplay) {
-      const hasElevFilter = opts.elevationFilter !== 'all';
-      btnDisplay.classList.toggle('active', this.displayPopoverOpen || hasElevFilter);
-      const span = btnDisplay.querySelector('span');
-      const nextText = hasElevFilter
-        ? formatElevationFilterBtnLabel(opts.elevationFilter, isUnderground)
-        : '轨迹与显示';
-      if (span && span.textContent !== nextText) {
-        span.textContent = nextText;
-      }
-    }
-
     const btnTheme = this.el.querySelector('#btnThemeMode') as HTMLButtonElement | null;
     if (btnTheme) {
       const themeKey = config.themeMode === 'light' ? 'light' : 'dark';
@@ -812,6 +723,21 @@ export class TopToolbar {
         this.lastBtnThemeKey = themeKey;
         btnTheme.title = themeKey === 'light' ? '切换暗色模式' : '切换亮色模式';
         btnTheme.innerHTML = iconHtml(themeKey === 'light' ? 'moon' : 'sun', 15);
+      }
+    }
+
+    const btnPill = this.el.querySelector('#btnPill') as HTMLButtonElement | null;
+    if (btnPill) {
+      const isRadar = config.collapseMode === 'radar';
+      const pillKey = `${isRadar ? 'radar' : 'pill'}:${config.hotkeyToggle}`;
+      if (pillKey !== this.lastBtnPillKey) {
+        this.lastBtnPillKey = pillKey;
+        btnPill.title = isRadar
+          ? `收起为悬浮小地图（${config.hotkeyToggle}）`
+          : `收起为罗盘小浮球（${config.hotkeyToggle}）`;
+        btnPill.innerHTML = isRadar
+          ? `${iconHtml('map', 15)}<span>小地图</span>`
+          : `${iconHtml('minimize2', 15)}<span>浮球</span>`;
       }
     }
 
@@ -823,14 +749,6 @@ export class TopToolbar {
         this.lastBtnMaxKey = maxKey;
         btnMax.title = isMaximized ? '向下还原（窗口化）' : '最大化';
         btnMax.innerHTML = isMaximized ? windowRestoreSvg(14) : iconHtml('square', 13);
-      }
-    }
-
-    if (this.displayPopoverOpen) {
-      const activeEl = document.activeElement;
-      const draggingSlider = activeEl instanceof HTMLInputElement && activeEl.id === 'rngOpacity';
-      if (!draggingSlider) {
-        this.renderDisplayPopover(config, opts.elevationFilter, isUnderground);
       }
     }
   }
@@ -970,187 +888,6 @@ export class TopToolbar {
     `;
 
     this.clampFloatingPopover(this.searchDropdownEl, 390);
-  }
-
-  private renderDisplayPopover(
-    config: AppConfig,
-    elevationFilter: ElevationFilter,
-    isUnderground: boolean,
-  ): void {
-    if (!this.displayPopoverEl) return;
-    const windows = [5, 8, 10, 15];
-    const hudRadii: Array<{ id: HudRadiusPreset; label: string }> = [
-      { id: 'near', label: '近' },
-      { id: 'medium', label: '中' },
-      { id: 'far', label: '远' },
-    ];
-    const elevFilters: Array<{ id: ElevationFilter; label: string }> = [
-      { id: 'all', label: '全部高度' },
-      { id: 'elevated', label: isUnderground ? '上层/悬吊' : '高处/空中' },
-      { id: 'indoor', label: isUnderground ? '独立密室' : '建筑室内' },
-      { id: 'ground', label: '本层平地' },
-      { id: 'low', label: isUnderground ? '下层水渠' : '低处下沉' },
-      { id: 'unknown', label: '高度存疑?' },
-    ];
-    this.displayPopoverEl.innerHTML = `
-      <div class="dp-title">轨迹与显示</div>
-      <label class="dp-toggle-row">
-        <span>高度角标</span>
-        <input type="checkbox" class="sp-switch" id="chkShowElevBadges" ${config.showElevationBadges ? 'checked' : ''} />
-      </label>
-      <div class="dp-block">
-        <div class="dp-label">高度筛选</div>
-        <div class="dp-seg-grid-3">
-          ${elevFilters
-            .map(
-              (f) =>
-                `<button type="button" class="dp-seg-btn ${elevationFilter === f.id ? 'active' : ''}" data-elev-filter="${f.id}">${f.label}</button>`,
-            )
-            .join('')}
-        </div>
-      </div>
-      <label class="dp-toggle-row">
-        <span>靠近自动感应 HUD</span>
-        <input type="checkbox" class="sp-switch" id="chkHudEnabled" ${config.hudEnabled ? 'checked' : ''} />
-      </label>
-      <div class="dp-block">
-        <div class="dp-label">HUD 感应距离</div>
-        <div class="dp-seg-row">
-          ${hudRadii
-            .map(
-              (r) =>
-                `<button type="button" class="dp-seg-btn ${config.hudRadiusPreset === r.id ? 'active' : ''}" data-hud-radius="${r.id}">${r.label}</button>`,
-            )
-            .join('')}
-        </div>
-      </div>
-      <label class="dp-toggle-row">
-        <span>后台自动定位</span>
-        <input type="checkbox" class="sp-switch" id="chkLiveTrack" ${config.liveTrackPlayer ? 'checked' : ''} />
-      </label>
-      <label class="dp-toggle-row">
-        <span>显示走过轨迹</span>
-        <input type="checkbox" class="sp-switch" id="chkShowTrail" ${config.showPlayerTrail ? 'checked' : ''} />
-      </label>
-      <div class="dp-block">
-        <div class="dp-label">轨迹保留时长</div>
-        <div class="dp-seg-row">
-          ${windows
-            .map(
-              (m) =>
-                `<button type="button" class="dp-seg-btn ${config.trailWindowMinutes === m ? 'active' : ''}" data-trail-min="${m}">${m} 分钟</button>`,
-            )
-            .join('')}
-        </div>
-      </div>
-      <label class="dp-toggle-row">
-        <span>呼出时识别大地图</span>
-        <input type="checkbox" class="sp-switch" id="chkAutoSyncM" ${config.autoSyncViewport ? 'checked' : ''} />
-      </label>
-      <div class="dp-block">
-        <div class="dp-label-row">
-          <span>窗口不透明度</span>
-          <span id="dpOpacityPct">${Math.round(config.windowOpacity * 100)}%</span>
-        </div>
-        <input type="range" class="dp-range" id="rngOpacity" min="35" max="100" value="${Math.round(config.windowOpacity * 100)}" />
-      </div>
-      <div class="dp-actions">
-        <button type="button" class="tb-btn" id="btnOpenDiagnosticFromMenu">${iconHtml('activity', 14)}<span>定位诊断与校准</span></button>
-        <button type="button" class="tb-btn" id="btnClearTrail">${iconHtml('trash2', 14)}<span>清空轨迹</span></button>
-        <button type="button" class="tb-btn" id="btnHideTray">${iconHtml('eyeOff', 14)}<span>藏至托盘</span></button>
-      </div>
-    `;
-
-    this.displayPopoverEl.querySelector('#chkShowElevBadges')?.addEventListener('change', () => {
-      this.callbacks.onToggleShowElevationBadges();
-    });
-    this.displayPopoverEl.querySelectorAll<HTMLButtonElement>('[data-elev-filter]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const f = btn.dataset.elevFilter as ElevationFilter | undefined;
-        if (f) {
-          this.callbacks.onChangeElevationFilter(f);
-        }
-      });
-    });
-    this.displayPopoverEl.querySelector('#chkHudEnabled')?.addEventListener('change', () => {
-      this.callbacks.onToggleHudEnabled();
-    });
-    this.displayPopoverEl.querySelectorAll<HTMLButtonElement>('[data-hud-radius]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const preset = btn.dataset.hudRadius as HudRadiusPreset | undefined;
-        if (preset) {
-          this.callbacks.onChangeHudRadiusPreset(preset);
-        }
-      });
-    });
-    this.displayPopoverEl.querySelector('#chkLiveTrack')?.addEventListener('change', () => {
-      this.callbacks.onToggleLiveTrack();
-    });
-    this.displayPopoverEl.querySelector('#chkShowTrail')?.addEventListener('change', () => {
-      this.callbacks.onToggleShowTrail();
-    });
-    this.displayPopoverEl.querySelector('#chkAutoSyncM')?.addEventListener('change', () => {
-      this.callbacks.onToggleAutoSync();
-    });
-    this.displayPopoverEl.querySelectorAll<HTMLButtonElement>('[data-trail-min]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const mins = Number(btn.dataset.trailMin);
-        if (Number.isFinite(mins)) {
-          this.callbacks.onChangeTrailWindow(mins);
-        }
-      });
-    });
-    const rng = this.displayPopoverEl.querySelector('#rngOpacity') as HTMLInputElement | null;
-    const pctEl = this.displayPopoverEl.querySelector('#dpOpacityPct');
-    const emitOpacity = (pct: number) => {
-      this.callbacks.onOpacityChange(pct / 100);
-    };
-    rng?.addEventListener('input', () => {
-      const pct = Number(rng.value);
-      if (pctEl) pctEl.textContent = `${pct}%`;
-      if (this.opacityDebounceTimer !== null) {
-        window.clearTimeout(this.opacityDebounceTimer);
-      }
-      this.opacityDebounceTimer = window.setTimeout(() => {
-        this.opacityDebounceTimer = null;
-        emitOpacity(pct);
-      }, 45);
-    });
-    rng?.addEventListener('change', () => {
-      if (this.opacityDebounceTimer !== null) {
-        window.clearTimeout(this.opacityDebounceTimer);
-        this.opacityDebounceTimer = null;
-      }
-      emitOpacity(Number(rng.value));
-    });
-    this.displayPopoverEl.querySelector('#btnOpenDiagnosticFromMenu')?.addEventListener('click', () => {
-      this.closeDisplayPopover(true);
-      this.callbacks.onOpenDiagnosticModal();
-    });
-    this.displayPopoverEl.querySelector('#btnClearTrail')?.addEventListener('click', () => {
-      this.callbacks.onClearTrail();
-    });
-    this.displayPopoverEl.querySelector('#btnHideTray')?.addEventListener('click', () => {
-      this.closeDisplayPopover(true);
-      this.callbacks.onHideToTray();
-    });
-  }
-}
-
-function formatElevationFilterBtnLabel(filter: ElevationFilter, isUnderground: boolean): string {
-  switch (filter) {
-    case 'elevated':
-      return isUnderground ? '仅看上层' : '仅看高处';
-    case 'indoor':
-      return isUnderground ? '仅看密室' : '仅看室内';
-    case 'ground':
-      return '仅看平层';
-    case 'low':
-      return isUnderground ? '仅看下层' : '仅看低处';
-    case 'unknown':
-      return '仅看存疑';
-    default:
-      return '轨迹与显示';
   }
 }
 

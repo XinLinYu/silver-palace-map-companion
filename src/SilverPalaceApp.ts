@@ -1,18 +1,27 @@
 import 'leaflet/dist/leaflet.css';
+import './styles.css';
 
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
-import { LogicalSize } from '@tauri-apps/api/dpi';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { DataSetupModal } from './components/DataSetupModal';
 import { DetailPopover } from './components/DetailPopover';
-import { DiagnosticCalibrationModal } from './components/DiagnosticCalibrationModal';
+import type { DiagnosticCalibrationModal } from './components/DiagnosticCalibrationModal';
+import {
+  CALIBRATION_ENTRY_GUIDE_STEPS,
+  CALIBRATION_GUIDE_STEPS,
+  FEATURE_GUIDE_STEPS,
+  FeatureGuide,
+  getUnseenCalibrationEntryGuideSteps,
+  getUnseenCalibrationGuideSteps,
+  getUnseenGuideSteps,
+  type FeatureGuideStep,
+  type SpotlightTargetRect,
+} from './components/FeatureGuide';
 import { SidebarFilter, type FilterPreset } from './components/SidebarFilter';
 import { TopToolbar } from './components/TopToolbar';
 import {
   ELEVATION_SHORT_LABELS,
-  getBuiltinElevationCount,
-  isValidElevationLevel,
   resolveMarkerElevation,
 } from './elevation';
 import { iconHtml } from './icons';
@@ -20,7 +29,6 @@ import { MapCanvas } from './MapCanvas';
 import {
   DEFAULT_HIDDEN_REFRESHABLE_ITEMS,
   getVisualSpec,
-  packAssetUrl,
   setPackAssetRevision,
 } from './markerVisuals';
 import {
@@ -35,18 +43,16 @@ import type {
   AppConfig,
   CaptureBackendMode,
   ConfigPatch,
-  DiagnosticPreviewPayload,
   DownloadProgress,
   ElevationFilter,
   ElevationLevel,
   ExpandPreparePayload,
-  HotkeyProbeResult,
   ImportSummary,
   MarkerRecord,
+  NavigationStatePayload,
   PackData,
   PackUpdatedPayload,
   PackUpdateStatusPayload,
-  PillWindowMetrics,
   PlayerPosePayload,
   ProgressSummary,
   ThemeChangedPayload,
@@ -70,9 +76,10 @@ type ResizeDirection =
 
 export class SilverPalaceApp {
   private config: AppConfig = {
-    configVersion: 2,
+    configVersion: 3,
     hotkeyToggle: 'Alt+M',
     hotkeySync: 'Alt+S',
+    hotkeyFindNearest: 'Alt+N',
     autoSyncViewport: true,
     liveTrackPlayer: true,
     followPlayerCenter: true,
@@ -87,32 +94,51 @@ export class SilverPalaceApp {
     hiddenItemIds: [...DEFAULT_HIDDEN_REFRESHABLE_ITEMS],
     expandedBounds: null,
     pillPosition: null,
+    collapseMode: 'radar',
+    radarBounds: null,
+    radarRotateWithHeading: false,
+    radarZoom: 1.0,
+    radarOpacity: 0.92,
     themeMode: 'dark',
     accentPreset: 'cobalt',
     hudEnabled: true,
     hudAlwaysShowDualScreen: false,
     hudRadiusPreset: 'medium',
+    hudRadiusFrac: 0.36,
     hudMaxItems: 5,
+    hudDeferredMode: 'hide',
+    navAutoNext: true,
     hudHotkeyEnabled: true,
     hudHotkeyModifier: 'Alt',
     hudBounds: null,
     elevationFilter: 'all',
     captureBackend: 'auto',
     minimapRoiProfiles: {},
+    minimapCalibrationCompleted: false,
+    seenGuideIds: [],
   };
   private progress: ProgressSummary = {
     collectedIds: [],
     notes: {},
     elevationOverrides: {},
+    deferred: {},
     history: [],
   };
   private collectedSet = new Set<string>();
   private hiddenItemSet = new Set<string>(DEFAULT_HIDDEN_REFRESHABLE_ITEMS);
   private elevationFilter: ElevationFilter = 'all';
+  private onlyDeferred = false;
+  private navigationState: NavigationStatePayload = createEmptyNavigationState();
   private pack: PackData | null = null;
+  private markerById = new Map<string, MarkerRecord>();
+  private itemLabelById = new Map<string, string>();
   private activeView: ActiveMapView = { kind: 'surface' };
   private selectedMarker: MarkerRecord | null = null;
   private selectedSiblings: MarkerRecord[] = [];
+  private lastFloorBarKey = '';
+  private lastActiveNavBarKey = '';
+  private startupOnboardingAttempted = false;
+  private localSeenGuideIds = new Set<string>();
   private searchQuery = '';
   private searchIndex: MarkerSearchIndexEntry[] = [];
   private searchMatches: MarkerRecord[] = [];
@@ -133,7 +159,7 @@ export class SilverPalaceApp {
   private dismissedUnavailableEpisode = -1;
   private updateStatus: UpdateStatusPayload = {
     state: 'idle',
-    currentVersion: '1.2.0',
+    currentVersion: '1.3.0',
     latestVersion: null,
     notes: null,
     pubDate: null,
@@ -175,6 +201,16 @@ export class SilverPalaceApp {
   private fabEnterTimer: number | null = null;
   private lightboxCloseTimer: number | null = null;
   private visionPollTimer: number | null = null;
+  private guideAutoTimer: number | null = null;
+  private guideChainTimer: number | null = null;
+  private activeGuideKind: 'feature' | 'calibration' | 'calibration_entry' | null = null;
+  private featureGuideTriggeredAuto = false;
+  private calibrationOnboardingPending = false;
+  private calibrationSavedInCurrentOpen = false;
+  private guideRestoreState: {
+    sidebarCollapsed: boolean;
+    sidebarTab: 'legend' | 'districts';
+  } | null = null;
 
   private appShell!: HTMLElement;
   private mapStageEl!: HTMLElement;
@@ -183,6 +219,7 @@ export class SilverPalaceApp {
   private modalToastBannerEl!: HTMLElement;
   private poseUnavailableToastEl!: HTMLElement;
   private floorBarEl!: HTMLElement;
+  private activeNavBarEl!: HTMLElement;
   private recenterFabEl!: HTMLButtonElement;
   private undoToastEl!: HTMLElement;
   private boxBarEl!: HTMLElement;
@@ -193,7 +230,9 @@ export class SilverPalaceApp {
   private sidebar!: SidebarFilter;
   private detailPopover!: DetailPopover;
   private setupModal!: DataSetupModal;
-  private diagnosticModal!: DiagnosticCalibrationModal;
+  private diagnosticModalHostEl!: HTMLElement;
+  private diagnosticModal: DiagnosticCalibrationModal | null = null;
+  private featureGuide!: FeatureGuide;
 
   public async mount(): Promise<void> {
     const root = document.getElementById('app');
@@ -217,6 +256,7 @@ export class SilverPalaceApp {
             <div class="map-dim-scrim" id="mapDimScrim"></div>
             <div class="top-hud-stack" id="topHudStack">
               <div class="floor-bar" id="floorBar" hidden></div>
+              <div class="active-nav-bar" id="activeNavBar" hidden></div>
               <div class="pose-unavailable-toast" id="poseUnavailableToast" hidden></div>
               <div class="map-status-banner" id="statusBanner"></div>
             </div>
@@ -233,6 +273,7 @@ export class SilverPalaceApp {
         </div>
         <div id="setupModalHost" hidden></div>
         <div id="diagnosticModalHost" hidden></div>
+        <div id="featureGuideHost" hidden></div>
         <div class="modal-toast-banner" id="modalToastBanner"></div>
       </div>
       <div class="lightbox" id="lightbox" hidden></div>
@@ -245,6 +286,7 @@ export class SilverPalaceApp {
     this.modalToastBannerEl = root.querySelector('#modalToastBanner')!;
     this.poseUnavailableToastEl = root.querySelector('#poseUnavailableToast')!;
     this.floorBarEl = root.querySelector('#floorBar')!;
+    this.activeNavBarEl = root.querySelector('#activeNavBar')!;
     this.recenterFabEl = root.querySelector('#btnRecenterFab')!;
     this.undoToastEl = root.querySelector('#undoToast')!;
     this.boxBarEl = root.querySelector('#boxSelectBar')!;
@@ -279,10 +321,13 @@ export class SilverPalaceApp {
     });
 
     window.addEventListener('keydown', (e) => {
-      if (e.key !== 'Escape') return;
       if (this.setupModal?.isRecordingHotkey()) {
         return;
       }
+      if (this.featureGuide?.handleKeydown(e)) {
+        return;
+      }
+      if (e.key !== 'Escape') return;
       if (!this.lightboxEl.hidden) {
         e.preventDefault();
         this.closeLightbox();
@@ -290,7 +335,7 @@ export class SilverPalaceApp {
       }
       if (this.diagnosticModal?.isVisible()) {
         e.preventDefault();
-        this.diagnosticModal.close();
+        this.handleDiagnosticModalClose();
         return;
       }
       if (this.modalVisible && this.pack && !this.downloading) {
@@ -336,6 +381,9 @@ export class SilverPalaceApp {
       },
       onQuickToggleCollected: (marker) => {
         void this.toggleSingleMarkerCollected(marker, true);
+      },
+      onQuickToggleDeferred: (marker) => {
+        void this.toggleSingleMarkerDeferred(marker);
       },
       onViewChange: (view) => {
         this.activeView = view;
@@ -395,6 +443,9 @@ export class SilverPalaceApp {
       onInstallUpdate: () => {
         void this.installStagedAppUpdate();
       },
+      onFindNearest: () => {
+        void this.findNearestCollectible();
+      },
       onToggleFollowPlayer: () => {
         if (!this.config.liveTrackPlayer) {
           void this.patchConfig({ liveTrackPlayer: true, followPlayerCenter: true });
@@ -428,70 +479,13 @@ export class SilverPalaceApp {
       onToggleHideCollected: () => {
         void this.patchConfig({ hideCollected: !this.config.hideCollected });
       },
-      onToggleLiveTrack: () => {
-        const next = !this.config.liveTrackPlayer;
-        void this.patchConfig({ liveTrackPlayer: next });
-        this.showStatusBanner(next ? '已开启后台人物定位与轨迹' : '已暂停后台人物定位');
-      },
-      onToggleShowTrail: () => {
-        const next = !this.config.showPlayerTrail;
-        void this.patchConfig({ showPlayerTrail: next });
-        this.mapCanvas.setTrailDisplayOptions(next, this.config.trailWindowMinutes);
-      },
-      onChangeTrailWindow: (minutes) => {
-        void this.patchConfig({ trailWindowMinutes: minutes });
-        this.mapCanvas.setTrailDisplayOptions(this.config.showPlayerTrail, minutes);
-        this.showStatusBanner(`轨迹保留时长已设为最近 ${minutes} 分钟`);
-      },
-      onToggleShowElevationBadges: () => {
-        const next = !this.config.showElevationBadges;
-        void this.patchConfig({ showElevationBadges: next });
-        this.showStatusBanner(next ? '已开启收集物纵轴高度角标' : '已关闭收集物纵轴高度角标');
-      },
-      onChangeElevationFilter: (filter) => {
-        this.elevationFilter = filter;
-        this.renderToolbar();
-        this.syncMapState();
-        void this.patchConfig({ elevationFilter: filter }, false);
-        const isUnderground = this.activeView.kind === 'indoor';
-        const names: Record<ElevationFilter, string> = {
-          all: '全部高度',
-          elevated: isUnderground ? '上层 / 悬吊' : '高处 / 空中',
-          indoor: isUnderground ? '独立密室' : '建筑室内',
-          ground: '本层平地',
-          low: isUnderground ? '下层水渠' : '低处下沉',
-          unknown: '高度存疑 (?)',
-        };
-        this.showStatusBanner(`纵轴高度筛选：${names[filter]}`);
-      },
-      onToggleHudEnabled: () => {
-        const next = !this.config.hudEnabled;
-        void this.patchConfig({ hudEnabled: next });
-        this.showStatusBanner(next ? '已开启靠近自动感应 HUD' : '已关闭靠近自动感应 HUD');
-      },
-      onChangeHudRadiusPreset: (preset) => {
-        void this.patchConfig({ hudRadiusPreset: preset });
-        const labels = { near: '近距离', medium: '中距离', far: '远距离' };
-        this.showStatusBanner(`HUD 感应范围已设为：${labels[preset]}`);
-      },
-      onClearTrail: () => {
-        void this.clearPlayerTrail();
-      },
-      onOpenDiagnosticModal: () => {
-        this.openDiagnosticModal();
-      },
-      onToggleAutoSync: () => {
-        void this.patchConfig({ autoSyncViewport: !this.config.autoSyncViewport });
-      },
-      onOpacityChange: (val) => {
-        this.config.windowOpacity = val;
-        document.documentElement.style.setProperty('--app-opacity', String(val));
-        void this.patchConfig({ windowOpacity: val }, false);
-      },
       onToggleThemeMode: () => {
         const nextMode: ThemeMode = this.config.themeMode === 'dark' ? 'light' : 'dark';
         this.applyTheme(nextMode, this.config.accentPreset);
         void this.patchConfig({ themeMode: nextMode });
+      },
+      onOpenFeatureGuide: () => {
+        this.openFeatureGuide(true);
       },
       onOpenSettings: () => {
         this.modalVisible = true;
@@ -501,9 +495,6 @@ export class SilverPalaceApp {
       },
       onCollapseToPill: () => {
         void invoke<boolean>('set_mini_pill_mode', { collapsed: true, syncOnExpand: false });
-      },
-      onHideToTray: () => {
-        void invoke('hide_to_tray');
       },
       onToggleMaximize: () => {
         void invoke<boolean>('animate_toggle_maximize').then((isMax) => {
@@ -546,6 +537,13 @@ export class SilverPalaceApp {
           'batch_region',
         );
       },
+      onSelectDeferredMarker: (marker) => {
+        this.mapCanvas.flyToMarker(marker);
+        this.showStatusBanner(`已定位稍后再拿：${marker.name}（${marker.resolvedRegion}）`);
+      },
+      onClearDeferredMarker: (markerId) => {
+        void this.setMarkerDeferred(markerId, false, '');
+      },
     });
 
     this.detailPopover = new DetailPopover(root.querySelector('#detailPopover')!, {
@@ -559,6 +557,15 @@ export class SilverPalaceApp {
       },
       onToggleCollected: (marker) => {
         void this.toggleSingleMarkerCollected(marker, true);
+      },
+      onPinNavigation: (marker) => {
+        void this.pinNavigationTarget(marker);
+      },
+      onClearNavigation: () => {
+        void this.clearNavigationTarget();
+      },
+      onSetDeferred: (markerId, deferred, reason) => {
+        void this.setMarkerDeferred(markerId, deferred, reason);
       },
       onSaveNote: (markerId, note) => {
         void this.saveCustomNote(markerId, note);
@@ -578,6 +585,14 @@ export class SilverPalaceApp {
       onClose: () => {
         this.modalVisible = false;
         this.renderModal();
+        if (!this.startupOnboardingAttempted && this.pack && !this.selftestMode) {
+          this.scheduleAutoFeatureGuide();
+        }
+      },
+      onOpenFeatureGuide: () => {
+        this.modalVisible = false;
+        this.renderModal();
+        this.openFeatureGuide(true);
       },
       onDownloadOnlinePack: async () => {
         await this.downloadOnlinePack();
@@ -608,11 +623,11 @@ export class SilverPalaceApp {
       onOpenDiagnosticModal: () => {
         this.openDiagnosticModal();
       },
-      onSaveHotkeys: async (hotkeyToggle, hotkeySync, alwaysOnTop) => {
+      onSaveHotkeys: async (hotkeyToggle, hotkeySync, hotkeyFindNearest, alwaysOnTop) => {
         try {
-          await this.patchConfig({ hotkeyToggle, hotkeySync, alwaysOnTop });
+          await this.patchConfig({ hotkeyToggle, hotkeySync, hotkeyFindNearest, alwaysOnTop });
           this.hotkeyWarning = null;
-          this.showStatusBanner(`快捷键已更新：${hotkeyToggle} / ${hotkeySync}`);
+          this.showStatusBanner(`快捷键已更新：${hotkeyToggle} / ${hotkeySync} / ${hotkeyFindNearest}`);
           this.renderModal();
         } catch (err) {
           this.renderModal();
@@ -623,14 +638,63 @@ export class SilverPalaceApp {
         void this.patchConfig({ alwaysOnTop });
         this.showStatusBanner(alwaysOnTop ? '已开启置顶于游戏上方' : '已关闭窗口置顶');
       },
+      onChangeCollapseMode: (collapseMode) => {
+        void this.patchConfig({ collapseMode });
+        this.showStatusBanner(
+          collapseMode === 'radar'
+            ? '收起主地图后将默认显示「悬浮小地图」'
+            : '收起主地图后将切换为「小浮球」',
+        );
+      },
+      onToggleRadarRotate: (radarRotateWithHeading) => {
+        void this.patchConfig({ radarRotateWithHeading });
+        this.showStatusBanner(
+          radarRotateWithHeading ? '悬浮小地图已设为随视角旋转（带指北针）' : '悬浮小地图已设为固定朝北',
+        );
+      },
+      onChangeRadarOpacity: (radarOpacity) => {
+        this.config.radarOpacity = radarOpacity;
+        void this.patchConfig({ radarOpacity }, false);
+      },
+      onResetRadarGeometry: async () => {
+        try {
+          await invoke('radar_reset_geometry');
+          this.config.radarBounds = null;
+          this.showStatusBanner('已恢复悬浮小地图默认位置与尺寸');
+        } catch (err) {
+          this.showStatusBanner(`重置小地图失败：${String(err)}`);
+        }
+      },
+      onToggleHudEnabled: (hudEnabled) => {
+        void this.patchConfig({ hudEnabled });
+        this.showStatusBanner(hudEnabled ? '已开启靠近提醒 HUD' : '已关闭靠近提醒 HUD');
+      },
+      onChangeHudRadiusFrac: (hudRadiusFrac) => {
+        this.config.hudRadiusFrac = hudRadiusFrac;
+        void this.patchConfig({ hudRadiusFrac }, false);
+      },
       onChangeHudMaxItems: (maxItems) => {
         void this.patchConfig({ hudMaxItems: maxItems });
-        this.showStatusBanner(`感应 HUD 最大显示条数已设为 ${maxItems} 条`);
+        this.showStatusBanner(`靠近提醒 HUD 最多显示 ${maxItems} 条`);
+      },
+      onToggleNavAutoNext: (navAutoNext) => {
+        void this.patchConfig({ navAutoNext });
+        this.showStatusBanner(
+          navAutoNext ? '标完追踪目标后将自动找下一个最近收集品' : '已关闭标完后自动接下一个',
+        );
+      },
+      onChangeHudDeferredMode: (hudDeferredMode) => {
+        void this.patchConfig({ hudDeferredMode });
+        this.showStatusBanner(
+          hudDeferredMode === 'hide'
+            ? '「稍后再拿」点位将不在靠近 HUD 中提醒'
+            : '「稍后再拿」点位将排到靠近 HUD 最底部',
+        );
       },
       onToggleHudDualScreen: (enabled) => {
         void this.patchConfig({ hudAlwaysShowDualScreen: enabled });
         this.showStatusBanner(
-          enabled ? '双屏展开主地图时也将保持感应 HUD 显示' : '展开主地图时将自动隐藏感应 HUD',
+          enabled ? '双屏展开主地图时也将保持靠近 HUD 显示' : '展开主地图时将自动隐藏靠近 HUD',
         );
       },
       onToggleHudHotkeyEnabled: (enabled) => {
@@ -663,10 +727,62 @@ export class SilverPalaceApp {
         try {
           await invoke('hud_reset_geometry');
           this.config.hudBounds = null;
-          this.showStatusBanner('已重置感应 HUD 停靠位置与默认尺寸');
+          this.showStatusBanner('已恢复靠近 HUD 默认停靠位置与尺寸');
         } catch (err) {
           this.showStatusBanner(`重置 HUD 失败：${String(err)}`);
         }
+      },
+      onToggleShowElevationBadges: (showElevationBadges) => {
+        void this.patchConfig({ showElevationBadges });
+        this.showStatusBanner(showElevationBadges ? '已开启收集物高度角标' : '已关闭收集物高度角标');
+      },
+      onChangeElevationFilter: (filter) => {
+        this.elevationFilter = filter;
+        this.syncMapState();
+        void this.patchConfig({ elevationFilter: filter }, false);
+        if (this.modalVisible) this.renderModal();
+        const isUnderground = this.activeView.kind === 'indoor';
+        const names: Record<ElevationFilter, string> = {
+          all: '全部高度',
+          elevated: isUnderground ? '上层 / 悬吊' : '高处 / 空中',
+          indoor: isUnderground ? '独立密室' : '建筑室内',
+          ground: '本层平地',
+          low: isUnderground ? '下层水渠' : '低处下沉',
+          unknown: '高度存疑 (?)',
+        };
+        this.showStatusBanner(`纵轴高度筛选：${names[filter]}`);
+      },
+      onToggleLiveTrack: (liveTrackPlayer) => {
+        void this.patchConfig({ liveTrackPlayer });
+        this.showStatusBanner(liveTrackPlayer ? '已开启后台自动定位' : '已暂停后台自动定位');
+      },
+      onToggleShowTrail: (showPlayerTrail) => {
+        void this.patchConfig({ showPlayerTrail });
+        this.mapCanvas.setTrailDisplayOptions(showPlayerTrail, this.config.trailWindowMinutes);
+      },
+      onChangeTrailWindow: (trailWindowMinutes) => {
+        void this.patchConfig({ trailWindowMinutes });
+        this.mapCanvas.setTrailDisplayOptions(this.config.showPlayerTrail, trailWindowMinutes);
+        this.showStatusBanner(`轨迹保留时长已设为最近 ${trailWindowMinutes} 分钟`);
+      },
+      onToggleAutoSync: (autoSyncViewport) => {
+        void this.patchConfig({ autoSyncViewport });
+        this.showStatusBanner(
+          autoSyncViewport ? '呼出主地图时将自动对齐游戏大地图视野' : '已关闭呼出时自动对齐',
+        );
+      },
+      onChangeWindowOpacity: (windowOpacity) => {
+        this.config.windowOpacity = windowOpacity;
+        document.documentElement.style.setProperty('--app-opacity', String(windowOpacity));
+        void this.patchConfig({ windowOpacity }, false);
+      },
+      onClearTrail: () => {
+        void this.clearPlayerTrail();
+      },
+      onHideToTray: () => {
+        this.modalVisible = false;
+        this.renderModal();
+        void invoke('hide_to_tray');
       },
       onExportProgressToFile: async (filePath) => {
         try {
@@ -718,29 +834,146 @@ export class SilverPalaceApp {
       },
     });
 
-    this.diagnosticModal = new DiagnosticCalibrationModal(
-      root.querySelector('#diagnosticModalHost')!,
-      {
-        onClose: () => {
-          this.diagnosticModal.close();
-          if (this.modalVisible) {
+    this.diagnosticModalHostEl = root.querySelector('#diagnosticModalHost')!;
+
+    this.featureGuide = new FeatureGuide(root.querySelector('#featureGuideHost')!, {
+      getConfig: () => this.config,
+      resolveMapMarkerTarget: (opts): SpotlightTargetRect | null => {
+        const stageRect = this.mapStageEl.getBoundingClientRect();
+        let avoidLeftPx = 0;
+        if (!this.sidebarCollapsed) {
+          const sbRect = this.sidebarEl.getBoundingClientRect();
+          avoidLeftPx = Math.max(0, sbRect.right - stageRect.left);
+        }
+        const picked = this.mapCanvas.ensureGuideMarkerSpotlight({
+          stepId: opts.stepId,
+          preferElevationBadge: opts.preferElevationBadge,
+          avoidLeftPx,
+          excludeMarkerIds: opts.excludeMarkerIds,
+        });
+        if (!picked) return null;
+        return {
+          x: picked.x,
+          y: picked.y,
+          width: picked.width,
+          height: picked.height,
+          borderRadius: picked.borderRadius,
+          shape: 'circle',
+          markerId: picked.markerId,
+        };
+      },
+      onBeforeStep: (step: FeatureGuideStep) => {
+        if (!step.mapMarkerTarget) {
+          this.mapCanvas.clearGuideMarkerShowcase();
+        }
+        if (this.activeGuideKind === 'calibration_entry') {
+          if (step.id === 'v130_calib_entry_settings') {
+            if (this.modalVisible) {
+              this.modalVisible = false;
+              this.renderModal();
+            }
+          } else if (step.id === 'v130_calib_entry_tab') {
+            if (!this.modalVisible) {
+              this.setupModal.setActiveTab('overlay');
+              this.modalVisible = true;
+              this.modalError = null;
+              this.renderModal();
+              void this.refreshDiagnosticSummary();
+            }
+          } else if (step.id === 'v130_calib_entry_open') {
+            this.setupModal.setActiveTab('tracking');
+            this.modalVisible = true;
+            this.modalError = null;
+            this.renderModal();
             void this.refreshDiagnosticSummary();
           }
-        },
-        onChangeCaptureBackend: async (mode) => {
-          await this.changeCaptureBackend(mode);
-        },
-        onConfigUpdated: (cfg) => {
-          this.config = cfg;
+          return;
+        }
+        if (!step.requireSidebarLegend) return;
+        if (this.guideRestoreState === null) {
+          this.guideRestoreState = {
+            sidebarCollapsed: this.sidebarCollapsed,
+            sidebarTab: this.sidebar.getActiveTab(),
+          };
+        }
+        if (this.sidebarCollapsed) {
+          this.setSidebarCollapsed(false);
+        }
+        if (this.sidebar.getActiveTab() !== 'legend') {
+          this.sidebar.setActiveTab('legend');
+        }
+      },
+      onFinish: (presentedIds, reason) => {
+        const finishedKind = this.activeGuideKind;
+        const wasAutoFeature = this.featureGuideTriggeredAuto;
+        this.activeGuideKind = null;
+        this.featureGuideTriggeredAuto = false;
+
+        this.mapCanvas.clearGuideMarkerShowcase();
+        if (this.guideRestoreState) {
+          const prev = this.guideRestoreState;
+          this.guideRestoreState = null;
+          if (this.sidebar.getActiveTab() !== prev.sidebarTab) {
+            this.sidebar.setActiveTab(prev.sidebarTab);
+          }
+          if (this.sidebarCollapsed !== prev.sidebarCollapsed) {
+            this.setSidebarCollapsed(prev.sidebarCollapsed);
+          }
+        }
+
+        if (finishedKind === 'calibration_entry') {
           if (this.modalVisible) {
+            this.modalVisible = false;
             this.renderModal();
           }
-        },
-        onNotice: (msg) => {
-          this.showStatusBanner(msg);
-        },
+          if (!this.selftestMode) {
+            this.persistSeenGuideIds(presentedIds);
+            this.showStatusBanner('记好入口啦，进入游戏大世界后随时可在「设置 → 定位与校准」完成校准');
+          }
+          return;
+        }
+
+        if (finishedKind === 'calibration') {
+          if (!this.selftestMode) {
+            this.persistSeenGuideIds(presentedIds);
+          }
+          return;
+        }
+
+        if (!this.selftestMode) {
+          this.persistSeenGuideIds(presentedIds);
+          const shouldChainCalibration =
+            wasAutoFeature &&
+            !this.config.minimapCalibrationCompleted &&
+            Boolean(this.pack) &&
+            !this.miniPillMode;
+          if (shouldChainCalibration) {
+            this.clearGuideChainTimer();
+            this.guideChainTimer = window.setTimeout(() => {
+              this.guideChainTimer = null;
+              if (
+                this.selftestMode ||
+                !this.pack ||
+                this.modalVisible ||
+                this.miniPillMode ||
+                this.config.minimapCalibrationCompleted ||
+                this.diagnosticModal?.isVisible() ||
+                this.featureGuide.isVisible()
+              ) {
+                return;
+              }
+              this.openMandatoryCalibrationModal();
+            }, 190);
+          } else {
+            this.showStatusBanner(
+              reason === 'complete'
+                ? '新功能引导已完成，可随时点顶部 ? 或在设置里重看'
+                : '已跳过新功能引导，可随时点顶部 ? 或在设置里重看',
+            );
+          }
+        }
       },
-    );
+    });
 
     await this.bindBackendEvents();
     const boot = await this.bootstrap();
@@ -1022,7 +1255,21 @@ export class SilverPalaceApp {
   }
 
   private rebuildSearchIndex(): void {
-    this.searchIndex = this.pack ? buildMarkerSearchIndex(this.pack.markers) : [];
+    this.markerById.clear();
+    this.itemLabelById.clear();
+    if (this.pack) {
+      for (const m of this.pack.markers) {
+        this.markerById.set(m.id, m);
+      }
+      for (const c of this.pack.categories) {
+        for (const it of c.items) {
+          this.itemLabelById.set(it.id, it.name);
+        }
+      }
+      this.searchIndex = buildMarkerSearchIndex(this.pack.markers);
+    } else {
+      this.searchIndex = [];
+    }
   }
 
   private recomputeSearchMatches(): void {
@@ -1166,7 +1413,12 @@ export class SilverPalaceApp {
       this.miniPillMode = ev.payload;
       this.mapCanvas.setPaused(this.miniPillMode);
       if (!this.miniPillMode) {
-        requestAnimationFrame(() => this.mapCanvas.invalidateSize());
+        requestAnimationFrame(() => {
+          this.mapCanvas.invalidateSize();
+          if (this.featureGuide?.isVisible()) {
+            this.featureGuide.reposition();
+          }
+        });
       }
     });
 
@@ -1187,7 +1439,7 @@ export class SilverPalaceApp {
 
     await listen<string>('focus-marker-by-id', (ev) => {
       const markerId = ev.payload;
-      const marker = this.pack?.markers.find((m) => m.id === markerId);
+      const marker = this.markerById.get(markerId);
       if (!marker) return;
       this.mapCanvas.flyToMarker(marker);
       const label = marker.title ? `${marker.name} · ${marker.title}` : marker.name;
@@ -1202,6 +1454,64 @@ export class SilverPalaceApp {
       }
       if (!this.selftestMode && this.hudHotkeyWarning && this.hudHotkeyWarning !== prev) {
         this.showStatusBanner(this.hudHotkeyWarning);
+      }
+    });
+
+    await listen<NavigationStatePayload>('navigation-state-updated', (ev) => {
+      this.applyNavigationState(ev.payload);
+    });
+
+    await listen<AppConfig>('config-updated', (ev) => {
+      const prev = this.config;
+      const next = ev.payload;
+      const mergedSeen = this.mergeSeenGuideIdsMonotonic(next.seenGuideIds);
+      this.config = mergedSeen ? { ...next, seenGuideIds: mergedSeen } : next;
+      const prevHidden = this.hiddenItemSet;
+      const nextHidden = new Set(next.hiddenItemIds);
+      let hiddenChanged = prevHidden.size !== nextHidden.size;
+      if (!hiddenChanged) {
+        for (const id of nextHidden) {
+          if (!prevHidden.has(id)) {
+            hiddenChanged = true;
+            break;
+          }
+        }
+      }
+      this.hiddenItemSet = nextHidden;
+      const prevElev = this.elevationFilter;
+      this.elevationFilter = next.elevationFilter ?? 'all';
+
+      if (prev.themeMode !== next.themeMode || prev.accentPreset !== next.accentPreset) {
+        this.applyTheme(next.themeMode ?? 'dark', next.accentPreset ?? 'cobalt');
+      }
+      if (prev.windowOpacity !== next.windowOpacity) {
+        document.documentElement.style.setProperty('--app-opacity', String(next.windowOpacity));
+      }
+      if (
+        prev.showPlayerTrail !== next.showPlayerTrail ||
+        prev.trailWindowMinutes !== next.trailWindowMinutes
+      ) {
+        this.mapCanvas.setTrailDisplayOptions(next.showPlayerTrail, next.trailWindowMinutes);
+      }
+
+      const markersChanged =
+        hiddenChanged ||
+        prev.hideCollected !== next.hideCollected ||
+        prev.showElevationBadges !== next.showElevationBadges ||
+        prevElev !== this.elevationFilter;
+
+      if (prev.collapseMode !== next.collapseMode || markersChanged) {
+        this.renderToolbar();
+      }
+      if (hiddenChanged) {
+        this.renderSidebar();
+      }
+      if (markersChanged) {
+        this.syncMapState();
+        this.renderDetail();
+      }
+      if (this.modalVisible) {
+        this.renderModal();
       }
     });
   }
@@ -1237,6 +1547,7 @@ export class SilverPalaceApp {
   private async bootstrap(): Promise<AppBootstrapPayload> {
     const data = await invoke<AppBootstrapPayload>('get_initial_state');
     this.config = data.config;
+    this.localSeenGuideIds = new Set(data.config.seenGuideIds ?? []);
     this.hiddenItemSet = new Set(data.config.hiddenItemIds);
     this.elevationFilter = data.config.elevationFilter ?? 'all';
     this.visionReady = data.visionReady;
@@ -1281,6 +1592,11 @@ export class SilverPalaceApp {
       this.mapCanvas.updatePlayerPose(data.playerPose, false);
     }
 
+    if (data.navigationState) {
+      this.navigationState = data.navigationState;
+      this.mapCanvas.setNavigationState(data.navigationState);
+    }
+
     this.renderAll();
 
     if (this.hotkeyWarning) {
@@ -1288,2422 +1604,168 @@ export class SilverPalaceApp {
     } else if (this.hudHotkeyWarning && this.config.hudHotkeyEnabled) {
       this.showStatusBanner(this.hudHotkeyWarning);
     }
+    this.scheduleAutoFeatureGuide();
     return data;
   }
 
-  private async runAutomatedSelfTest(): Promise<void> {
-    const checks: Record<string, { ok: boolean; detail: string }> = {};
-    const loadImgDims = (url: string): Promise<{ w: number; h: number }> =>
-      new Promise((resolve, reject) => {
-        const img = new Image();
-        const timer = window.setTimeout(() => reject(new Error(`Timeout loading ${url}`)), 10000);
-        img.onload = () => {
-          window.clearTimeout(timer);
-          resolve({ w: img.naturalWidth, h: img.naturalHeight });
-        };
-        img.onerror = () => {
-          window.clearTimeout(timer);
-          reject(new Error(`Error loading ${url}`));
-        };
-        img.src = url;
-      });
+  private clearGuideChainTimer(): void {
+    if (this.guideChainTimer !== null) {
+      window.clearTimeout(this.guideChainTimer);
+      this.guideChainTimer = null;
+    }
+  }
 
-    try {
-      const win = getCurrentWindow();
-      const checkAllToolbarButtonsVisible = (expectTwoRowLeftAligned: boolean) => {
-        const tb = document.getElementById('topToolbar');
-        if (!tb) return { ok: false, detail: 'missing topToolbar' };
-        const tbRect = tb.getBoundingClientRect();
-        const ids = [
-          'btnToggleSidebar',
-          'brandDragArea',
-          'selMapLayer',
-          'selDistrictJump',
-          'tbSearchInput',
-          'btnFollowPlayer',
-          'btnSyncNow',
-          'btnHideCollected',
-          'btnDisplayMenu',
-          'btnThemeMode',
-          'btnSettings',
-          'btnPill',
-          'btnWinMin',
-          'btnWinMax',
-          'btnWinClose',
-        ];
-        const clipped: string[] = [];
-        for (const id of ids) {
-          const el = document.getElementById(id);
-          if (!el) {
-            clipped.push(`${id}:missing`);
-            continue;
-          }
-          const r = el.getBoundingClientRect();
-          if (
-            r.width <= 0 ||
-            r.height <= 0 ||
-            r.left < -1 ||
-            r.right > window.innerWidth + 1 ||
-            r.bottom > tbRect.bottom + 2
-          ) {
-            clipped.push(`${id}(r=${Math.round(r.right)}/${window.innerWidth})`);
-          }
-        }
-
-        // Verify the 3 window controls stay pinned on Row 1 at the top-right corner
-        const sidebarBtn = document.getElementById('btnToggleSidebar')!.getBoundingClientRect();
-        const winMin = document.getElementById('btnWinMin')!.getBoundingClientRect();
-        const winMax = document.getElementById('btnWinMax')!.getBoundingClientRect();
-        const winClose = document.getElementById('btnWinClose')!.getBoundingClientRect();
-        const winPinnedTopRight =
-          Math.abs(winMin.top - sidebarBtn.top) <= 5 &&
-          Math.abs(winMax.top - sidebarBtn.top) <= 5 &&
-          Math.abs(winClose.top - sidebarBtn.top) <= 5 &&
-          winClose.right >= window.innerWidth - 20;
-        if (!winPinnedTopRight) {
-          clipped.push(
-            `winNotTopRight(sbTop=${Math.round(sidebarBtn.top)},minTop=${Math.round(winMin.top)},closeR=${Math.round(winClose.right)}/${window.innerWidth})`,
-          );
-        }
-
-        // Verify Row 2 action buttons are flush-left aligned on windowed/shrunk layouts
-        if (expectTwoRowLeftAligned) {
-          const row2Ids = [
-            'btnFollowPlayer',
-            'btnSyncNow',
-            'btnHideCollected',
-            'btnDisplayMenu',
-            'btnThemeMode',
-            'btnSettings',
-            'btnPill',
-          ];
-          const row2Rects = row2Ids.map((id) => document.getElementById(id)!.getBoundingClientRect());
-          const firstLeftDiff = Math.abs(row2Rects[0].left - sidebarBtn.left);
-          const minTop = Math.min(...row2Rects.map((r) => r.top));
-          const maxTop = Math.max(...row2Rects.map((r) => r.top));
-          const belowRow1 = minTop > sidebarBtn.bottom + 2;
-          if (firstLeftDiff > 3 || maxTop - minTop > 3 || !belowRow1) {
-            clipped.push(
-              `row2Misaligned(leftDiff=${Math.round(firstLeftDiff)},topSpan=${Math.round(maxTop - minTop)},belowRow1=${belowRow1})`,
-            );
-          }
-        }
-
-        return {
-          ok: clipped.length === 0,
-          detail:
-            clipped.length === 0
-              ? `14 controls OK, winTopRight=${winPinnedTopRight}, w=${window.innerWidth}px (tbH=${Math.round(tbRect.height)}px)`
-              : `issues: ${clipped.join(', ')}`,
-        };
-      };
-
-      await new Promise((r) => window.setTimeout(r, 180));
-      const isMaxInit = await win.isMaximized();
-      checks.startedMaximized = {
-        ok: isMaxInit,
-        detail: `isMaximized=${isMaxInit}, viewport=${window.innerWidth}x${window.innerHeight}`,
-      };
-      checks.framelessToolbarAndWindowControls = checkAllToolbarButtonsVisible(window.innerWidth <= 1620);
-
-      // Verify animated cubic-bezier unmaximize -> windowed (2-row pinned controls + left-aligned Row 2) -> narrow 680px -> animated maximize
-      const animUnmaxRes = await invoke<boolean>('animate_toggle_maximize');
-      await new Promise((r) => window.setTimeout(r, 120));
-      const isMaxAfterAnimUnmax = await win.isMaximized();
-      const windowedCheck = checkAllToolbarButtonsVisible(window.innerWidth <= 1620);
-
-      await win.setSize(new LogicalSize(680, 460));
-      await new Promise((r) => window.setTimeout(r, 200));
-      const isMaxShrunk = await win.isMaximized();
-      const narrowCheck = checkAllToolbarButtonsVisible(true);
-
-      const animMaxRes = await invoke<boolean>('animate_toggle_maximize');
-      await new Promise((r) => window.setTimeout(r, 160));
-      const isMaxRestored = await win.isMaximized();
-      checks.unmaximizeShrinkAndNoClipping = {
-        ok:
-          !animUnmaxRes &&
-          !isMaxAfterAnimUnmax &&
-          windowedCheck.ok &&
-          !isMaxShrunk &&
-          narrowCheck.ok &&
-          animMaxRes &&
-          isMaxRestored,
-        detail: `animUnmax=${!isMaxAfterAnimUnmax}, windowed(${windowedCheck.detail}), min680(${narrowCheck.detail}), animMax=${isMaxRestored}`,
-      };
-
-      // Verify cubic-bezier minimize -> unminimize restores alpha cleanly (zero invisible ghost window)
-      await invoke('animate_minimize');
-      await new Promise((r) => window.setTimeout(r, 140));
-      const minNow = await win.isMinimized();
-      await win.unminimize();
-      await new Promise((r) => window.setTimeout(r, 340));
-      const minAfterRestore = await win.isMinimized();
-      const visAfterMinRestore = await win.isVisible();
-      const alphaAfterMinRestore = await invoke<number>('get_main_window_alpha');
-      checks.minimizeAndRestoreAlphaSafe = {
-        ok: minNow && !minAfterRestore && visAfterMinRestore && alphaAfterMinRestore >= 200,
-        detail: `wasMin=${minNow}, restoredNotMin=${!minAfterRestore}, vis=${visAfterMinRestore}, alpha=${alphaAfterMinRestore}`,
-      };
-
-      // Pack loaded
-      const totalMarkers = this.pack?.totalMarkers ?? 0;
-      checks.packLoaded = {
-        ok: totalMarkers >= 1500,
-        detail: `totalMarkers=${totalMarkers}, regions=${this.pack?.regions.length ?? 0}`,
-      };
-
-      // Default refreshable gathering items hidden on init (Bug #5)
-      const allGatherHidden = DEFAULT_HIDDEN_REFRESHABLE_ITEMS.every((id) =>
-        this.hiddenItemSet.has(id),
-      );
-      checks.defaultRefreshableGatherHidden = {
-        ok: allGatherHidden,
-        detail: `hiddenItemIds=[${Array.from(this.hiddenItemSet).join(', ')}]`,
-      };
-
-      // Native game icons loaded + single Canvas marker renderer perf (Bug #5 & #6)
-      await this.mapCanvas.waitForSpritesReady();
-      this.mapCanvas.renderMarkers();
-      await new Promise((r) => requestAnimationFrame(() => r(undefined)));
-      const loadedIcons = this.mapCanvas.getLoadedIconCount();
-      const visibleCount = this.mapCanvas.getVisibleMarkerCount();
-      const renderMs = this.mapCanvas.getLastCanvasRenderMs();
-      const legacyDomSvgs = document.querySelectorAll('.sp-shape-svg').length;
-      const canvasCount = document.querySelectorAll('.sp-marker-canvas').length;
-      checks.nativeIconsAndSingleCanvasPerf = {
-        ok:
-          loadedIcons >= 38 &&
-          visibleCount >= 900 &&
-          canvasCount === 1 &&
-          legacyDomSvgs === 0 &&
-          renderMs < 35,
-        detail: `loadedNativeIcons=${loadedIcons}/39, visibleMarkers=${visibleCount}, canvasNodes=${canvasCount}, legacyDomSvgs=${legacyDomSvgs}, drawMs=${renderMs.toFixed(2)}ms`,
-      };
-
-      // Dual-layer semantic elevation dataset, sewer floor-relative datum, '?' fallback & override IPC
-      const allPackMarkers = this.pack?.markers ?? [];
-      const builtinCount = getBuiltinElevationCount();
-      const allValid = allPackMarkers.every((m) =>
-        isValidElevationLevel(resolveMarkerElevation(m, this.progress.elevationOverrides).level),
-      );
-      const skyMarkers = allPackMarkers.filter((m) => m.itemId === 'chest_sky');
-      const allSkyAir =
-        skyMarkers.length >= 25 &&
-        skyMarkers.every((m) => resolveMarkerElevation(m, {}).level === 'air');
-      const sewerMarkers = allPackMarkers.filter((m) => Boolean(m.indoor));
-      const sewerGroundCount = sewerMarkers.filter(
-        (m) => resolveMarkerElevation(m, {}).level === 'ground',
-      ).length;
-      const sewerLowCount = sewerMarkers.filter(
-        (m) => resolveMarkerElevation(m, {}).level === 'low',
-      ).length;
-      const syntheticUnmapped: MarkerRecord = {
-        id: '__UNMAPPED_SELFTEST_MARKER__',
-        categoryId: 'chest',
-        itemId: 'chest_white',
-        name: '未收录测试点',
-        pos: [2000, 2000],
-        note: null,
-        rewards: [],
-        image: null,
-        title: null,
-        rewardNote: null,
-        resolvedRegion: '白银之城',
-        objective: null,
-        indoor: null,
-        provisional: false,
-        range: null,
-        passwords: [],
-      };
-      const unmappedFallback = resolveMarkerElevation(syntheticUnmapped, {}).level === 'unknown';
-      const probeMarker = allPackMarkers[0];
-      let overrideRoundTripOk = false;
-      if (probeMarker) {
-        const afterSet = await invoke<ProgressSummary>('save_marker_elevation', {
-          id: probeMarker.id,
-          level: 'high',
-        });
-        const setMatched = afterSet.elevationOverrides[probeMarker.id] === 'high';
-        const afterReset = await invoke<ProgressSummary>('save_marker_elevation', {
-          id: probeMarker.id,
-          level: null,
-        });
-        const resetClean = !(probeMarker.id in afterReset.elevationOverrides);
-        this.applyProgress(afterReset);
-        overrideRoundTripOk = setMatched && resetClean;
-      }
-      checks.elevationSemanticsAndBadges = {
-        ok:
-          builtinCount >= 1500 &&
-          allValid &&
-          allSkyAir &&
-          sewerMarkers.length >= 100 &&
-          sewerGroundCount > sewerLowCount &&
-          unmappedFallback &&
-          overrideRoundTripOk,
-        detail: `builtin=${builtinCount}, skyAir=${skyMarkers.length}, sewerGround=${sewerGroundCount}/${sewerMarkers.length} (sewerLow=${sewerLowCount}), unknownFallback=${unmappedFallback}, overrideIpc=${overrideRoundTripOk}`,
-      };
-
-      // Hidden overlays CSS check
-      const hiddenEls = [this.lightboxEl, this.undoToastEl, this.boxBarEl, this.floorBarEl];
-      const allHiddenNone = hiddenEls.every(
-        (el) => el.hidden && getComputedStyle(el).display === 'none',
-      );
-      checks.hiddenOverlaysNotBlocking = {
-        ok: allHiddenNone,
-        detail: hiddenEls.map((el) => `${el.id}:${getComputedStyle(el).display}`).join(', '),
-      };
-
-      // Surface map custom protocol decode
-      const surfDims = await loadImgDims(packAssetUrl('assets/map.webp'));
-      checks.surfaceMapProtocolDecode = {
-        ok: surfDims.w === 6144 && surfDims.h === 4096,
-        detail: `${surfDims.w}x${surfDims.h}`,
-      };
-
-      // Floating sidebar zero map offset
-      const canvasEl = document.getElementById('mapCanvas')!;
-      const sidebarPos = getComputedStyle(this.sidebarEl).position;
-      this.sidebarCollapsed = false;
-      this.sidebarEl.classList.remove('collapsed');
-      this.appShell.classList.remove('sidebar-collapsed');
-      await new Promise((r) => requestAnimationFrame(() => r(undefined)));
-      const rectOpen = canvasEl.getBoundingClientRect();
-      this.sidebarCollapsed = true;
-      this.sidebarEl.classList.add('collapsed');
-      this.appShell.classList.add('sidebar-collapsed');
-      await new Promise((r) => requestAnimationFrame(() => r(undefined)));
-      const rectClosed = canvasEl.getBoundingClientRect();
-      this.sidebarCollapsed = false;
-      this.sidebarEl.classList.remove('collapsed');
-      this.appShell.classList.remove('sidebar-collapsed');
-      checks.floatingSidebarZeroMapOffset = {
-        ok:
-          sidebarPos === 'absolute' &&
-          Math.abs(rectOpen.left) < 1 &&
-          Math.abs(rectOpen.width - window.innerWidth) <= 2 &&
-          Math.abs(rectOpen.left - rectClosed.left) < 1,
-        detail: `pos=${sidebarPos}, openW=${Math.round(rectOpen.width)}px, closedW=${Math.round(rectClosed.width)}px`,
-      };
-
-      // Bug #8 & Sidebar dropdown anti-clipping verification
-      const scrollHost = document.getElementById('sidebarScrollHost')!;
-      const exploreHdr = scrollHost.querySelector<HTMLElement>('[data-cat-accordion="explore"]');
-      exploreHdr?.click();
-      await new Promise((r) => window.setTimeout(r, 340));
-
-      const sidebarClipIssues: string[] = [];
-      for (const cid of ['chest', 'explore']) {
-        const block = scrollHost.querySelector<HTMLElement>(`[data-group-id="${cid}"]`);
-        if (!block) {
-          sidebarClipIssues.push(`${cid}:missing`);
-          continue;
-        }
-        const bRect = block.getBoundingClientRect();
-        const itemsWrap = block.querySelector<HTMLElement>('.group-items');
-        if (itemsWrap && itemsWrap.scrollWidth > itemsWrap.clientWidth + 1) {
-          sidebarClipIssues.push(`${cid}:scrollOverflow(${itemsWrap.scrollWidth}>${itemsWrap.clientWidth})`);
-        }
-        block.querySelectorAll<HTMLElement>('.item-chip').forEach((chip) => {
-          const cr = chip.getBoundingClientRect();
-          const num = chip.querySelector<HTMLElement>('.item-chip-num')?.getBoundingClientRect();
-          if (cr.right > bRect.right + 1 || cr.left < bRect.left - 1) {
-            sidebarClipIssues.push(`${chip.dataset.itemToggle}:chipOverflow`);
-          }
-          if (num && num.right > cr.right + 1) {
-            sidebarClipIssues.push(`${chip.dataset.itemToggle}:numOverflow`);
-          }
-        });
-      }
-      checks.sidebarDropdownZeroClipping = {
-        ok: sidebarClipIssues.length === 0 && scrollHost.scrollWidth <= scrollHost.clientWidth + 1,
-        detail:
-          sidebarClipIssues.length === 0
-            ? `chest+explore chips 100% inside card bounds (scrollW=${scrollHost.scrollWidth}/${scrollHost.clientWidth}px)`
-            : `clipped: ${sidebarClipIssues.join(', ')}`,
-      };
-
-      const prevScrollHostMaxH = scrollHost.style.maxHeight;
-      scrollHost.style.maxHeight = '420px';
-      scrollHost.scrollTop = 160;
-      const beforeScroll = scrollHost.scrollTop;
-      const eyeBtns = scrollHost.querySelectorAll<HTMLButtonElement>('[data-group-eye]');
-      const targetEye = eyeBtns[eyeBtns.length - 1];
-      targetEye?.click();
-      await new Promise((r) => window.setTimeout(r, 120));
-      const afterScroll = scrollHost.scrollTop;
-      const eyeBtns2 = scrollHost.querySelectorAll<HTMLButtonElement>('[data-group-eye]');
-      eyeBtns2[eyeBtns2.length - 1]?.click();
-      await new Promise((r) => window.setTimeout(r, 120));
-      scrollHost.style.maxHeight = prevScrollHostMaxH;
-      checks.sidebarEyePreservesScrollTop = {
-        ok: beforeScroll >= 80 && Math.abs(afterScroll - beforeScroll) <= 2,
-        detail: `beforeScroll=${Math.round(beforeScroll)}px, afterEyeClick=${Math.round(afterScroll)}px`,
-      };
-
-      // Verify cubic-bezier motion tokens & active transitions on key interactive elements
-      const rootStyle = getComputedStyle(document.documentElement);
-      const easeStd = rootStyle.getPropertyValue('--ease-standard').trim();
-      const sidebarTrans = getComputedStyle(this.sidebarEl).transitionTimingFunction;
-      const tbBtnTrans = getComputedStyle(document.getElementById('btnSyncNow')!).transitionTimingFunction;
-      checks.cubicBezierMotionSystem = {
-        ok:
-          easeStd.includes('cubic-bezier') &&
-          sidebarTrans.includes('cubic-bezier') &&
-          tbBtnTrans.includes('cubic-bezier'),
-        detail: `std=${easeStd}, sidebar=${sidebarTrans}, btn=${tbBtnTrans}`,
-      };
-
-      // Bug #3 live verification: multi-result search autocomplete dropdown & quick next-match jump
-      this.toolbar.setSearchInputProgrammatically('保险箱');
-      await new Promise((r) => requestAnimationFrame(() => r(undefined)));
-      const dropdownEl = document.getElementById('searchDropdown')!;
-      const dropItems = dropdownEl.querySelectorAll('.search-item');
-      const dropVisible = !dropdownEl.hidden && getComputedStyle(dropdownEl).display !== 'none';
-      this.toolbar.stepSearchResult(0);
-      const firstPickedId = this.selectedMarker?.id ?? null;
-      this.toolbar.stepSearchResult(1);
-      const secondPickedId = this.selectedMarker?.id ?? null;
-      this.toolbar.setSearchInputProgrammatically('');
+  private openFeatureGuide(
+    fullReplay: boolean,
+    stepsOverride?: readonly FeatureGuideStep[],
+    autoTriggered = false,
+  ): boolean {
+    if (!this.pack) return false;
+    this.clearGuideChainTimer();
+    this.toolbar.dismissOpenPopovers();
+    if (!this.lightboxEl.hidden) {
+      this.closeLightbox();
+    }
+    if (this.diagnosticModal?.isVisible()) {
+      this.calibrationOnboardingPending = false;
+      this.calibrationSavedInCurrentOpen = false;
+      this.diagnosticModal.close(true);
+    }
+    if (this.selectedMarker) {
       this.selectedMarker = null;
       this.selectedSiblings = [];
       this.renderDetail();
-      checks.searchAutocompleteMultiSwitch = {
-        ok:
-          dropVisible &&
-          dropItems.length >= 5 &&
-          Boolean(firstPickedId) &&
-          Boolean(secondPickedId) &&
-          firstPickedId !== secondPickedId,
-        detail: `dropdownVisible=${dropVisible}, items=${dropItems.length}, pick1=${firstPickedId}, pick2=${secondPickedId}`,
-      };
-
-      // Live Player Auto-Center, 10-Min Multi-Loop Circular Spline Trail & Free-Browse Recenter FAB verification
-      const now = Date.now();
-      const circularPts = Array.from({ length: 32 }, (_, i) => {
-        const theta = (i / 16) * Math.PI * 2;
-        return {
-          lat: 2100 + Math.sin(theta) * 14,
-          lng: 3150 + Math.cos(theta) * 14,
-          timestampMs: now - (32 - i) * 150,
-        };
-      });
-      const synthPose: PlayerPosePayload = {
-        matched: true,
-        trackingActive: true,
-        targetKind: 'surface',
-        sceneId: null,
-        floorId: null,
-        latLng: [2100, 3150],
-        headingDeg: 65,
-        confidence: 0.94,
-        teleported: false,
-        updatedAtMs: now,
-        segments: [
-          {
-            targetKind: 'surface',
-            sceneId: null,
-            floorId: null,
-            points: [
-              { lat: 1980, lng: 3000, timestampMs: now - 180_000 },
-              { lat: 2020, lng: 3040, timestampMs: now - 120_000 },
-            ],
-          },
-          {
-            targetKind: 'surface',
-            sceneId: null,
-            floorId: null,
-            points: circularPts,
-          },
-        ],
-      };
-      this.mapCanvas.updatePlayerPose(synthPose, true);
-      const centeredPos = this.mapCanvas.getMapCenter();
-      const centerErr1 = Math.hypot(centeredPos.lat - 2100, centeredPos.lng - 3150);
-      this.mapCanvas.panMapByOffsetForTest(220, 140);
-      const fabShownAfterPan = !this.recenterFabEl.hidden;
-      this.recenterFabEl.click();
-      const recenteredPos = this.mapCanvas.getMapCenter();
-      const centerErr2 = Math.hypot(recenteredPos.lat - 2100, recenteredPos.lng - 3150);
-      checks.playerAutoCenterTrailAndRecenterFab = {
-        ok:
-          this.mapCanvas.getTrailSegmentCount() === 2 &&
-          centerErr1 < 3 &&
-          fabShownAfterPan &&
-          this.recenterFabEl.hidden &&
-          centerErr2 < 3,
-        detail: `segments=${this.mapCanvas.getTrailSegmentCount()}, errInit=${centerErr1.toFixed(1)}px, fabShown=${fabShownAfterPan}, errRecenter=${centerErr2.toFixed(1)}px`,
-      };
-
-      // Strict yellow-box viewport sync zero drift
-      const synRes: ViewportMatchResult = {
-        matched: true,
-        targetKind: 'surface',
-        sceneId: null,
-        floorId: null,
-        leafletBounds: [
-          [1400, 2000],
-          [2300, 3600],
-        ],
-        centerLatLng: [1850, 2800],
-        pixelRect: [2000, 1796, 3600, 2696],
-        scaleMapPerScreen: 0.8,
-        inliers: 64,
-        confidence: 0.95,
-        elapsedMs: 32,
-        message: 'self-test synthetic sync',
-      };
-      this.mapCanvas.applyViewportSync(synRes);
-      const zoom1 = this.mapCanvas.getMapZoom();
-      const center1 = this.mapCanvas.getMapCenter();
-      for (let i = 0; i < 4; i++) {
-        this.mapCanvas.applyViewportSync(synRes);
-      }
-      const zoom5 = this.mapCanvas.getMapZoom();
-      const center5 = this.mapCanvas.getMapCenter();
-      const zoomDrift = Math.abs(zoom5 - zoom1);
-      const centerDrift = Math.hypot(center5.lat - center1.lat, center5.lng - center1.lng);
-      this.mapCanvas.setView({ kind: 'surface' }, true);
-      checks.strictYellowBoxSyncAndNoShrink = {
-        ok: zoomDrift < 1e-6 && centerDrift < 1e-6 && !this.mapCanvas.isSyncViewportLocked(),
-        detail: `zoomDrift=${zoomDrift.toExponential(1)}, centerDrift=${centerDrift.toExponential(1)}`,
-      };
-
-      // Indoor sewer floor switch & decode
-      const firstScene = this.pack?.indoor.scenes[0];
-      const firstFloor = firstScene?.floors[0];
-      if (firstScene && firstFloor) {
-        this.mapCanvas.setView(
-          { kind: 'indoor', sceneId: firstScene.id, floorId: firstFloor.id },
-          true,
-        );
-        const floorDims = await loadImgDims(packAssetUrl(firstFloor.img));
-        const floorMarkers = this.mapCanvas.getVisibleMarkerCount();
-        checks.indoorFloorSwitchAndDecode = {
-          ok: floorDims.w === firstFloor.w && floorDims.h === firstFloor.h && floorMarkers > 0,
-          detail: `${firstFloor.id} ${floorDims.w}x${floorDims.h}, markers=${floorMarkers}`,
-        };
-        this.mapCanvas.setView({ kind: 'surface' }, true);
-      } else {
-        checks.indoorFloorSwitchAndDecode = { ok: false, detail: 'No indoor scenes found' };
-      }
-
-      // 40px transparent pill round-trip & Win32 WS_EX_LAYERED / size verification (Bug #1 & #2)
-      await invoke<boolean>('set_mini_pill_mode', { collapsed: true, syncOnExpand: false });
-      await new Promise((r) => window.setTimeout(r, 180));
-      const pillMetrics = await invoke<PillWindowMetrics>('get_pill_window_metrics');
-      await invoke<boolean>('set_mini_pill_mode', { collapsed: false, syncOnExpand: false });
-      await new Promise((r) => window.setTimeout(r, 180));
-      const visibleAfterRestore = await win.isVisible();
-      checks.miniPillCompactAndClickThroughReady = {
-        ok:
-          !this.miniPillMode &&
-          visibleAfterRestore &&
-          pillMetrics.logicalWidth <= 50 &&
-          pillMetrics.logicalHeight <= 50 &&
-          pillMetrics.hasLayered &&
-          pillMetrics.hasNoactivate &&
-          !pillMetrics.ownProcessForeground,
-        detail: `pillLogical=${Math.round(pillMetrics.logicalWidth)}x${Math.round(pillMetrics.logicalHeight)}px, hasLayered=${pillMetrics.hasLayered}, hasNoactivate=${pillMetrics.hasNoactivate}, ownFgWhilePill=${pillMetrics.ownProcessForeground}, clickThrough=${pillMetrics.clickThroughState}, restoredVis=${visibleAfterRestore}`,
-      };
-
-      // Vision index ready & live viewport sync IPC
-      let vReady = await invoke<boolean>('get_vision_status');
-      for (let i = 0; i < 90 && !vReady; i++) {
-        await new Promise((r) => window.setTimeout(r, 500));
-        vReady = await invoke<boolean>('get_vision_status');
-      }
-      if (vReady) {
-        const syncRes1 = await invoke<ViewportMatchResult>('trigger_viewport_sync', {
-          hideWindowBriefly: true,
-        });
-        const visAfterSync = await win.isVisible();
-        checks.liveViewportSyncIpc = {
-          ok: typeof syncRes1.matched === 'boolean' && syncRes1.elapsedMs < 3000 && visAfterSync,
-          detail: `matched=${syncRes1.matched}, elapsed=${syncRes1.elapsedMs}ms, visAfter=${visAfterSync}`,
-        };
-      } else {
-        checks.liveViewportSyncIpc = { ok: false, detail: 'vision index timed out' };
-      }
-
-      // Check 21: Co-located 3.5px spatial stack merge & auto-advance/close
-      if (this.pack) {
-        const fc1005 = this.pack.markers.find((m) => m.id === 'FC1005');
-        const pr1001 = this.pack.markers.find((m) => m.id === 'PR1001');
-        if (fc1005 && pr1001) {
-          await this.patchConfig({ hideCollected: true, hiddenItemIds: [] });
-          this.elevationFilter = 'all';
-          this.searchQuery = '';
-          this.mapCanvas.setView({ kind: 'surface' }, true);
-          this.syncMapState();
-          const stacks = this.mapCanvas.getRenderedStacksForTest();
-          const mergedStack = stacks.find(
-            (st) =>
-              st.items.some((x) => x.id === 'FC1005') && st.items.some((x) => x.id === 'PR1001'),
-          );
-          this.mapCanvas.flyToMarker(fc1005);
-          const tabsBefore = document.querySelectorAll('.sibling-tab').length;
-          await this.toggleSingleMarkerCollected(fc1005, false);
-          const selAfterFirst = this.selectedMarker as MarkerRecord | null;
-          const advancedToPr = selAfterFirst?.id === 'PR1001';
-          await this.toggleSingleMarkerCollected(pr1001, false);
-          const selAfterSecond = this.selectedMarker as MarkerRecord | null;
-          const closedAfterLast = selAfterSecond === null;
-          const cleanupSummary = await invoke<ProgressSummary>('set_markers_collected', {
-            ids: ['FC1005', 'PR1001'],
-            collected: false,
-            snapshotReason: null,
-          });
-          this.applyProgress(cleanupSummary);
-          this.renderAll();
-          checks.colocatedStackMergeAndAutoAdvance = {
-            ok: Boolean(mergedStack) && tabsBefore >= 2 && advancedToPr && closedAfterLast,
-            detail: `merged=${Boolean(mergedStack)}, stackLen=${mergedStack?.items.length ?? 0}, tabs=${tabsBefore}, advanced=${advancedToPr}, closedAfterLast=${closedAfterLast}`,
-          };
-        } else {
-          checks.colocatedStackMergeAndAutoAdvance = {
-            ok: false,
-            detail: 'Missing FC1005 or PR1001 in pack',
-          };
-        }
-      }
-
-      // Check 22: Offscreen sprite perimeter zero-clipping audit across all 7 elevation badge variants
-      {
-        const markerLayer = this.mapCanvas.getMarkerCanvasLayerForTest();
-        const badges = ['air', 'high', 'indoor', 'low', 'low_bl', 'unknown', 'none'] as const;
-        const states = ['normal', 'selected'] as const;
-        const sizes = [40, 44];
-        let maxBorderAlpha = 0;
-        let worstCase = 'none';
-        for (const badge of badges) {
-          for (const st of states) {
-            for (const sz of sizes) {
-              const cv = markerLayer.bakeSpriteForAudit('chest_sky', st, sz, badge);
-              const ctx = cv.getContext('2d');
-              if (!ctx) continue;
-              const { width: w, height: h } = cv;
-              const img = ctx.getImageData(0, 0, w, h).data;
-              let localMax = 0;
-              for (let x = 0; x < w; x++) {
-                const topA = img[x * 4 + 3];
-                const botA = img[((h - 1) * w + x) * 4 + 3];
-                if (topA > localMax) localMax = topA;
-                if (botA > localMax) localMax = botA;
-              }
-              for (let y = 0; y < h; y++) {
-                const leftA = img[y * w * 4 + 3];
-                const rightA = img[(y * w + (w - 1)) * 4 + 3];
-                if (leftA > localMax) localMax = leftA;
-                if (rightA > localMax) localMax = rightA;
-              }
-              if (localMax > maxBorderAlpha) {
-                maxBorderAlpha = localMax;
-                worstCase = `${badge}/${st}/${sz}px`;
-              }
-            }
-          }
-        }
-        checks.spritePerimeterZeroClippingAllBadges = {
-          ok: maxBorderAlpha <= 8,
-          detail: `checked=28 sprites, maxBorderAlpha=${maxBorderAlpha} (worst=${worstCase})`,
-        };
-      }
-
-      // Check 23: DetailPopover rewardNote, localized objective, custom note search & 6-state elevation calibration
-      if (this.pack) {
-        const rewardNoteMarker = this.pack.markers.find(
-          (m) => m.rewardNote && m.rewardNote.trim() && m.rewardNote.trim() !== (m.note ?? '').trim(),
-        );
-        const objectiveMarker = this.pack.markers.find(
-          (m) => m.objective && m.objective.startsWith('challenge.'),
-        );
-        let rewardNoteRendered = false;
-        let objectiveRendered = false;
-        let elevRoundTripOk = false;
-        let customNoteSearchOk = false;
-
-        if (rewardNoteMarker) {
-          this.selectedMarker = rewardNoteMarker;
-          this.selectedSiblings = [rewardNoteMarker];
-          this.renderDetail();
-          const rnEl = document.querySelector('.detail-reward-note');
-          rewardNoteRendered = Boolean(
-            rnEl && rnEl.textContent?.includes(rewardNoteMarker.rewardNote!.trim()),
-          );
-        }
-        if (objectiveMarker) {
-          this.selectedMarker = objectiveMarker;
-          this.selectedSiblings = [objectiveMarker];
-          this.renderDetail();
-          const objEl = document.querySelector('.detail-objective-tag');
-          objectiveRendered = Boolean(objEl && objEl.textContent?.includes('挑战目标：'));
-
-          await this.saveMarkerElevation(objectiveMarker.id, 'low');
-          const setOk = this.progress.elevationOverrides[objectiveMarker.id] === 'low';
-          await this.saveMarkerElevation(objectiveMarker.id, null);
-          const resetOk = this.progress.elevationOverrides[objectiveMarker.id] === undefined;
-          elevRoundTripOk = setOk && resetOk;
-
-          await this.saveCustomNote(objectiveMarker.id, 'QA自定义备忘_9527');
-          this.searchQuery = 'QA自定义备忘_9527';
-          this.recomputeSearchMatches();
-          customNoteSearchOk = this.searchMatches.some((m) => m.id === objectiveMarker.id);
-          await this.saveCustomNote(objectiveMarker.id, '');
-          this.searchQuery = '';
-          this.recomputeSearchMatches();
-        }
-        this.selectedMarker = null;
-        this.selectedSiblings = [];
-        this.renderDetail();
-        checks.detailRewardNoteObjectiveElevationAndNote = {
-          ok: rewardNoteRendered && objectiveRendered && elevRoundTripOk && customNoteSearchOk,
-          detail: `rewardNote=${rewardNoteRendered}, objective=${objectiveRendered}, elevRoundTrip=${elevRoundTripOk}, customNoteSearch=${customNoteSearchOk}`,
-        };
-      }
-
-      // Check 24: 6-tier elevation filter, presets & surfacing default-hidden items during active search
-      if (this.pack) {
-        this.mapCanvas.setView({ kind: 'surface' }, true);
-        const recHidden = DEFAULT_HIDDEN_REFRESHABLE_ITEMS.filter((id) =>
-          this.pack!.markers.some((m) => m.itemId === id),
-        );
-        await this.patchConfig({ hiddenItemIds: recHidden, hideCollected: true });
-        this.elevationFilter = 'all';
-        this.searchQuery = '';
-        this.syncMapState();
-        const hiddenSandVisibleIdle = this.mapCanvas
-          .getRenderedStacksForTest()
-          .some((st) => st.items.some((m) => m.itemId === 'gather_whitesand'));
-
-        this.searchQuery = '白砂';
-        this.recomputeSearchMatches();
-        this.syncMapState();
-        const hiddenSandVisibleSearch = this.mapCanvas
-          .getRenderedStacksForTest()
-          .some((st) => st.items.some((m) => m.itemId === 'gather_whitesand'));
-        const sandSearchCount = this.mapCanvas.getVisibleMarkerCount();
-
-        this.searchQuery = '';
-        this.recomputeSearchMatches();
-        const tierCounts: Record<string, number> = {};
-        for (const f of ['elevated', 'indoor', 'ground', 'low', 'unknown', 'all'] as const) {
-          this.elevationFilter = f;
-          this.syncMapState();
-          tierCounts[f] = this.mapCanvas.getVisibleMarkerCount();
-        }
-        checks.elevationFilterAndHiddenItemSearch = {
-          ok:
-            !hiddenSandVisibleIdle &&
-            hiddenSandVisibleSearch &&
-            sandSearchCount > 0 &&
-            tierCounts.elevated > 0 &&
-            tierCounts.indoor > 0 &&
-            tierCounts.ground > 0 &&
-            tierCounts.low > 0 &&
-            tierCounts.unknown > 0 &&
-            tierCounts.all >= tierCounts.elevated + tierCounts.ground,
-          detail: `sandIdle=${hiddenSandVisibleIdle}, sandSearch=${sandSearchCount}, tiers=${JSON.stringify(tierCounts)}`,
-        };
-      }
-
-      // Check 25: Shift-box selection batch collect & backup snapshot undo restore
-      if (this.pack) {
-        const twoIds = this.pack.markers
-          .filter((m) => !m.indoor && !this.collectedSet.has(m.id))
-          .slice(0, 2)
-          .map((m) => m.id);
-        this.mapCanvas.triggerBoxSelectForTest(twoIds);
-        const barShown = !this.boxBarEl.hidden;
-        const confirmBtn = this.boxBarEl.querySelector('#btnConfirmBox') as HTMLButtonElement | null;
-        confirmBtn?.click();
-        await new Promise((r) => window.setTimeout(r, 180));
-        const bothCollected = twoIds.every((id) => this.collectedSet.has(id));
-        const hasBackup = this.progress.history.length >= 1;
-        let restoredOk = false;
-        if (hasBackup) {
-          const restored = await invoke<ProgressSummary>('restore_backup_snapshot', { index: 0 });
-          this.applyProgress(restored);
-          this.renderAll();
-          restoredOk = twoIds.every((id) => !this.collectedSet.has(id));
-        }
-        checks.boxSelectBatchCollectAndBackupRestore = {
-          ok: twoIds.length === 2 && barShown && bothCollected && hasBackup && restoredOk,
-          detail: `barShown=${barShown}, collected=${bothCollected}, backup=${hasBackup}, restored=${restoredOk}`,
-        };
-      }
-
-      // Check 26: Underground floor.box framing, auto-zoom on live layer switch & cross-layer trail isolation
-      {
-        this.mapCanvas.setView(
-          { kind: 'indoor', sceneId: 'current_indoor_118', floorId: 'floor_11801' },
-          true,
-        );
-        const zoom118Box = this.mapCanvas.getMapZoom();
-
-        this.mapCanvas.setView({ kind: 'surface' }, true);
-        const nowTs = Date.now();
-        const mkPose = (
-          kind: string,
-          sid: string | null,
-          fid: string | null,
-          latLng: [number, number],
-        ): PlayerPosePayload => ({
-          matched: true,
-          trackingActive: true,
-          targetKind: kind,
-          sceneId: sid,
-          floorId: fid,
-          latLng,
-          headingDeg: 90,
-          confidence: 0.92,
-          teleported: true,
-          updatedAtMs: nowTs,
-          segments: [
-            {
-              targetKind: 'surface',
-              sceneId: null,
-              floorId: null,
-              points: [
-                { lat: 2050, lng: 3100, timestampMs: nowTs - 12_000 },
-                { lat: 2080, lng: 3140, timestampMs: nowTs - 6_000 },
-              ],
-            },
-            {
-              targetKind: kind,
-              sceneId: sid,
-              floorId: fid,
-              points: [
-                { lat: latLng[0] - 8, lng: latLng[1] - 8, timestampMs: nowTs - 2_000 },
-                { lat: latLng[0], lng: latLng[1], timestampMs: nowTs },
-              ],
-            },
-          ],
-        });
-
-        this.mapCanvas.setFollowLocked(true);
-        this.mapCanvas.updatePlayerPose(
-          mkPose('indoor', 'current_indoor_117', 'floor_11701', [480, 512]),
-          false,
-        );
-        const view117 = this.mapCanvas.getView();
-        const zoom117Auto = this.mapCanvas.getMapZoom();
-
-        this.mapCanvas.updatePlayerPose(
-          mkPose('indoor', 'current_indoor_116', 'floor_11601', [1500, 1500]),
-          false,
-        );
-        const view116B1 = this.mapCanvas.getView();
-        this.mapCanvas.updatePlayerPose(
-          mkPose('indoor', 'current_indoor_116', 'floor_11604', [1510, 1520]),
-          false,
-        );
-        const view116B4 = this.mapCanvas.getView();
-
-        this.mapCanvas.setView({ kind: 'surface' }, true, true);
-        await new Promise((r) => requestAnimationFrame(() => r(undefined)));
-        const manualSurfaceOk = this.mapCanvas.getView().kind === 'surface';
-
-        this.mapCanvas.updatePlayerPose(mkPose('surface', null, null, [2100, 3150]), true);
-        const backSurfaceOk = this.mapCanvas.getView().kind === 'surface';
-
-        checks.sewerFramingAutoZoomSwitchAndTrailIsolation = {
-          ok:
-            zoom118Box > -1.4 &&
-            view117.kind === 'indoor' &&
-            view117.floorId === 'floor_11701' &&
-            zoom117Auto >= 0.44 &&
-            view116B1.kind === 'indoor' &&
-            view116B1.floorId === 'floor_11601' &&
-            view116B4.kind === 'indoor' &&
-            view116B4.floorId === 'floor_11604' &&
-            manualSurfaceOk &&
-            backSurfaceOk,
-          detail: `zoom118Box=${zoom118Box.toFixed(2)}, zoom117Auto=${zoom117Auto.toFixed(2)}, B1->B4=${view116B1.kind === 'indoor' ? view116B1.floorId : 'no'}->${view116B4.kind === 'indoor' ? view116B4.floorId : 'no'}, crossLayer=${manualSurfaceOk}`,
-        };
-      }
-
-      // Check 27: Canvas full-dataset (1,507 surface markers) frame render benchmark
-      if (this.pack) {
-        await this.patchConfig({ hiddenItemIds: [], hideCollected: false });
-        this.elevationFilter = 'all';
-        this.searchQuery = '';
-        this.mapCanvas.setView({ kind: 'surface' }, true);
-        this.syncMapState();
-        const totalSurfaceRendered = this.mapCanvas.getVisibleMarkerCount();
-        const markerLayer = this.mapCanvas.getMarkerCanvasLayerForTest();
-        markerLayer.redrawSyncForBenchmark();
-        let sumMs = 0;
-        let maxMs = 0;
-        for (let i = 0; i < 30; i++) {
-          const dt = markerLayer.redrawSyncForBenchmark();
-          sumMs += dt;
-          if (dt > maxMs) maxMs = dt;
-        }
-        const avgMs = sumMs / 30;
-        const recHidden = DEFAULT_HIDDEN_REFRESHABLE_ITEMS.filter((id) =>
-          this.pack!.markers.some((m) => m.itemId === id),
-        );
-        await this.patchConfig({ hiddenItemIds: recHidden, hideCollected: true });
-        checks.canvasFullSurfaceRenderBenchmark = {
-          ok: totalSurfaceRendered >= 1500 && avgMs < 8.0,
-          detail: `markers=${totalSurfaceRendered}, avg=${avgMs.toFixed(2)}ms/frame, max=${maxMs.toFixed(2)}ms (30 frames)`,
-        };
-      }
-
-      // Check 28: Custom Victorian dropdowns
-      {
-        const nativeSelectCount = document.querySelectorAll('#topToolbar select').length;
-        const layerWrap = document.getElementById('selMapLayer');
-        const distWrap = document.getElementById('selDistrictJump');
-        const layerTrigger = layerWrap?.querySelector<HTMLButtonElement>('.sp-select-trigger');
-        const layerMenu = layerWrap?.querySelector<HTMLElement>('.sp-select-menu');
-        const distTrigger = distWrap?.querySelector<HTMLButtonElement>('.sp-select-trigger');
-        const distMenu = distWrap?.querySelector<HTMLElement>('.sp-select-menu');
-
-        layerTrigger?.click();
-        await new Promise((r) => requestAnimationFrame(() => r(undefined)));
-        const layerOpenOk = Boolean(
-          layerMenu && !layerMenu.hidden && layerWrap?.classList.contains('is-open'),
-        );
-        const layerRect = layerMenu?.getBoundingClientRect();
-        const layerBoundsOk = Boolean(
-          layerRect &&
-            layerRect.width >= 240 &&
-            layerRect.left >= 0 &&
-            layerRect.right <= window.innerWidth + 1 &&
-            layerRect.bottom <= window.innerHeight + 1,
-        );
-        const layerRadius = layerMenu
-          ? parseFloat(getComputedStyle(layerMenu).borderTopLeftRadius)
-          : 0;
-        const layerOpts = layerWrap?.querySelectorAll<HTMLButtonElement>('.sp-select-option') ?? [];
-        const b1Opt = layerWrap?.querySelector<HTMLButtonElement>(
-          '[data-opt-val="indoor:current_indoor_116:floor_11601"]',
-        );
-        b1Opt?.click();
-        await new Promise((r) => requestAnimationFrame(() => r(undefined)));
-        const switchedToB1 =
-          this.activeView.kind === 'indoor' &&
-          this.activeView.floorId === 'floor_11601' &&
-          Boolean(layerWrap?.classList.contains('is-underground')) &&
-          Boolean(layerWrap?.querySelector('.sp-select-label')?.textContent?.includes('地下一层'));
-
-        layerTrigger?.click();
-        await new Promise((r) => requestAnimationFrame(() => r(undefined)));
-        distTrigger?.click();
-        await new Promise((r) => requestAnimationFrame(() => r(undefined)));
-        const mutualExclusiveOk =
-          Boolean(distMenu && !distMenu.hidden) && !layerWrap?.classList.contains('is-open');
-        const distRect = distMenu?.getBoundingClientRect();
-        const distBoundsOk = Boolean(
-          distRect &&
-            distRect.width >= 240 &&
-            distRect.left >= 0 &&
-            distRect.right <= window.innerWidth + 1 &&
-            distRect.bottom <= window.innerHeight + 1,
-        );
-        const distOpts = distWrap?.querySelectorAll<HTMLButtonElement>('.sp-select-option') ?? [];
-        const dismissOk =
-          this.toolbar.dismissOpenPopovers() && !distWrap?.classList.contains('is-open');
-
-        this.mapCanvas.setView({ kind: 'surface' }, true);
-        await new Promise((r) => window.setTimeout(r, 170));
-        const restoredSurfaceOk =
-          this.activeView.kind === 'surface' && !layerWrap?.classList.contains('is-underground');
-
-        checks.customSelectDropdownsStyledAndFunctional = {
-          ok:
-            nativeSelectCount === 0 &&
-            layerOpenOk &&
-            layerBoundsOk &&
-            layerRadius >= 8 &&
-            layerOpts.length === 8 &&
-            switchedToB1 &&
-            mutualExclusiveOk &&
-            distBoundsOk &&
-            distOpts.length === 16 &&
-            dismissOk &&
-            restoredSurfaceOk,
-          detail: `nativeSelects=${nativeSelectCount}, layerOpen=${layerOpenOk}(r=${layerRadius}px,opts=${layerOpts.length},bounds=${layerBoundsOk}), b1Switch=${switchedToB1}, mutualExcl=${mutualExclusiveOk}, distOpts=${distOpts.length}(bounds=${distBoundsOk}), dismiss=${dismissOk}, restored=${restoredSurfaceOk}`,
-        };
-      }
-
-      // Check 29: Unclamped narrow sewer 16:9 viewport sync (DOM mask, zero drift) & underground elevation filter labels
-      {
-        const synSewer: ViewportMatchResult = {
-          matched: true,
-          targetKind: 'indoor',
-          sceneId: 'current_indoor_118',
-          floorId: 'floor_11801',
-          leafletBounds: [
-            [975, -456],
-            [2138, 1610],
-          ],
-          centerLatLng: [1556.5, 577],
-          pixelRect: [-456, 934, 1610, 2097],
-          scaleMapPerScreen: 1.076,
-          inliers: 42,
-          confidence: 0.91,
-          elapsedMs: 28,
-          message: 'self-test unclamped sewer sync',
-        };
-        this.mapCanvas.applyViewportSync(synSewer);
-        await new Promise((r) => requestAnimationFrame(() => r(undefined)));
-        const sewerCenter = this.mapCanvas.getMapCenter();
-        const centerErr = Math.hypot(sewerCenter.lat - 1556.5, sewerCenter.lng - 577);
-        const maskOverlay = document.querySelector<HTMLElement>('.sp-sync-mask-overlay');
-        const maskVisible = Boolean(maskOverlay && !maskOverlay.hidden);
-        const lockActive = this.mapCanvas.isSyncViewportLocked();
-
-        const btnDisplay = document.getElementById('btnDisplayMenu') as HTMLButtonElement | null;
-        btnDisplay?.click();
-        await new Promise((r) => requestAnimationFrame(() => r(undefined)));
-        const popEl = document.getElementById('displayPopover');
-        const ugLabelsOk = Boolean(
-          popEl?.textContent?.includes('独立密室') && popEl?.textContent?.includes('下层水渠'),
-        );
-
-        this.mapCanvas.setView({ kind: 'surface' }, true);
-        await new Promise((r) => requestAnimationFrame(() => r(undefined)));
-        const maskCleared = Boolean(maskOverlay && maskOverlay.hidden);
-        const surfLabelsOk = Boolean(
-          popEl?.textContent?.includes('建筑室内') && popEl?.textContent?.includes('低处下沉'),
-        );
-        this.toolbar.dismissOpenPopovers();
-
-        checks.unclampedSewerSyncAndUndergroundElevLabels = {
-          ok:
-            centerErr < 3.0 &&
-            maskVisible &&
-            lockActive &&
-            ugLabelsOk &&
-            maskCleared &&
-            surfLabelsOk,
-          detail: `centerErr=${centerErr.toFixed(2)}px, maskVis=${maskVisible}, lock=${lockActive}, ugLabels=${ugLabelsOk}, cleared=${maskCleared}, surfLabels=${surfLabelsOk}`,
-        };
-      }
-
-      // Check 30: Out-of-bounds pose rejection, degenerate sync rejection & GPU VRAM pause/unpause canvas recovery
-      {
-        this.mapCanvas.setView({ kind: 'surface' }, true);
-        this.syncMapState();
-        const validPose: PlayerPosePayload = {
-          matched: true,
-          trackingActive: true,
-          targetKind: 'surface',
-          sceneId: null,
-          floorId: null,
-          latLng: [2150, 3200],
-          headingDeg: 45,
-          confidence: 0.9,
-          teleported: false,
-          updatedAtMs: Date.now(),
-          segments: [],
-        };
-        this.mapCanvas.updatePlayerPose(validPose, true);
-        const beforeOobCenter = this.mapCanvas.getMapCenter();
-
-        // Inject an out-of-bounds pose in map void (e.g. gacha summon screen false lock) -> MUST reject!
-        const oobPose: PlayerPosePayload = {
-          ...validPose,
-          latLng: [100, 180],
-          updatedAtMs: Date.now() + 100,
-        };
-        this.mapCanvas.updatePlayerPose(oobPose, true);
-        const afterOobCenter = this.mapCanvas.getMapCenter();
-        const oobRejected =
-          Math.hypot(afterOobCenter.lat - beforeOobCenter.lat, afterOobCenter.lng - beforeOobCenter.lng) < 2;
-
-        // Inject a degenerate 0x0 viewport sync -> MUST reject without locking sync or exploding zoom!
-        const degSync: ViewportMatchResult = {
-          matched: true,
-          targetKind: 'surface',
-          sceneId: null,
-          floorId: null,
-          leafletBounds: [
-            [0, 0],
-            [0, 0],
-          ],
-          centerLatLng: [0, 0],
-          pixelRect: [0, 4096, 0, 4096],
-          scaleMapPerScreen: 1.0,
-          inliers: 14,
-          confidence: 0.5,
-          elapsedMs: 12,
-          message: 'degenerate test sync',
-        };
-        this.mapCanvas.applyViewportSync(degSync);
-        const degRejected =
-          !this.mapCanvas.isSyncViewportLocked() &&
-          this.mapCanvas.getMapZoom() <= 2.2 &&
-          this.mapCanvas.getVisibleMarkerCount() >= 500;
-
-        // Cycle pause (releases GPU canvas & sprite cache) -> unpause -> verify fresh marker sprites draw
-        this.mapCanvas.setPaused(true);
-        this.mapCanvas.setPaused(false);
-        const markerLayer = this.mapCanvas.getMarkerCanvasLayerForTest();
-        markerLayer.redrawSyncForBenchmark();
-        await new Promise((r) => requestAnimationFrame(() => r(undefined)));
-        const recoveredMarkers = this.mapCanvas.getVisibleMarkerCount();
-        const recoveredIcons = this.mapCanvas.getLoadedIconCount();
-        const markerCanvasEl = document.querySelector<HTMLCanvasElement>('.sp-marker-canvas');
-        let hasPaintedPixels = false;
-        if (markerCanvasEl && markerCanvasEl.width > 10 && markerCanvasEl.height > 10) {
-          const ctx2d = markerCanvasEl.getContext('2d');
-          if (ctx2d) {
-            const sample = ctx2d.getImageData(
-              0,
-              0,
-              Math.min(markerCanvasEl.width, 600),
-              Math.min(markerCanvasEl.height, 400),
-            ).data;
-            for (let i = 3; i < sample.length; i += 16) {
-              if (sample[i] > 20) {
-                hasPaintedPixels = true;
-                break;
-              }
-            }
-          }
-        }
-        checks.oobPoseDegenerateSyncAndPauseRecovery = {
-          ok: oobRejected && degRejected && recoveredMarkers >= 500 && recoveredIcons >= 38 && hasPaintedPixels,
-          detail: `oobRejected=${oobRejected}, degRejected=${degRejected}, recoveredMarkers=${recoveredMarkers}, icons=${recoveredIcons}, painted=${hasPaintedPixels}`,
-        };
-      }
-
-      const captureShot = async (name: string) => {
-        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r(undefined))));
-        await new Promise((r) => window.setTimeout(r, 220));
-        try {
-          await invoke<boolean>('capture_selftest_screenshot', { name });
-        } catch {
-          // ignore if shot dir not configured
-        }
-      };
-
-      const checkNoHudOverlapInCurrentViewport = (label: string) => {
-        const vw = window.innerWidth;
-        const vh = window.innerHeight;
-        const hudIds = [
-          'topToolbar',
-          'sidebar',
-          'floorBar',
-          'poseUnavailableToast',
-          'detailPopover',
-          'boxSelectBar',
-          'undoToast',
-          'statusBanner',
-          'btnRecenterFab',
-        ];
-        const boxes: Array<{ id: string; r: DOMRect }> = [];
-        const issues: string[] = [];
-
-        for (const id of hudIds) {
-          const el = document.getElementById(id);
-          if (!el || el.hidden) continue;
-          if (id === 'sidebar' && el.classList.contains('collapsed')) continue;
-          if (id === 'statusBanner' && !el.classList.contains('show')) continue;
-          const r = el.getBoundingClientRect();
-          if (r.width <= 1 || r.height <= 1) continue;
-          if (r.left < -1 || r.top < -1 || r.right > vw + 1 || r.bottom > vh + 1) {
-            issues.push(
-              `${id}:oob(${Math.round(r.left)},${Math.round(r.top)},${Math.round(r.right)},${Math.round(r.bottom)} in ${vw}x${vh})`,
-            );
-          }
-          boxes.push({ id, r });
-        }
-
-        for (let i = 0; i < boxes.length; i++) {
-          for (let j = i + 1; j < boxes.length; j++) {
-            const a = boxes[i];
-            const b = boxes[j];
-            const ix = Math.min(a.r.right, b.r.right) - Math.max(a.r.left, b.r.left);
-            const iy = Math.min(a.r.bottom, b.r.bottom) - Math.max(a.r.top, b.r.top);
-            if (ix > 2 && iy > 2) {
-              issues.push(`${a.id}<->${b.id}(${Math.round(ix)}x${Math.round(iy)}px)`);
-            }
-          }
-        }
-        return {
-          ok: issues.length === 0,
-          detail:
-            issues.length === 0
-              ? `${label}(${vw}x${vh}): ${boxes.length} HUDs clean`
-              : `${label}(${vw}x${vh}): ${issues.join('; ')}`,
-        };
-      };
-
-      const dismissTransientToastsForCleanShot = () => {
-        if (this.statusTimer) {
-          window.clearTimeout(this.statusTimer);
-          this.statusTimer = null;
-        }
-        this.statusBannerEl.classList.remove('show');
-        if (this.undoTimer) {
-          window.clearTimeout(this.undoTimer);
-          this.undoTimer = null;
-        }
-        if (this.undoCloseTimer !== null) {
-          window.clearTimeout(this.undoCloseTimer);
-          this.undoCloseTimer = null;
-        }
-        this.appShell.classList.remove('has-undo-toast');
-        this.undoToastEl.classList.remove('is-open', 'is-closing');
-        this.undoToastEl.hidden = true;
-      };
-
-      // Check 31: Minimalist flat UI verification (borderless flat buttons, zero gold borders)
-      {
-        const btnIds = [
-          'btnToggleSidebar',
-          'btnFollowPlayer',
-          'btnSyncNow',
-          'btnHideCollected',
-          'btnDisplayMenu',
-          'btnSettings',
-          'btnPill',
-        ];
-        const borderViolations: string[] = [];
-        for (const id of btnIds) {
-          const el = document.getElementById(id);
-          if (!el) {
-            borderViolations.push(`${id}:missing`);
-            continue;
-          }
-          const cs = getComputedStyle(el);
-          if (parseFloat(cs.borderTopWidth) > 0.1 || parseFloat(cs.borderLeftWidth) > 0.1) {
-            borderViolations.push(`${id}:border=${cs.borderTopWidth}`);
-          }
-        }
-        const goldChecks = ['topToolbar', 'sidebar', 'btnSyncNow', 'btnPill'];
-        for (const id of goldChecks) {
-          const el = document.getElementById(id);
-          if (!el) continue;
-          const bc = getComputedStyle(el).borderColor;
-          if (bc.includes('201, 168, 108') || bc.includes('227, 200, 145')) {
-            borderViolations.push(`${id}:goldBorder=${bc}`);
-          }
-        }
-        checks.minimalistFlatUiZeroGoldBorders = {
-          ok: borderViolations.length === 0,
-          detail:
-            borderViolations.length === 0
-              ? `7 flat borderless buttons + neutral panels verified`
-              : `violations: ${borderViolations.join(', ')}`,
-        };
-      }
-
-      // Check 32: Multi-token search, zero-rebuild keyboard nav, DetailPopover draft preservation & Modal Escape reset
-      if (this.pack) {
-        dismissTransientToastsForCleanShot();
-        const searchInp = document.getElementById('tbSearchInput') as HTMLInputElement | null;
-        this.toolbar.setSearchInputProgrammatically('中心 宝箱');
-        await new Promise((r) => requestAnimationFrame(() => r(undefined)));
-        const multiCount = this.searchMatches.length;
-        const firstRowBefore = document.querySelector<HTMLButtonElement>('#searchDropdown [data-search-idx="0"]');
-        searchInp?.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }));
-        const firstRowAfter = document.querySelector<HTMLButtonElement>('#searchDropdown [data-search-idx="0"]');
-        const secondRowAfter = document.querySelector<HTMLButtonElement>('#searchDropdown [data-search-idx="1"]');
-        const zeroRebuildKeyNav =
-          firstRowBefore !== null &&
-          firstRowBefore === firstRowAfter &&
-          Boolean(secondRowAfter?.classList.contains('highlighted'));
-
-        // Capture live screenshot of search dropdown
-        await captureShot('04_search_dropdown_open');
-        this.toolbar.setSearchInputProgrammatically('');
-
-        // DetailPopover unsaved note draft preservation during re-render of same marker
-        const sampleSafe =
-          this.pack.markers.find((m) => m.passwords.length > 0 && m.image) ??
-          this.pack.markers.find((m) => m.passwords.length > 0) ??
-          this.pack.markers[0];
-        this.mapCanvas.flyToMarker(sampleSafe);
-        await new Promise((r) => window.setTimeout(r, 260));
-        await captureShot('02_detail_safe_passcode');
-        const noteInput = document.getElementById('inpCustomNote') as HTMLInputElement | null;
-        if (noteInput) {
-          noteInput.focus();
-          noteInput.value = '未保存草稿测试_KEEP';
-        }
-        this.renderDetail();
-        const preservedDraftOk =
-          (document.getElementById('inpCustomNote') as HTMLInputElement | null)?.value ===
-          '未保存草稿测试_KEEP';
-
-        // DataSetupModal Escape closes & disarms confirmReset
-        this.modalVisible = true;
-        this.renderModal();
-        await new Promise((r) => window.setTimeout(r, 260));
-        await captureShot('06_settings_modal');
-        document.getElementById('btnResetProgress')?.click();
-        const armedText = document.getElementById('btnResetProgress')?.textContent?.includes('再点一次') ?? false;
-        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
-        await new Promise((r) => requestAnimationFrame(() => r(undefined)));
-        this.modalVisible = true;
-        this.renderModal();
-        await new Promise((r) => requestAnimationFrame(() => r(undefined)));
-        const disarmedAfterEsc = !(
-          document.getElementById('btnResetProgress')?.textContent?.includes('再点一次') ?? true
-        );
-        this.modalVisible = false;
-        this.renderModal();
-
-        this.selectedMarker = null;
-        this.selectedSiblings = [];
-        this.syncMapState();
-        this.renderDetail();
-        dismissTransientToastsForCleanShot();
-
-        checks.multiTokenSearchDraftPreserveAndModalReset = {
-          ok: multiCount > 0 && zeroRebuildKeyNav && preservedDraftOk && armedText && disarmedAfterEsc,
-          detail: `multiToken=${multiCount}, zeroRebuildKeyNav=${zeroRebuildKeyNav}, draftPreserved=${preservedDraftOk}, modalConfirmResetCleared=${armedText && disarmedAfterEsc}`,
-        };
-      }
-
-      // Check 33: 2,500-point incremental trail accumulation & 16-bucket trail render benchmark (< 8ms/frame)
-      {
-        this.mapCanvas.setView({ kind: 'surface' }, true);
-        this.setSidebarCollapsed(false);
-        const nowTs = Date.now();
-        const basePts = Array.from({ length: 2400 }, (_, i) => {
-          const ang = i * 0.06;
-          return {
-            lat: 2100 + Math.sin(ang) * 90 + i * 0.08,
-            lng: 3000 + Math.cos(ang) * 110 + i * 0.14,
-            timestampMs: nowTs - (2500 - i) * 125,
-          };
-        });
-        const fullPose: PlayerPosePayload = {
-          matched: true,
-          trackingActive: true,
-          targetKind: 'surface',
-          sceneId: null,
-          floorId: null,
-          latLng: [basePts[basePts.length - 1].lat, basePts[basePts.length - 1].lng],
-          headingDeg: 65,
-          confidence: 0.93,
-          teleported: false,
-          updatedAtMs: nowTs - 100 * 125,
-          segments: [{ targetKind: 'surface', sceneId: null, floorId: null, points: basePts }],
-          trailIncremental: false,
-        };
-        this.mapCanvas.updatePlayerPose(fullPose, true);
-        for (let k = 0; k < 100; k++) {
-          const i = 2400 + k;
-          const ang = i * 0.06;
-          const lat = 2100 + Math.sin(ang) * 90 + i * 0.08;
-          const lng = 3000 + Math.cos(ang) * 110 + i * 0.14;
-          const ts = nowTs - (99 - k) * 125;
-          this.mapCanvas.updatePlayerPose(
-            {
-              matched: true,
-              trackingActive: true,
-              targetKind: 'surface',
-              sceneId: null,
-              floorId: null,
-              latLng: [lat, lng],
-              headingDeg: (65 + k * 2) % 360,
-              confidence: 0.92,
-              teleported: false,
-              updatedAtMs: ts,
-              segments: [
-                { targetKind: 'surface', sceneId: null, floorId: null, points: [{ lat, lng, timestampMs: ts }] },
-              ],
-              trailIncremental: true,
-            },
-            false,
-          );
-        }
-        let sumTrackMs = 0;
-        let maxTrackMs = 0;
-        for (let r = 0; r < 30; r++) {
-          const dt = this.mapCanvas.redrawTrackSyncForBenchmark();
-          sumTrackMs += dt;
-          if (dt > maxTrackMs) maxTrackMs = dt;
-        }
-        const avgTrackMs = sumTrackMs / 30;
-        await captureShot('01_maximized_surface_overview');
-        checks.incrementalTrail2500PtBenchmark = {
-          ok: avgTrackMs < 8.0 && this.mapCanvas.getTrailSegmentCount() === 1,
-          detail: `pts=2500(100 incremental), avg=${avgTrackMs.toFixed(2)}ms/frame, max=${maxTrackMs.toFixed(2)}ms`,
-        };
-      }
-
-      // Check 34: Search latency (100 queries) + 16-step wheel zoom sweep benchmark
-      if (this.pack) {
-        const queries = ['宝箱', '密码', '中心', '高处', '下水道', '保险箱', '书页', '白砂', '中心 宝箱', '0'];
-        const tSearch = performance.now();
-        for (let i = 0; i < 100; i++) {
-          this.searchQuery = queries[i % queries.length];
-          this.recomputeSearchMatches();
-        }
-        const avgSearchMs = (performance.now() - tSearch) / 100;
-        this.searchQuery = '';
-        this.recomputeSearchMatches();
-
-        const mapEl = document.getElementById('mapCanvas')!;
-        const mr = mapEl.getBoundingClientRect();
-        const zoomStart = this.mapCanvas.getMapZoom();
-        const tZoom = performance.now();
-        for (let i = 0; i < 8; i++) {
-          mapEl.dispatchEvent(
-            new WheelEvent('wheel', {
-              deltaY: -120,
-              clientX: mr.left + mr.width * 0.55,
-              clientY: mr.top + mr.height * 0.5,
-              bubbles: true,
-              cancelable: true,
-            }),
-          );
-          await new Promise((r) => requestAnimationFrame(() => r(undefined)));
-        }
-        const zoomPeak = this.mapCanvas.getMapZoom();
-        for (let i = 0; i < 8; i++) {
-          mapEl.dispatchEvent(
-            new WheelEvent('wheel', {
-              deltaY: 120,
-              clientX: mr.left + mr.width * 0.55,
-              clientY: mr.top + mr.height * 0.5,
-              bubbles: true,
-              cancelable: true,
-            }),
-          );
-          await new Promise((r) => requestAnimationFrame(() => r(undefined)));
-        }
-        const zoomEnd = this.mapCanvas.getMapZoom();
-        const zoomTotalMs = performance.now() - tZoom;
-        const lastMarkerMs = this.mapCanvas.getLastCanvasRenderMs();
-        checks.searchAndWheelZoomBenchmarks = {
-          ok:
-            avgSearchMs < 2.5 &&
-            zoomPeak > zoomStart + 0.5 &&
-            Math.abs(zoomEnd - zoomStart) < 0.25 &&
-            lastMarkerMs < 10.0,
-          detail: `searchAvg=${avgSearchMs.toFixed(3)}ms(100x), zoom=${zoomStart.toFixed(2)}->${zoomPeak.toFixed(2)}->${zoomEnd.toFixed(2)} (${zoomTotalMs.toFixed(0)}ms total, markerFrame=${lastMarkerMs.toFixed(2)}ms)`,
-        };
-      }
-
-      // Capture Display Popover & Districts Sidebar screenshots cleanly
-      {
-        const btnDisplay = document.getElementById('btnDisplayMenu') as HTMLButtonElement | null;
-        btnDisplay?.click();
-        await captureShot('05_display_popover_open');
-        this.toolbar.dismissOpenPopovers();
-
-        const distTabBtn = document.querySelector<HTMLButtonElement>('.sidebar-tab[data-tab="districts"]');
-        distTabBtn?.click();
-        await captureShot('09_districts_tab_sidebar');
-        const legendTabBtn = document.querySelector<HTMLButtonElement>('.sidebar-tab[data-tab="legend"]');
-        legendTabBtn?.click();
-      }
-
-      // Check 35: Seamless B1 -> B2 -> B3 -> B4 -> 11801 -> Surface live player switch & underground screenshot
-      {
-        const nowTs = Date.now();
-        const steps: Array<{ kind: string; sid: string | null; fid: string | null; pos: [number, number] }> = [
-          { kind: 'indoor', sid: 'current_indoor_116', fid: 'floor_11601', pos: [1520, 1480] },
-          { kind: 'indoor', sid: 'current_indoor_116', fid: 'floor_11602', pos: [1525, 1488] },
-          { kind: 'indoor', sid: 'current_indoor_116', fid: 'floor_11603', pos: [1530, 1495] },
-          { kind: 'indoor', sid: 'current_indoor_116', fid: 'floor_11604', pos: [1538, 1502] },
-          { kind: 'indoor', sid: 'current_indoor_118', fid: 'floor_11801', pos: [1550, 480] },
-          { kind: 'surface', sid: null, fid: null, pos: [2150, 3200] },
-        ];
-        let allMatched = true;
-        this.mapCanvas.setFollowLocked(true);
-        for (let idx = 0; idx < steps.length; idx++) {
-          const st = steps[idx];
-          this.mapCanvas.updatePlayerPose(
-            {
-              matched: true,
-              trackingActive: true,
-              targetKind: st.kind,
-              sceneId: st.sid,
-              floorId: st.fid,
-              latLng: st.pos,
-              headingDeg: 110 + idx * 25,
-              confidence: 0.91,
-              teleported: true,
-              updatedAtMs: nowTs + idx * 400,
-              segments: [
-                {
-                  targetKind: st.kind,
-                  sceneId: st.sid,
-                  floorId: st.fid,
-                  points: [
-                    { lat: st.pos[0] - 12, lng: st.pos[1] - 10, timestampMs: nowTs + idx * 400 - 2000 },
-                    { lat: st.pos[0], lng: st.pos[1], timestampMs: nowTs + idx * 400 },
-                  ],
-                },
-              ],
-            },
-            false,
-          );
-          const v = this.mapCanvas.getView();
-          const okStep =
-            st.kind === 'surface'
-              ? v.kind === 'surface'
-              : v.kind === 'indoor' && v.sceneId === st.sid && v.floorId === st.fid;
-          if (!okStep) allMatched = false;
-          if (idx === 0) {
-            dismissTransientToastsForCleanShot();
-            await captureShot('03_underground_sewer_floors');
-          }
-        }
-        checks.seamlessMultiFloorAndSurfaceSwitch = {
-          ok: allMatched,
-          detail: `6-hop B1->B2->B3->B4->11801->Surface live switch allMatched=${allMatched}`,
-        };
-      }
-
-      // Check 36: Strict Pairwise Zero-Overlap HUD Torture Matrix across 4 Real Window Sizes
-      if (this.pack) {
-        const tortureResults: Array<{ ok: boolean; detail: string }> = [];
-        const b1Marker =
-          this.pack.markers.find((m) => m.indoor?.s === 'current_indoor_116' && m.indoor?.f === 'floor_11601') ??
-          this.pack.markers[0];
-
-        const setupSimultaneousHudTorture = async (vpLabel: string, shotName?: string) => {
-          this.mapCanvas.setView({ kind: 'indoor', sceneId: 'current_indoor_116', floorId: 'floor_11601' }, true);
-          this.mapCanvas.updatePlayerPose(
-            {
-              matched: true,
-              trackingActive: true,
-              targetKind: 'indoor',
-              sceneId: 'current_indoor_116',
-              floorId: 'floor_11601',
-              latLng: [1520, 1480],
-              headingDeg: 90,
-              confidence: 0.9,
-              teleported: false,
-              updatedAtMs: Date.now(),
-              segments: [],
-            },
-            false,
-          );
-          this.mapCanvas.setFollowLocked(false); // shows recenterFab
-          this.selectedMarker = b1Marker;
-          this.selectedSiblings = [b1Marker];
-          if (window.innerWidth <= 960 && !this.sidebarCollapsed) {
-            this.setSidebarCollapsed(true);
-          }
-          this.renderDetail(); // shows detailPopover
-          this.mapCanvas.triggerBoxSelectForTest([b1Marker.id]); // shows boxSelectBar
-          this.showUndoToast('已标记测试点位', async () => {}); // shows undoToast
-          this.showStatusBanner('地下一层多浮层零重叠校验'); // shows statusBanner
-          // Wait for sidebar slide (300ms), HUD lane transitions (280ms), and detail/toast enter animations (240ms) to settle
-          await new Promise((r) => window.setTimeout(r, 380));
-          await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r(undefined))));
-          const res = checkNoHudOverlapInCurrentViewport(vpLabel);
-          tortureResults.push(res);
-          if (shotName) {
-            await captureShot(shotName);
-          }
-        };
-
-        // 1. Maximized (~1920x1032)
-        this.setSidebarCollapsed(false);
-        await setupSimultaneousHudTorture('max');
-
-        // 2. Windowed 1240x800
-        await invoke<boolean>('animate_toggle_maximize');
-        await win.setSize(new LogicalSize(1240, 800));
-        await new Promise((r) => window.setTimeout(r, 180));
-        this.setSidebarCollapsed(false);
-        await setupSimultaneousHudTorture('1240x800', '07_windowed_1240_hud_stress');
-
-        // 3. Medium-narrow 920x640 (auto-collapses sidebar when detail opens)
-        await win.setSize(new LogicalSize(920, 640));
-        await new Promise((r) => window.setTimeout(r, 180));
-        await setupSimultaneousHudTorture('920x640');
-
-        // 4. Minimum narrow 680x460 (detail mode)
-        await win.setSize(new LogicalSize(680, 460));
-        await new Promise((r) => window.setTimeout(r, 180));
-        await setupSimultaneousHudTorture('680x460-detail', '08_narrow_680_detail_hud');
-
-        // 5. Minimum narrow 680x460 (sidebar open, detail closed, all other HUDs active)
-        this.selectedMarker = null;
-        this.selectedSiblings = [];
-        this.renderDetail();
-        this.setSidebarCollapsed(false);
-        this.showUndoToast('已标记测试点位', async () => {});
-        this.showStatusBanner('窄窗侧栏模式零重叠校验');
-        await new Promise((r) => window.setTimeout(r, 380));
-        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r(undefined))));
-        tortureResults.push(checkNoHudOverlapInCurrentViewport('680x460-sidebar'));
-        await captureShot('10_narrow_680_sidebar_hud');
-
-        // Clean up torture HUDs & restore maximized
-        this.boxSelectedIds = [];
-        this.renderBoxSelectBar();
-        this.selectedMarker = null;
-        this.selectedSiblings = [];
-        this.renderDetail();
-        this.mapCanvas.setView({ kind: 'surface' }, true);
-        await invoke<boolean>('animate_toggle_maximize');
-        await new Promise((r) => window.setTimeout(r, 180));
-        this.setSidebarCollapsed(false);
-
-        checks.strictHudZeroOverlapAllViewports = {
-          ok: tortureResults.every((r) => r.ok),
-          detail: tortureResults.map((r) => r.detail).join(' | '),
-        };
-      }
-
-      // Check 37: 3x Rapid Floating Pill Collapse <-> Expand Round-Trip Latency & Recovery
-      {
-        const tPill = performance.now();
-        let allCyclesOk = true;
-        for (let c = 0; c < 3; c++) {
-          await invoke<boolean>('set_mini_pill_mode', { collapsed: true, syncOnExpand: false });
-          await new Promise((r) => window.setTimeout(r, 120));
-          const pm = await invoke<PillWindowMetrics>('get_pill_window_metrics');
-          await invoke<boolean>('set_mini_pill_mode', { collapsed: false, syncOnExpand: false });
-          await new Promise((r) => window.setTimeout(r, 120));
-          const pmAfter = await invoke<PillWindowMetrics>('get_pill_window_metrics');
-          const vis = await win.isVisible();
-          if (
-            pm.logicalWidth > 50 ||
-            pm.logicalHeight > 50 ||
-            !pm.isVisible ||
-            !pm.hasLayered ||
-            pmAfter.isVisible ||
-            !vis ||
-            this.miniPillMode
-          ) {
-            allCyclesOk = false;
-          }
-        }
-        const avgCycleMs = (performance.now() - tPill) / 3;
-        const markerLayer = this.mapCanvas.getMarkerCanvasLayerForTest();
-        const postPillFrameMs = markerLayer.redrawSyncForBenchmark();
-        checks.rapidPillRoundTrip3xBenchmark = {
-          ok: allCyclesOk && postPillFrameMs < 10.0 && this.mapCanvas.getVisibleMarkerCount() >= 500,
-          detail: `3 cycles ok=${allCyclesOk}, avgCycle=${avgCycleMs.toFixed(0)}ms, postPillRedraw=${postPillFrameMs.toFixed(2)}ms`,
-        };
-      }
-
-      // Check 38: Dark/Light Modes + 6 Accents + Update-Ready Icon Left of Follow + Non-Card Flat Settings
-      {
-        const origMode = this.config.themeMode;
-        const origAccent = this.config.accentPreset;
-        const origUpd = { ...this.updateStatus };
-
-        // Simulate downloaded update ready -> verify prominent icon strictly left of Follow button
-        this.updateStatus = {
-          state: 'ready',
-          currentVersion: '1.2.0',
-          latestVersion: '1.2.0',
-          notes: '1. 新增测试更新项\n2. 优化大陆直连更新速度',
-          pubDate: '2026-12-23',
-          progressPct: 100,
-          downloadedBytes: 12_500_000,
-          totalBytes: 12_500_000,
-          error: null,
-          stagedPath: null,
-          checkedAtMs: Date.now(),
-        };
-        this.renderToolbar();
-        await new Promise((r) => requestAnimationFrame(() => r(undefined)));
-        const updWrap = document.getElementById('updateMenuWrap')!;
-        const updBtn = document.getElementById('btnUpdateReady')!;
-        const followBtn = document.getElementById('btnFollowPlayer')!;
-        const updVisible = !updWrap.hidden && updBtn.getBoundingClientRect().width > 20;
-        const updLeftOfFollow =
-          updBtn.getBoundingClientRect().right <= followBtn.getBoundingClientRect().left + 1;
-
-        // Open update popover and verify notes & install CTA render
-        updBtn.click();
-        await new Promise((r) => requestAnimationFrame(() => r(undefined)));
-        const updPop = document.getElementById('updatePopover')!;
-        const updPopOpen = !updPop.hidden && Boolean(updPop.querySelector('#btnPopoverInstallUpdate'));
-        this.toolbar.dismissOpenPopovers();
-
-        // Cycle all 6 accents + light mode and inspect Settings non-card flat layout
-        const accents: AccentPreset[] = ['cobalt', 'silver-teal', 'amber', 'emerald', 'violet', 'rose'];
-        let allAccentsApplied = true;
-        for (const acc of accents) {
-          this.applyTheme('light', acc);
-          if (document.documentElement.dataset.accent !== acc) allAccentsApplied = false;
-        }
-        await this.patchConfig({ themeMode: 'light', accentPreset: 'cobalt' });
-        dismissTransientToastsForCleanShot();
-        await new Promise((r) => window.setTimeout(r, 120));
-        const lightBg = getComputedStyle(document.documentElement).getPropertyValue('--bg-panel').trim();
-        await captureShot('11_light_mode_update_ready');
-
-        // Open Settings modal in dark mode + amber accent to verify non-card flat sections
-        await this.patchConfig({ themeMode: 'dark', accentPreset: 'amber' });
-        this.modalVisible = true;
-        this.renderModal();
-        await new Promise((r) => window.setTimeout(r, 140));
-        const firstSec = document.querySelector<HTMLElement>('.modal-section');
-        const flatSectionNoCard = Boolean(
-          firstSec && getComputedStyle(firstSec).borderRadius === '0px',
-        );
-        await captureShot('12_settings_flat_appearance_update');
-        this.modalVisible = false;
-        this.renderModal();
-
-        // Restore original theme & update state
-        this.updateStatus = origUpd;
-        await this.patchConfig({ themeMode: origMode, accentPreset: origAccent });
-        this.renderToolbar();
-
-        checks.themeModesAccentsUpdaterIconAndFlatSettings = {
-          ok: updVisible && updLeftOfFollow && updPopOpen && allAccentsApplied && lightBg === '#ffffff' && flatSectionNoCard,
-          detail: `updVis=${updVisible}, leftOfFollow=${updLeftOfFollow}, updPop=${updPopOpen}, 6Accents=${allAccentsApplied}, lightPanel=${lightBg}, flatSettings=${flatSectionNoCard}`,
-        };
-      }
-
-      // Check 39: Persistent Pose-Unavailable Toast + Map Dimming Scrim + Room Guard + Manual Close
-      {
-        this.dismissedUnavailableEpisode = -1;
-        this.applyTrackingAvailability({ status: 'unavailable', episodeId: 1 });
-        await new Promise((r) => window.setTimeout(r, 160));
-        const toastEl = this.poseUnavailableToastEl;
-        const toastVisible = !toastEl.hidden && getComputedStyle(toastEl).display !== 'none';
-        const hlNodes = Array.from(toastEl.querySelectorAll('.toast-hl')).map((n) => n.textContent?.trim());
-        const exactHighlights =
-          hlNodes.length === 3 &&
-          hlNodes[0] === '游戏菜单' &&
-          hlNodes[1] === '剧情动画' &&
-          hlNodes[2] === '剧情场景';
-        const mapDimmed = this.mapStageEl.classList.contains('is-pose-unavailable');
-        const fabHiddenWhenUnavailable = this.recenterFabEl.hidden;
-        await captureShot('13_pose_unavailable_dim_toast');
-
-        // Transitioning to `in_room` MUST immediately hide Toast and restore map brightness!
-        this.applyTrackingAvailability({ status: 'in_room', episodeId: 1 });
-        await new Promise((r) => requestAnimationFrame(() => r(undefined)));
-        const clearedInRoom = toastEl.hidden && !this.mapStageEl.classList.contains('is-pose-unavailable');
-
-        // Re-trigger episode 2, then test manual close button
-        this.applyTrackingAvailability({ status: 'unavailable', episodeId: 2 });
-        await new Promise((r) => requestAnimationFrame(() => r(undefined)));
-        toastEl.querySelector<HTMLButtonElement>('#btnClosePoseToast')?.click();
-        await new Promise((r) => requestAnimationFrame(() => r(undefined)));
-        const manualClosed = toastEl.hidden && !this.mapStageEl.classList.contains('is-pose-unavailable');
-
-        // Reset back to idle
-        this.applyTrackingAvailability({ status: 'idle', episodeId: 2 });
-        checks.poseUnavailableToastDimAndRoomClear = {
-          ok: toastVisible && exactHighlights && mapDimmed && fabHiddenWhenUnavailable && clearedInRoom && manualClosed,
-          detail: `vis=${toastVisible}, hl=[${hlNodes.join(',')}], dim=${mapDimmed}, fabHidden=${fabHiddenWhenUnavailable}, clearedInRoom=${clearedInRoom}, manualClose=${manualClosed}`,
-        };
-      }
-
-      // Check 40: O(1) Marker Selection Speed & Deferred Collapsed Sidebar Optimization
-      if (this.pack && this.pack.markers.length > 0) {
-        const sample = this.pack.markers[0];
-        const tSel = performance.now();
-        for (let i = 0; i < 10; i++) {
-          this.mapCanvas.setSelectedIdOnly(i % 2 === 0 ? sample.id : null);
-        }
-        const avgSelMs = (performance.now() - tSel) / 10;
-
-        this.setSidebarCollapsed(true);
-        this.sidebarDirty = false;
-        this.renderSidebar();
-        const deferredWhenCollapsed = this.sidebarDirty;
-        this.setSidebarCollapsed(false);
-        const flushedOnExpand = !this.sidebarDirty;
-
-        checks.fastSelectionAndDeferredSidebarPerf = {
-          ok: avgSelMs < 8.0 && deferredWhenCollapsed && flushedOnExpand,
-          detail: `o1SelectAvg=${avgSelMs.toFixed(2)}ms, deferredWhileCollapsed=${deferredWhenCollapsed}, flushedOnExpand=${flushedOnExpand}`,
-        };
-      }
-
-      // Check 41: Exhaustive Toolbar Alignment Across All Breakpoints WITH Update-Ready Icon Visible + Popover Clamping
-      {
-        const origUpd = { ...this.updateStatus };
-        this.updateStatus = {
-          state: 'ready',
-          currentVersion: '1.2.0',
-          latestVersion: '1.2.0',
-          notes: '1. 支持大陆直连自动更新与热替换重启\n2. 新增暗/亮模式与 6 套强调色\n3. 剧情/菜单无法定位常驻提示（房间绝不误报）',
-          pubDate: '2026-12-23',
-          progressPct: 100,
-          downloadedBytes: 15_800_000,
-          totalBytes: 15_800_000,
-          error: null,
-          stagedPath: null,
-          checkedAtMs: Date.now(),
-        };
-        this.renderToolbar();
-        await new Promise((r) => requestAnimationFrame(() => r(undefined)));
-
-        const verifyRowWithUpdate = (label: string, expectTwoRow: boolean) => {
-          const tb = document.getElementById('topToolbar')!;
-          const tbRect = tb.getBoundingClientRect();
-          const sbRect = document.getElementById('btnToggleSidebar')!.getBoundingClientRect();
-          const actionIds = [
-            'btnUpdateReady',
-            'btnFollowPlayer',
-            'btnSyncNow',
-            'btnHideCollected',
-            'btnDisplayMenu',
-            'btnThemeMode',
-            'btnSettings',
-            'btnPill',
-          ];
-          const rects = actionIds.map((id) => ({ id, r: document.getElementById(id)!.getBoundingClientRect() }));
-          const minTop = Math.min(...rects.map((x) => x.r.top));
-          const maxTop = Math.max(...rects.map((x) => x.r.top));
-          const maxRight = Math.max(...rects.map((x) => x.r.right));
-          const sameLine = maxTop - minTop <= 2;
-          const noClip = maxRight <= window.innerWidth + 1 && rects.every((x) => x.r.width > 0 && x.r.height > 0);
-          const heightOk = expectTwoRow ? tbRect.height <= 98 : tbRect.height <= 54;
-          const leftAligned = !expectTwoRow || Math.abs(rects[0].r.left - sbRect.left) <= 3;
-          const orderOk = rects[0].r.right <= rects[1].r.left + 1;
-          // Ensure no pairwise overlap between adjacent action buttons
-          let pairOverlap = false;
-          for (let i = 0; i < rects.length - 1; i++) {
-            if (rects[i].r.right > rects[i + 1].r.left + 1) pairOverlap = true;
-          }
-          const ok = sameLine && noClip && heightOk && leftAligned && orderOk && !pairOverlap;
-          return {
-            ok,
-            detail: `${label}(w=${window.innerWidth},h=${Math.round(tbRect.height)},span=${Math.round(maxTop - minTop)},r=${Math.round(maxRight)}/${window.innerWidth},ok=${ok})`,
-          };
-        };
-
-        const bpResults: Array<{ ok: boolean; detail: string }> = [];
-        // 1920 maximized: single row + open update popover
-        bpResults.push(verifyRowWithUpdate('max', window.innerWidth <= 1620));
-        document.getElementById('btnUpdateReady')?.click();
-        await new Promise((r) => window.setTimeout(r, 120));
-        const pop1920 = document.getElementById('updatePopover')!.getBoundingClientRect();
-        const pop1920InBounds =
-          pop1920.width > 200 &&
-          pop1920.left >= 8 &&
-          pop1920.right <= window.innerWidth - 8 &&
-          pop1920.bottom <= window.innerHeight - 8;
-        await captureShot('14_update_popover_dark_1920');
-        this.toolbar.dismissOpenPopovers();
-
-        // Test critical transition widths: 1600, 1540, 1240, 860, 680
-        await invoke<boolean>('animate_toggle_maximize');
-        for (const [w, h, lbl] of [
-          [1600, 900, '1600'],
-          [1540, 900, '1540'],
-          [1240, 800, '1240'],
-          [860, 600, '860'],
-          [680, 460, '680'],
-        ] as Array<[number, number, string]>) {
-          await win.setSize(new LogicalSize(w, h));
-          await new Promise((r) => window.setTimeout(r, 150));
-          bpResults.push(verifyRowWithUpdate(lbl, true));
-        }
-
-        // At 680x460 with update ready, open update popover and verify horizontal/vertical clamping
-        document.getElementById('btnUpdateReady')?.click();
-        await new Promise((r) => window.setTimeout(r, 140));
-        const pop680 = document.getElementById('updatePopover')!.getBoundingClientRect();
-        const pop680InBounds =
-          pop680.width > 200 &&
-          pop680.left >= 8 &&
-          pop680.right <= window.innerWidth - 8 &&
-          pop680.bottom <= window.innerHeight - 8;
-        await captureShot('15_narrow_680_update_ready_popover');
-        this.toolbar.dismissOpenPopovers();
-
-        // Restore maximized & update status
-        await invoke<boolean>('animate_toggle_maximize');
-        await new Promise((r) => window.setTimeout(r, 180));
-        this.updateStatus = origUpd;
-        this.renderToolbar();
-
-        checks.toolbarUpdateReadyAllBreakpointsZeroWrap = {
-          ok: bpResults.every((r) => r.ok) && pop1920InBounds && pop680InBounds,
-          detail: `${bpResults.map((r) => r.detail).join(' | ')} | pop1920=${pop1920InBounds}, pop680=${pop680InBounds}`,
-        };
-      }
-
-      // Check 42: Light Mode Complete Visual Audit (Underground Sewer + Detail + Display + Districts + Settings + Draft Preserve + Toast)
-      if (this.pack) {
-        const origMode = this.config.themeMode;
-        const origAccent = this.config.accentPreset;
-        await this.patchConfig({ themeMode: 'light', accentPreset: 'cobalt' });
-        await new Promise((r) => window.setTimeout(r, 140));
-
-        // 1. Light mode + Underground sewer + Safe password DetailPopover
-        const sewerSafe =
-          this.pack.markers.find(
-            (m) => m.indoor?.s === 'current_indoor_116' && m.indoor?.f === 'floor_11601' && m.passwords.length > 0,
-          ) ??
-          this.pack.markers.find((m) => m.indoor?.s === 'current_indoor_116' && m.indoor?.f === 'floor_11601') ??
-          this.pack.markers[0];
-        this.mapCanvas.setView({ kind: 'indoor', sceneId: 'current_indoor_116', floorId: 'floor_11601' }, true);
-        this.selectedMarker = sewerSafe;
-        this.selectedSiblings = [sewerSafe];
-        this.renderDetail();
-        await new Promise((r) => window.setTimeout(r, 180));
-        const mapCanvasBg = getComputedStyle(document.getElementById('mapCanvas')!).backgroundColor;
-        const toolbarBg = getComputedStyle(document.getElementById('topToolbar')!).backgroundColor;
-        const btnBg = getComputedStyle(document.getElementById('btnSettings')!).backgroundColor;
-        const lightToolbarContrastOk = toolbarBg !== btnBg;
-        const darkMapCanvasPreserved = mapCanvasBg.includes('21, 26, 36');
-        await captureShot('16_light_mode_sewer_detail');
-        this.clearSelectedMarkerFast();
-
-        // 2. Light mode + Surface + Display Popover + Districts tab
-        this.mapCanvas.setView({ kind: 'surface' }, true);
-        document.querySelector<HTMLButtonElement>('.sidebar-tab[data-tab="districts"]')?.click();
-        document.getElementById('btnDisplayMenu')?.click();
-        await new Promise((r) => window.setTimeout(r, 160));
-        await captureShot('17_light_mode_display_districts');
-        this.toolbar.dismissOpenPopovers();
-        document.querySelector<HTMLButtonElement>('.sidebar-tab[data-tab="legend"]')?.click();
-
-        // 3. Light mode + Settings Modal scrolled to bottom + draft preservation on live re-render
-        this.modalVisible = true;
-        this.renderModal();
-        await new Promise((r) => window.setTimeout(r, 140));
-        const hkRecBtn = document.querySelector<HTMLButtonElement>('[data-hotkey-recorder="toggle"]');
-        let hotkeyDraftPreserved = false;
-        let historyBtnDistinct = false;
-        if (hkRecBtn) {
-          hkRecBtn.click();
-          this.renderModal();
-          const hkRecAfter = document.querySelector<HTMLButtonElement>('[data-hotkey-recorder="toggle"]');
-          hotkeyDraftPreserved = Boolean(
-            this.setupModal.isRecordingHotkey() && hkRecAfter?.classList.contains('is-recording'),
-          );
-          this.setupModal.cancelRecording(true);
-        }
-        const histRow = document.querySelector<HTMLElement>('.history-item');
-        const histBtn = histRow?.querySelector<HTMLElement>('.tb-btn');
-        if (histRow && histBtn) {
-          historyBtnDistinct = getComputedStyle(histRow).backgroundColor !== getComputedStyle(histBtn).backgroundColor;
-        } else {
-          historyBtnDistinct = true;
-        }
-        const cardEl = document.querySelector<HTMLElement>('.modal-card');
-        if (cardEl) cardEl.scrollTop = cardEl.scrollHeight;
-        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r(undefined))));
-        await captureShot('18_light_mode_settings_bottom');
-        this.modalVisible = false;
-        this.renderModal();
-
-        // 4. Light mode + Pose Unavailable Toast
-        this.dismissedUnavailableEpisode = -1;
-        this.applyTrackingAvailability({ status: 'unavailable', episodeId: 10 });
-        await new Promise((r) => window.setTimeout(r, 160));
-        await captureShot('19_light_mode_pose_toast');
-        this.applyTrackingAvailability({ status: 'idle', episodeId: 10 });
-
-        await this.patchConfig({ themeMode: origMode, accentPreset: origAccent });
-
-        checks.lightModeCompleteVisualAudit = {
-          ok: lightToolbarContrastOk && darkMapCanvasPreserved && hotkeyDraftPreserved && historyBtnDistinct,
-          detail: `tbBg=${toolbarBg}, btnBg=${btnBg}, mapBg=${mapCanvasBg}, hkDraft=${hotkeyDraftPreserved}, histBtnDistinct=${historyBtnDistinct}`,
-        };
-      }
-
-      // Check 43: Dark Settings Bottom + Narrow 680x460 Pose-Unavailable Toast Zero HUD Overlap
-      {
-        // Dark Settings bottom (shortcuts + history flat rows)
-        this.modalVisible = true;
-        this.renderModal();
-        await new Promise((r) => window.setTimeout(r, 140));
-        const cardEl = document.querySelector<HTMLElement>('.modal-card');
-        if (cardEl) cardEl.scrollTop = cardEl.scrollHeight;
-        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r(undefined))));
-        await captureShot('20_dark_settings_bottom');
-        this.modalVisible = false;
-        this.renderModal();
-
-        // 680x460 narrow window with Pose-Unavailable Toast + FloorBar + Sidebar
-        await invoke<boolean>('animate_toggle_maximize');
-        await win.setSize(new LogicalSize(680, 460));
-        await new Promise((r) => window.setTimeout(r, 160));
-        this.mapCanvas.setView({ kind: 'indoor', sceneId: 'current_indoor_116', floorId: 'floor_11601' }, true);
-        this.setSidebarCollapsed(false);
-        this.dismissedUnavailableEpisode = -1;
-        this.applyTrackingAvailability({ status: 'unavailable', episodeId: 11 });
-        await new Promise((r) => window.setTimeout(r, 240));
-        const narrowToastRes = checkNoHudOverlapInCurrentViewport('680x460-pose-toast');
-        await captureShot('21_narrow_680_pose_toast');
-        this.applyTrackingAvailability({ status: 'idle', episodeId: 11 });
-        this.mapCanvas.setView({ kind: 'surface' }, true);
-        await invoke<boolean>('animate_toggle_maximize');
-        await new Promise((r) => window.setTimeout(r, 160));
-
-        checks.darkSettingsBottomAndNarrowPoseToast = narrowToastRes;
-      }
-
-      // Check 44: All 6 Accents x 2 Modes Token Resolution & Adaptive Update Icon Color Contrast
-      {
-        const origMode = this.config.themeMode;
-        const origAccent = this.config.accentPreset;
-        const accents: AccentPreset[] = ['cobalt', 'silver-teal', 'amber', 'emerald', 'violet', 'rose'];
-        const modes: ThemeMode[] = ['dark', 'light'];
-        let tokensOk = true;
-        const badCases: string[] = [];
-        for (const m of modes) {
-          const seenAccents = new Set<string>();
-          for (const a of accents) {
-            this.applyTheme(m, a);
-            const cs = getComputedStyle(document.documentElement);
-            const accCol = cs.getPropertyValue('--accent').trim().toLowerCase();
-            const updCol = cs.getPropertyValue('--update-icon-color').trim().toLowerCase();
-            seenAccents.add(accCol);
-            // Warm accents (amber/rose) must switch update icon to emerald green so it stays distinct
-            if (a === 'amber' || a === 'rose') {
-              const expectedUpd = m === 'dark' ? '#10b981' : '#059669';
-              if (updCol !== expectedUpd) {
-                tokensOk = false;
-                badCases.push(`${m}/${a}:upd=${updCol}`);
-              }
-            } else {
-              const expectedUpd = m === 'dark' ? '#f59e0b' : '#d97706';
-              if (updCol !== expectedUpd) {
-                tokensOk = false;
-                badCases.push(`${m}/${a}:upd=${updCol}`);
-              }
-            }
-          }
-          if (seenAccents.size !== 6) {
-            tokensOk = false;
-            badCases.push(`${m}:uniqueAccents=${seenAccents.size}`);
-          }
-        }
-        this.applyTheme(origMode, origAccent);
-        checks.all6AccentsDarkAndLightContrast = {
-          ok: tokensOk,
-          detail: tokensOk ? '12 theme/accent combinations verified, adaptive update icon contrast OK' : `bad: ${badCases.join(', ')}`,
-        };
-      }
-
-      // Check 45: Map Pack Auto-Update In-Place Refresh, Active Search/Detail Sync, Asset Revision Cache-Busting & Display Popover Non-Truncation
-      if (this.pack) {
-        const origPack = this.pack;
-        const beforeView = this.mapCanvas.getView();
-        const beforeZoom = this.mapCanvas.getMapZoom();
-        const beforeCenter = this.mapCanvas.getMapCenter();
-        const beforeUrl = packAssetUrl('assets/map.webp');
-        const sampleSafe = origPack.markers.find((m) => m.id === 'SF0006') ?? origPack.markers[0];
-        this.selectedMarker = sampleSafe;
-        this.selectedSiblings = [sampleSafe];
-        this.renderDetail();
-        this.searchQuery = 'SELFTEST_NEW_NOTE_TOKEN';
-        this.recomputeSearchMatches();
-        const searchBefore = this.searchMatches.length;
-
-        const patchedPack: PackData = {
-          ...origPack,
-          markers: origPack.markers.map((m) =>
-            m.id === sampleSafe.id
-              ? { ...m, note: `${m.note ?? ''} SELFTEST_NEW_NOTE_TOKEN` }
-              : m,
-          ),
-        };
-        this.applyAutoUpdatedPack({
-          pack: patchedPack,
-          revision: 'abcdef1234567890abcdef1234567890abcdef12',
-          totalMarkers: patchedPack.totalMarkers,
-          previousMarkers: origPack.totalMarkers,
-          mapImagesChanged: false,
-          silent: true,
-        });
-        const afterUrl = packAssetUrl('assets/map.webp');
-        const afterView = this.mapCanvas.getView();
-        const afterZoom = this.mapCanvas.getMapZoom();
-        const afterCenter = this.mapCanvas.getMapCenter();
-        const searchAfter = this.searchMatches.length;
-        const detailRefreshed = Boolean(
-          document.getElementById('detailPopover')?.textContent?.includes('SELFTEST_NEW_NOTE_TOKEN'),
-        );
-        // Restore original pack & clean state
-        this.searchQuery = '';
-        this.applyAutoUpdatedPack({
-          pack: origPack,
-          revision: '',
-          totalMarkers: origPack.totalMarkers,
-          previousMarkers: origPack.totalMarkers,
-          mapImagesChanged: false,
-          silent: true,
-        });
-        this.selectedMarker = null;
-        this.selectedSiblings = [];
-        this.renderDetail();
-
-        const viewPreserved =
-          beforeView.kind === afterView.kind &&
-          Math.abs(afterZoom - beforeZoom) < 0.01 &&
-          Math.hypot(afterCenter.lat - beforeCenter.lat, afterCenter.lng - beforeCenter.lng) < 2;
-        const urlBusted = afterUrl.includes('?v=abcdef1234567890') && afterUrl !== beforeUrl;
-
-        // Also verify Display Popover fits all controls cleanly without truncation on maximized viewport
-        const btnDisplay = document.getElementById('btnDisplayMenu') as HTMLButtonElement | null;
-        btnDisplay?.click();
-        await new Promise((r) => window.setTimeout(r, 120));
-        const dpEl = document.getElementById('displayPopover');
-        const dpNotClipped = Boolean(
-          dpEl &&
-            !dpEl.hidden &&
-            dpEl.scrollHeight <= dpEl.clientHeight + 2 &&
-            dpEl.querySelector('#btnHideTray') !== null,
-        );
-        this.toolbar.dismissOpenPopovers();
-        dismissTransientToastsForCleanShot();
-
-        checks.mapAutoUpdateInPlaceAndDisplayPopoverFit = {
-          ok: viewPreserved && urlBusted && dpNotClipped && searchBefore === 0 && searchAfter >= 1 && detailRefreshed,
-          detail: `viewPreserved=${viewPreserved}, urlBusted=${urlBusted}, searchSync=${searchBefore}->${searchAfter}, detailRefreshed=${detailRefreshed}, dpNoClip=${dpNotClipped}(scrollH=${dpEl?.scrollHeight ?? 0}/${dpEl?.clientHeight ?? 0})`,
-        };
-      }
-
-      // Check 46: Diagnostic & Calibration Modal (21:9 + 4:3 Narrow 680px SVG-to-Image Alignment, Dirty Controls, Modal Toast Z-Index & Light Mode)
-      {
-        const makeSyntheticWideCanvas = (w: number, h: number, cx: number, cy: number, r: number): string => {
-          const cv = document.createElement('canvas');
-          cv.width = w;
-          cv.height = h;
-          const ctx = cv.getContext('2d')!;
-          ctx.fillStyle = '#18202c';
-          ctx.fillRect(0, 0, w, h);
-          ctx.strokeStyle = 'rgba(148,163,184,0.18)';
-          for (let gx = 0; gx < w; gx += 48) {
-            ctx.beginPath();
-            ctx.moveTo(gx, 0);
-            ctx.lineTo(gx, h);
-            ctx.stroke();
-          }
-          for (let gy = 0; gy < h; gy += 48) {
-            ctx.beginPath();
-            ctx.moveTo(0, gy);
-            ctx.lineTo(w, gy);
-            ctx.stroke();
-          }
-          // Minimap interior + metallic bezel + warm gold chevron
-          ctx.beginPath();
-          ctx.arc(cx, cy, r, 0, Math.PI * 2);
-          ctx.fillStyle = '#2e3848';
-          ctx.fill();
-          ctx.lineWidth = 5;
-          ctx.strokeStyle = '#c8ba98';
-          ctx.stroke();
-          ctx.beginPath();
-          ctx.moveTo(cx, cy - r * 0.22);
-          ctx.lineTo(cx + r * 0.16, cy + r * 0.14);
-          ctx.lineTo(cx, cy + r * 0.04);
-          ctx.lineTo(cx - r * 0.16, cy + r * 0.14);
-          ctx.closePath();
-          ctx.fillStyle = '#f4da86';
-          ctx.fill();
-          return cv.toDataURL('image/jpeg', 0.9);
-        };
-
-        this.applyTheme('dark', 'cobalt');
-        this.modalVisible = false;
-        this.renderModal();
-        this.diagnosticModal.open(this.config);
-        await new Promise((r) => window.setTimeout(r, 120));
-
-        const wide21W = 1514;
-        const wide21H = 634;
-        const cx21 = 695;
-        const cy21 = 190;
-        const r21 = 102;
-        const data21 = makeSyntheticWideCanvas(wide21W, wide21H, cx21, cy21, r21);
-        const roi21 = {
-          cxRatio: cx21 / 3440,
-          cyRatio: cy21 / 1440,
-          rRatio: r21 / 1440,
-          manual: false,
-          refResolution: '3440x1440',
-        };
-        const synth21: DiagnosticPreviewPayload = {
-          ok: true,
-          message: '校验通过：已识别小地图并匹配至白银城地表（置信度 92%）',
-          occludedBySelf: false,
-          imageDataUrl: data21,
-          previewWidth: 640,
-          previewHeight: 268,
-          wideRect: [0, 0, wide21W, wide21H],
-          clientRect: [0, 0, 3440, 1440],
-          aspectBucket: '21:9',
-          roiSource: 'auto',
-          activeRoi: roi21,
-          defaultRoi: roi21,
-          testResult: {
-            chevronOk: true,
-            bezelOk: true,
-            interiorOk: true,
-            mapMatched: true,
-            confidence: 0.92,
-            targetKind: 'surface',
-            stage: 'tracking',
-            message: '校验通过：已识别小地图并匹配至白银城地表（置信度 92%）',
-            refinedCxRatio: roi21.cxRatio,
-            refinedCyRatio: roi21.cyRatio,
-            bezelHitRatio: 0.88,
-          },
-          diagnostic: {
-            captureBackendConfig: 'auto',
-            activeBackend: 'wgc_hdr',
-            autoFallbackReason: '检测到显示器已开启 HDR（SDR 亮度 240 nits），已自动切换 WGC 色调映射',
-            hdrSupported: true,
-            hdrEnabled: true,
-            sdrWhiteNits: 240,
-            wgcSupported: true,
-            wgcBorderlessSupported: true,
-            gameDetected: true,
-            gameTitle: '白银之城',
-            clientWidth: 3440,
-            clientHeight: 1440,
-            aspectBucket: '21:9',
-            roiSource: 'auto',
-            activeRoi: roi21,
-            stage: 'tracking',
-            stageLabel: '定位正常',
-            stageDetail: '已锁定小地图与人物朝向，实时更新位置与轨迹。',
-            confidence: 0.92,
-            captureMs: 0.4,
-            matchMs: 0.3,
-            northUp: true,
-            targetKind: 'surface',
-            updatedAtMs: Date.now(),
-          },
-        };
-        this.diagnosticModal.applySyntheticPreviewForTest(synth21);
-        await new Promise((r) => window.setTimeout(r, 120));
-
-        const img21 = document.getElementById('diagPreviewImg') as HTMLImageElement | null;
-        const svg21 = document.getElementById('diagRoiSvg') as SVGSVGElement | null;
-        const img21Rect = img21?.getBoundingClientRect();
-        const svg21Rect = svg21?.getBoundingClientRect();
-        const align21Ok = Boolean(
-          img21Rect &&
-            svg21Rect &&
-            img21Rect.width > 120 &&
-            Math.abs(img21Rect.left - svg21Rect.left) <= 0.5 &&
-            Math.abs(img21Rect.top - svg21Rect.top) <= 0.5 &&
-            Math.abs(img21Rect.width - svg21Rect.width) <= 0.5 &&
-            Math.abs(img21Rect.height - svg21Rect.height) <= 0.5 &&
-            Math.abs(img21Rect.width / img21Rect.height - wide21W / wide21H) <= 0.03,
-        );
-
-        // Verify modal-level toast appears ABOVE diagnostic backdrop (z-index 2450 > 2250)
-        this.showStatusBanner('已保存 21:9 小地图校准并立即生效');
-        await new Promise((r) => window.setTimeout(r, 60));
-        const modalToastZ = Number(getComputedStyle(this.modalToastBannerEl).zIndex || 0);
-        const modalToastShown =
-          this.modalToastBannerEl.classList.contains('show') && modalToastZ > 2250;
-        await captureShot('22_diag_modal_21_9_dark');
-
-        // Switch to light mode & capture diagnostic modal
-        this.applyTheme('light', 'cobalt');
-        await new Promise((r) => window.setTimeout(r, 80));
-        await captureShot('23_diag_modal_light');
-        this.applyTheme('dark', 'cobalt');
-
-        // Narrow 680px single-column + tall 4:3 crop stress test: verifies zero letterbox ellipse distortion!
-        const win680 = getCurrentWindow();
-        await invoke<boolean>('animate_toggle_maximize');
-        await win680.setSize(new LogicalSize(680, 560));
-        await new Promise((r) => window.setTimeout(r, 180));
-        const wide43W = 560;
-        const wide43H = 440;
-        const data43 = makeSyntheticWideCanvas(wide43W, wide43H, 210, 170, 76);
-        const roi43 = {
-          cxRatio: 210 / 1280,
-          cyRatio: 170 / 960,
-          rRatio: 76 / 960,
-          manual: false,
-          refResolution: '1280x960',
-        };
-        this.diagnosticModal.applySyntheticPreviewForTest({
-          ...synth21,
-          imageDataUrl: data43,
-          previewWidth: wide43W,
-          previewHeight: wide43H,
-          wideRect: [0, 0, wide43W, wide43H],
-          clientRect: [0, 0, 1280, 960],
-          aspectBucket: '4:3',
-          roiSource: 'default',
-          activeRoi: roi43,
-          defaultRoi: roi43,
-          diagnostic: {
-            ...synth21.diagnostic,
-            clientWidth: 1280,
-            clientHeight: 960,
-            aspectBucket: '4:3',
-            roiSource: 'default',
-            activeRoi: roi43,
-          },
-        });
-        await new Promise((r) => window.setTimeout(r, 120));
-        const img43 = document.getElementById('diagPreviewImg') as HTMLImageElement | null;
-        const svg43 = document.getElementById('diagRoiSvg') as SVGSVGElement | null;
-        const img43Rect = img43?.getBoundingClientRect();
-        const svg43Rect = svg43?.getBoundingClientRect();
-        const align43Ok = Boolean(
-          img43Rect &&
-            svg43Rect &&
-            img43Rect.height <= 332 &&
-            Math.abs(img43Rect.left - svg43Rect.left) <= 0.5 &&
-            Math.abs(img43Rect.width - svg43Rect.width) <= 0.5 &&
-            Math.abs(img43Rect.height - svg43Rect.height) <= 0.5 &&
-            Math.abs(img43Rect.width / img43Rect.height - wide43W / wide43H) <= 0.03,
-        );
-
-        // Moving slider on default profile must mark dirty & immediately enable Reset button in place
-        const resetBefore = (document.getElementById('btnDiagReset') as HTMLButtonElement | null)?.disabled ?? false;
-        const rngCx = document.getElementById('rngDiagCx') as HTMLInputElement | null;
-        if (rngCx) {
-          rngCx.value = String(Math.round(roi43.cxRatio * 10000) + 120);
-          rngCx.dispatchEvent(new Event('input', { bubbles: true }));
-        }
-        const resetAfter = (document.getElementById('btnDiagReset') as HTMLButtonElement | null)?.disabled ?? true;
-        const dirtyLabelOk = Boolean(document.getElementById('valDiagRoiSrc')?.textContent?.includes('未保存'));
-        await captureShot('24_diag_modal_narrow_680_4_3');
-
-        this.diagnosticModal.close(true);
-        await invoke<boolean>('animate_toggle_maximize');
-        await new Promise((r) => window.setTimeout(r, 160));
-        this.modalToastBannerEl.classList.remove('show');
-
-        checks.diagnosticModalAlignmentToastAndResponsive = {
-          ok: align21Ok && align43Ok && modalToastShown && resetBefore && !resetAfter && dirtyLabelOk,
-          detail: `align21=${align21Ok}, align43Narrow=${align43Ok}(img=${Math.round(img43Rect?.width ?? 0)}x${Math.round(img43Rect?.height ?? 0)}), modalToast=${modalToastShown}(z=${modalToastZ}), dirtyEnablesReset=${resetBefore}->${!resetAfter}, dirtyLabel=${dirtyLabelOk}`,
-        };
-      }
-
-      // Check 47: Hotkey Recorder UI Fit, Conflict Probing (HUD/Peer/Reserved/Free) & Clean Esc Restore
-      {
-        this.modalVisible = true;
-        this.modalError = null;
-        this.renderModal();
-        await new Promise((r) => window.setTimeout(r, 120));
-
-        const recToggleBtn = document.querySelector<HTMLButtonElement>('[data-hotkey-recorder="toggle"]');
-        recToggleBtn?.click();
-        await new Promise((r) => window.setTimeout(r, 80));
-        const keySpan = document.querySelector<HTMLElement>('[data-hotkey-recorder="toggle"] .hk-rec-key');
-        const noEllipsis = Boolean(keySpan && keySpan.scrollWidth <= keySpan.clientWidth + 1);
-
-        // Press Alt+F4 -> must be blocked cleanly without closing window
-        window.dispatchEvent(
-          new KeyboardEvent('keydown', { key: 'F4', code: 'F4', altKey: true, bubbles: true, cancelable: true }),
-        );
-        await new Promise((r) => window.setTimeout(r, 60));
-        const altF4Blocked = Boolean(
-          this.setupModal.isRecordingHotkey() &&
-            document.getElementById('setupModalHost')?.textContent?.includes('保留组合键'),
-        );
-
-        // Live backend probe checks: HUD conflict, peer duplicate, OS-reserved, and free F10
-        const probeHud = await invoke<HotkeyProbeResult>('probe_primary_hotkey', {
-          spec: 'Alt+1',
-          role: 'toggle',
-          peerSpec: 'Alt+S',
-        });
-        const probeHudUndo = await invoke<HotkeyProbeResult>('probe_primary_hotkey', {
-          spec: 'Alt+X',
-          role: 'toggle',
-          peerSpec: 'Alt+S',
-        });
-        const probePeer = await invoke<HotkeyProbeResult>('probe_primary_hotkey', {
-          spec: 'Alt+S',
-          role: 'toggle',
-          peerSpec: 'Alt+S',
-        });
-        const probeFree = await invoke<HotkeyProbeResult>('probe_primary_hotkey', {
-          spec: 'Ctrl+Alt+Shift+F10',
-          role: 'toggle',
-          peerSpec: 'Alt+S',
-        });
-
-        // Scroll modal to hotkeys section and capture screenshot showing conflict state cleanly
-        const modalCard = document.querySelector<HTMLElement>('#setupModalHost .modal-card');
-        if (modalCard) modalCard.scrollTop = 440;
-        await new Promise((r) => window.setTimeout(r, 80));
-        await captureShot('25_settings_hotkey_recorder_conflict');
-
-        // Press Escape -> must cancel recording and keep modal open
-        window.dispatchEvent(
-          new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true, cancelable: true }),
-        );
-        await new Promise((r) => window.setTimeout(r, 60));
-        const escCancelled = !this.setupModal.isRecordingHotkey() && this.modalVisible;
-
-        // Verify hotkey error never leaked into Map Data section
-        const mapDataSection = document.querySelector<HTMLElement>('#setupModalHost .modal-section');
-        const mapDataClean = !mapDataSection?.querySelector('.modal-alert.danger');
-
-        this.modalVisible = false;
-        this.renderModal();
-
-        checks.hotkeyRecorderValidationAndConflictProbe = {
-          ok:
-            noEllipsis &&
-            altF4Blocked &&
-            !probeHud.ok &&
-            probeHud.conflictKind === 'hud' &&
-            !probeHudUndo.ok &&
-            probeHudUndo.conflictKind === 'hud' &&
-            !probePeer.ok &&
-            probePeer.conflictKind === 'peer' &&
-            probeFree.ok &&
-            probeFree.canonical === 'Ctrl+Shift+Alt+F10' &&
-            escCancelled &&
-            mapDataClean,
-          detail: `noEllipsis=${noEllipsis}, altF4Blocked=${altF4Blocked}, hud1=${probeHud.conflictKind}, hudX=${probeHudUndo.conflictKind}, peer=${probePeer.conflictKind}, free=${probeFree.canonical}, escCancelled=${escCancelled}, mapDataClean=${mapDataClean}`,
-        };
-      }
-
-      // Check 48: Diagnostics Telemetry & ROI Save/Reset Round-Trip Persistence
-      {
-        const diagBefore = await invoke<TrackingDiagnosticSnapshot>('get_tracking_diagnostics');
-        const savedCfg = await invoke<AppConfig>('save_minimap_roi_calibration', {
-          aspectBucket: '21:9',
-          calibration: {
-            cxRatio: 0.202,
-            cyRatio: 0.132,
-            rRatio: 0.071,
-            manual: true,
-            refResolution: '3440x1440',
-          },
-        });
-        const has21 = Boolean(savedCfg.minimapRoiProfiles['21:9']?.manual);
-        const resetCfg = await invoke<AppConfig>('reset_minimap_roi_calibration', {
-          aspectBucket: '21:9',
-        });
-        const cleared21 = !resetCfg.minimapRoiProfiles['21:9'];
-        await invoke('clear_diagnostic_preview_cache');
-        const diagAfter = await invoke<TrackingDiagnosticSnapshot>('get_tracking_diagnostics');
-
-        checks.diagnosticsRoiPersistenceRoundTrip = {
-          ok:
-            diagBefore.wgcSupported !== undefined &&
-            has21 &&
-            cleared21 &&
-            diagAfter.roiSource === 'default',
-          detail: `wgc=${diagBefore.wgcSupported}, borderless=${diagBefore.wgcBorderlessSupported}, hdr=${diagBefore.hdrEnabled}, saved21=${has21}, cleared21=${cleared21}, roiAfter=${diagAfter.roiSource}`,
-        };
-      }
-    } catch (err) {
-      checks.unexpectedException = { ok: false, detail: String(err) };
     }
+    const steps =
+      stepsOverride ??
+      (fullReplay ? FEATURE_GUIDE_STEPS : getUnseenGuideSteps(this.config.seenGuideIds ?? []));
+    if (steps.length === 0) return false;
+    this.guideRestoreState = null;
+    this.activeGuideKind = 'feature';
+    this.featureGuideTriggeredAuto = autoTriggered;
+    const started = this.featureGuide.start(steps, this.selftestMode, '完成');
+    if (!started) {
+      this.activeGuideKind = null;
+      this.featureGuideTriggeredAuto = false;
+    }
+    return started;
+  }
 
-    const passed = Object.values(checks).every((c) => c.ok);
-    const reportJson = JSON.stringify(
-      {
-        passed,
-        locationOrigin: window.location.origin,
-        checks,
-      },
-      null,
-      2,
-    );
-    await invoke('finish_selftest', { passed, reportJson });
+  private openCalibrationGuide(): boolean {
+    if (!this.diagnosticModal?.isVisible()) return false;
+    this.clearGuideChainTimer();
+    this.guideRestoreState = null;
+    this.activeGuideKind = 'calibration';
+    this.featureGuideTriggeredAuto = false;
+    const started = this.featureGuide.start(CALIBRATION_GUIDE_STEPS, this.selftestMode, '开始校准');
+    if (!started) {
+      this.activeGuideKind = null;
+    }
+    return started;
+  }
+
+  private openCalibrationEntryGuide(): boolean {
+    if (!this.pack) return false;
+    this.clearGuideChainTimer();
+    this.toolbar.dismissOpenPopovers();
+    if (!this.lightboxEl.hidden) {
+      this.closeLightbox();
+    }
+    if (this.selectedMarker) {
+      this.selectedMarker = null;
+      this.selectedSiblings = [];
+      this.renderDetail();
+    }
+    this.guideRestoreState = null;
+    this.activeGuideKind = 'calibration_entry';
+    this.featureGuideTriggeredAuto = false;
+    const started = this.featureGuide.start(CALIBRATION_ENTRY_GUIDE_STEPS, this.selftestMode, '知道了');
+    if (!started) {
+      this.activeGuideKind = null;
+    }
+    return started;
+  }
+
+  private openMandatoryCalibrationModal(): void {
+    this.openDiagnosticModal({ onboarding: true });
+  }
+
+  private scheduleAutoFeatureGuide(): void {
+    if (this.guideAutoTimer !== null) {
+      window.clearTimeout(this.guideAutoTimer);
+      this.guideAutoTimer = null;
+    }
+    if (
+      this.selftestMode ||
+      !this.pack ||
+      this.modalVisible ||
+      this.miniPillMode ||
+      this.diagnosticModal?.isVisible() ||
+      this.featureGuide?.isVisible()
+    ) {
+      return;
+    }
+    const unseen = getUnseenGuideSteps(this.config.seenGuideIds ?? []);
+    const needsCalibration = !this.config.minimapCalibrationCompleted;
+    if (unseen.length === 0 && !needsCalibration) return;
+    this.guideAutoTimer = window.setTimeout(() => {
+      this.guideAutoTimer = null;
+      if (
+        this.selftestMode ||
+        !this.pack ||
+        this.modalVisible ||
+        this.miniPillMode ||
+        this.diagnosticModal?.isVisible() ||
+        this.featureGuide?.isVisible()
+      ) {
+        return;
+      }
+      if (getUnseenGuideSteps(this.config.seenGuideIds ?? []).length > 0) {
+        this.startupOnboardingAttempted = true;
+        this.openFeatureGuide(false, undefined, true);
+      } else if (!this.config.minimapCalibrationCompleted) {
+        this.startupOnboardingAttempted = true;
+        this.openMandatoryCalibrationModal();
+      } else {
+        this.startupOnboardingAttempted = true;
+      }
+    }, 320);
+  }
+
+  private mergeSeenGuideIdsMonotonic(incoming?: readonly string[]): string[] | null {
+    if (this.localSeenGuideIds.size === 0) return null;
+    let changed = false;
+    const merged = new Set(incoming ?? []);
+    for (const id of this.localSeenGuideIds) {
+      if (!merged.has(id)) {
+        merged.add(id);
+        changed = true;
+      }
+    }
+    return changed ? Array.from(merged) : null;
+  }
+
+  private persistSeenGuideIds(presentedIds: string[]): void {
+    if (presentedIds.length === 0) return;
+    let changed = false;
+    for (const id of this.config.seenGuideIds ?? []) {
+      this.localSeenGuideIds.add(id);
+    }
+    for (const id of presentedIds) {
+      if (!this.localSeenGuideIds.has(id)) {
+        this.localSeenGuideIds.add(id);
+        changed = true;
+      }
+    }
+    if (!changed) return;
+    const merged = Array.from(this.localSeenGuideIds);
+    this.config.seenGuideIds = merged;
+    void this.patchConfig({ seenGuideIds: merged }, false);
+  }
+
+  private async runAutomatedSelfTest(): Promise<void> {
+    const { runAutomatedSelfTest } = await import('./selftest');
+    await runAutomatedSelfTest.call(this as unknown as import('./selftest').SelfTestAppHost);
   }
 
   private applyProgress(summary: ProgressSummary): void {
@@ -3713,7 +1775,15 @@ export class SilverPalaceApp {
   }
 
   private async patchConfig(patch: ConfigPatch, rerender = true): Promise<void> {
-    this.config = await invoke<AppConfig>('update_config', { patch });
+    if (patch.seenGuideIds !== undefined) {
+      this.localSeenGuideIds = new Set(patch.seenGuideIds);
+    }
+    const updated = await invoke<AppConfig>('update_config', { patch });
+    const mergedSeen =
+      patch.seenGuideIds === undefined
+        ? this.mergeSeenGuideIdsMonotonic(updated.seenGuideIds)
+        : null;
+    this.config = mergedSeen ? { ...updated, seenGuideIds: mergedSeen } : updated;
     this.hiddenItemSet = new Set(this.config.hiddenItemIds);
     this.applyTheme(this.config.themeMode ?? 'dark', this.config.accentPreset ?? 'cobalt');
     document.documentElement.style.setProperty('--app-opacity', String(this.config.windowOpacity));
@@ -3879,6 +1949,9 @@ export class SilverPalaceApp {
       this.downloading = false;
       this.downloadProgress = null;
       this.renderAll();
+      if (this.pack && !this.modalVisible) {
+        this.scheduleAutoFeatureGuide();
+      }
     }
   }
 
@@ -3896,6 +1969,7 @@ export class SilverPalaceApp {
       this.modalVisible = false;
       this.showStatusBanner(`已加载本地地图数据：共 ${pack.totalMarkers} 处收集物`);
       this.renderAll();
+      this.scheduleAutoFeatureGuide();
     } catch (err) {
       this.modalError = String(err);
       this.renderModal();
@@ -4010,6 +2084,22 @@ export class SilverPalaceApp {
 
   private applyFilterPreset(preset: FilterPreset): void {
     if (!this.pack) return;
+    if (preset === 'deferred') {
+      this.onlyDeferred = !this.onlyDeferred;
+      this.renderSidebar();
+      this.syncMapState();
+      const count = Object.keys(this.progress.deferred).length;
+      this.showStatusBanner(
+        this.onlyDeferred
+          ? count > 0
+            ? `仅显示「稍后再拿」点位（共 ${count} 处）`
+            : '当前暂无「稍后再拿」点位'
+          : '已恢复显示全部筛选项',
+      );
+      return;
+    }
+
+    this.onlyDeferred = false;
     const allItemIds = new Set<string>();
     for (const m of this.pack.markers) allItemIds.add(m.itemId);
 
@@ -4026,6 +2116,164 @@ export class SilverPalaceApp {
     }
 
     void this.patchConfig({ hiddenItemIds: hidden });
+  }
+
+  private applyNavigationState(nav: NavigationStatePayload): void {
+    this.navigationState = nav;
+    this.mapCanvas.setNavigationState(nav);
+    this.renderActiveNavBar();
+    this.renderToolbar();
+    this.renderDetail();
+  }
+
+  private renderActiveNavBar(): void {
+    const nav = this.navigationState;
+    if (!nav.active || !nav.markerId || !nav.name) {
+      if (this.lastActiveNavBarKey === 'none' && this.activeNavBarEl.hidden) {
+        return;
+      }
+      this.lastActiveNavBarKey = 'none';
+      this.appShell.classList.remove('has-active-nav-bar');
+      this.activeNavBarEl.hidden = true;
+      this.activeNavBarEl.innerHTML = '';
+      return;
+    }
+    const navKey = `${nav.markerId}|${nav.name}|${nav.stage}|${nav.stageLabel}|${nav.passwords[0] ?? ''}`;
+    if (navKey === this.lastActiveNavBarKey && !this.activeNavBarEl.hidden) {
+      return;
+    }
+    this.lastActiveNavBarKey = navKey;
+    this.appShell.classList.add('has-active-nav-bar');
+    this.activeNavBarEl.hidden = false;
+    const stagePill =
+      nav.stage !== 'direct' && nav.stageLabel
+        ? `<span class="active-nav-stage">${escapeHtml(nav.stageLabel)}</span>`
+        : '';
+    const pwdPill =
+      nav.passwords.length > 0
+        ? `<span class="active-nav-pwd">${iconHtml('keyRound', 12)}<span>${escapeHtml(nav.passwords[0])}</span></span>`
+        : '';
+    this.activeNavBarEl.innerHTML = `
+      <button type="button" class="active-nav-main" id="btnJumpActiveNav" title="点击居中查看目标点位">
+        <span class="active-nav-ico">${iconHtml('navigation', 14)}</span>
+        <span class="active-nav-kicker">正在追踪收集</span>
+        <span class="active-nav-name">${escapeHtml(nav.name)}</span>
+        ${stagePill}
+        ${pwdPill}
+      </button>
+      <div class="active-nav-actions">
+        <button type="button" class="tb-btn active-nav-btn" id="btnSkipActiveNav" title="换一个最近未收集点">
+          ${iconHtml('skipForward', 13)}<span>换一个</span>
+        </button>
+        <button type="button" class="tb-btn active-nav-btn" id="btnCancelActiveNav" title="取消当前追踪收集">
+          ${iconHtml('x', 13)}<span>取消</span>
+        </button>
+      </div>
+    `;
+    this.activeNavBarEl.querySelector('#btnJumpActiveNav')?.addEventListener('click', () => {
+      if (!nav.markerId) return;
+      const m = this.markerById.get(nav.markerId);
+      if (m) {
+        this.mapCanvas.flyToMarker(m);
+      }
+    });
+    this.activeNavBarEl.querySelector('#btnSkipActiveNav')?.addEventListener('click', () => {
+      void this.skipNavigationTarget();
+    });
+    this.activeNavBarEl.querySelector('#btnCancelActiveNav')?.addEventListener('click', () => {
+      void this.clearNavigationTarget();
+    });
+  }
+
+  private async findNearestCollectible(): Promise<void> {
+    if (!this.pack) return;
+    try {
+      const nav = await invoke<NavigationStatePayload>('find_nearest_collectible');
+      this.applyNavigationState(nav);
+      if (nav.active && nav.markerId) {
+        const m = this.markerById.get(nav.markerId);
+        if (m) {
+          this.mapCanvas.flyToMarker(m);
+        }
+        const suffix = nav.region ? `（${nav.region}）` : '';
+        this.showStatusBanner(`正在追踪收集：${nav.name ?? nav.markerId}${suffix}`);
+      } else {
+        this.showStatusBanner('当前筛选条件下没有可追踪的未收集点位');
+      }
+    } catch (err) {
+      this.showStatusBanner(`寻找最近收集品失败：${String(err)}`);
+    }
+  }
+
+  private async pinNavigationTarget(marker: MarkerRecord): Promise<void> {
+    try {
+      const nav = await invoke<NavigationStatePayload>('pin_navigation_target', {
+        markerId: marker.id,
+      });
+      this.applyNavigationState(nav);
+      this.showStatusBanner(`已开始追踪收集：${marker.name}`);
+    } catch (err) {
+      this.showStatusBanner(`开启追踪收集失败：${String(err)}`);
+    }
+  }
+
+  private async skipNavigationTarget(): Promise<void> {
+    try {
+      const nav = await invoke<NavigationStatePayload>('skip_navigation_target');
+      this.applyNavigationState(nav);
+      if (nav.active && nav.markerId) {
+        const m = this.markerById.get(nav.markerId);
+        if (m) {
+          this.mapCanvas.flyToMarker(m);
+        }
+        this.showStatusBanner(`已切换追踪收集目标：${nav.name ?? nav.markerId}`);
+      } else {
+        this.showStatusBanner('没有更多可切换的未收集点位');
+      }
+    } catch (err) {
+      this.showStatusBanner(`切换追踪目标失败：${String(err)}`);
+    }
+  }
+
+  private async clearNavigationTarget(): Promise<void> {
+    try {
+      const nav = await invoke<NavigationStatePayload>('clear_navigation_target');
+      this.applyNavigationState(nav);
+      this.showStatusBanner('已取消追踪收集');
+    } catch (err) {
+      this.showStatusBanner(`取消追踪收集失败：${String(err)}`);
+    }
+  }
+
+  private async setMarkerDeferred(markerId: string, deferred: boolean, reason: string): Promise<void> {
+    try {
+      const summary = await invoke<ProgressSummary>('set_marker_deferred', {
+        id: markerId,
+        deferred,
+        reason: deferred ? reason : null,
+      });
+      this.applyProgress(summary);
+      if (!deferred && this.onlyDeferred && Object.keys(this.progress.deferred).length === 0) {
+        this.onlyDeferred = false;
+      }
+      this.renderAll();
+      if (deferred) {
+        this.showStatusBanner(`已标为「稍后再拿」${reason ? `（${reason}）` : ''}`);
+      } else {
+        this.showStatusBanner('已取消「稍后再拿」标记');
+      }
+    } catch (err) {
+      this.showStatusBanner(`更新稍后再拿失败：${String(err)}`);
+    }
+  }
+
+  private async toggleSingleMarkerDeferred(marker: MarkerRecord): Promise<void> {
+    if (this.collectedSet.has(marker.id)) {
+      this.showStatusBanner('该点位已收集，无需标为稍后再拿');
+      return;
+    }
+    const isDeferred = marker.id in this.progress.deferred;
+    await this.setMarkerDeferred(marker.id, !isDeferred, '');
   }
 
   private showStatusBanner(msg: string): void {
@@ -4149,6 +2397,7 @@ export class SilverPalaceApp {
       this.floorCloseTimer = null;
     }
     const hideFloorBar = () => {
+      this.lastFloorBarKey = 'none';
       this.appShell.classList.remove('has-floor-bar');
       if (this.floorBarEl.hidden) {
         this.floorBarEl.innerHTML = '';
@@ -4181,8 +2430,13 @@ export class SilverPalaceApp {
       hideFloorBar();
       return;
     }
-    this.appShell.classList.add('has-floor-bar');
     const curFloorId = this.activeView.floorId;
+    const floorBarKey = `${sc.id}|${curFloorId}|${sc.floors.map((f) => f.id).join(',')}`;
+    if (floorBarKey === this.lastFloorBarKey && !this.floorBarEl.hidden && !this.floorBarEl.classList.contains('is-closing')) {
+      return;
+    }
+    this.lastFloorBarKey = floorBarKey;
+    this.appShell.classList.add('has-floor-bar');
     const wasHidden = this.floorBarEl.hidden || this.floorBarEl.classList.contains('is-closing');
     this.floorBarEl.classList.remove('is-closing');
     this.floorBarEl.hidden = false;
@@ -4215,6 +2469,7 @@ export class SilverPalaceApp {
   }
 
   private syncMapState(): void {
+    this.mapCanvas.setDeferredState(this.progress.deferred, this.onlyDeferred);
     this.mapCanvas.updateState({
       collectedIds: this.collectedSet,
       hiddenItemIds: this.hiddenItemSet,
@@ -4235,7 +2490,6 @@ export class SilverPalaceApp {
       pack: this.pack,
       collectedIds: this.collectedSet,
       elevationOverrides: this.progress.elevationOverrides,
-      elevationFilter: this.elevationFilter,
       activeView: this.activeView,
       searchQuery: this.searchQuery,
       searchMatches: this.searchMatches,
@@ -4244,6 +2498,7 @@ export class SilverPalaceApp {
       syncing: this.syncing,
       followLocked: this.followLocked,
       hasPlayerPose: this.hasPlayerPose,
+      hasActiveNav: this.navigationState.active,
       isMaximized: this.isMaximized,
       sidebarCollapsed: this.sidebarCollapsed,
       updateStatus: this.updateStatus,
@@ -4260,27 +2515,26 @@ export class SilverPalaceApp {
       pack: this.pack,
       collectedIds: this.collectedSet,
       hiddenItemIds: this.hiddenItemSet,
+      deferredMap: this.progress.deferred,
+      onlyDeferred: this.onlyDeferred,
     });
   }
 
   private renderDetail(): void {
     this.appShell.classList.toggle('has-detail-open', Boolean(this.selectedMarker));
-    let itemLabel: string | undefined;
-    if (this.selectedMarker && this.pack) {
-      for (const c of this.pack.categories) {
-        const it = c.items.find((x) => x.id === this.selectedMarker?.itemId);
-        if (it) {
-          itemLabel = it.name;
-          break;
-        }
-      }
-    }
+    const itemLabel = this.selectedMarker
+      ? this.itemLabelById.get(this.selectedMarker.itemId)
+      : undefined;
+    const selId = this.selectedMarker?.id ?? null;
     this.detailPopover.render({
       marker: this.selectedMarker,
       siblings: this.selectedSiblings,
       collectedSet: this.collectedSet,
       elevationOverrides: this.progress.elevationOverrides,
-      customNote: this.selectedMarker ? this.progress.notes[this.selectedMarker.id] : undefined,
+      isPinned: Boolean(this.navigationState.active && selId && this.navigationState.markerId === selId),
+      isDeferred: Boolean(selId && selId in this.progress.deferred),
+      deferredReason: selId ? (this.progress.deferred[selId] ?? '') : '',
+      customNote: selId ? this.progress.notes[selId] : undefined,
       itemLabel,
       instant: this.selftestMode,
     });
@@ -4291,19 +2545,149 @@ export class SilverPalaceApp {
       this.diagnosticSnapshot = await invoke<TrackingDiagnosticSnapshot>('get_tracking_diagnostics');
       if (this.modalVisible) {
         this.renderModal();
+        if (this.featureGuide.isVisible() && this.activeGuideKind === 'calibration_entry') {
+          requestAnimationFrame(() => {
+            if (this.featureGuide.isVisible() && this.activeGuideKind === 'calibration_entry') {
+              this.featureGuide.reposition();
+            }
+          });
+        }
       }
     } catch {
       // ignore
     }
   }
 
-  private openDiagnosticModal(): void {
-    this.diagnosticModal.open(this.config);
+  private async ensureDiagnosticModal(): Promise<DiagnosticCalibrationModal> {
+    if (this.diagnosticModal) return this.diagnosticModal;
+    const { DiagnosticCalibrationModal } = await import('./components/DiagnosticCalibrationModal');
+    if (!this.diagnosticModal) {
+      this.diagnosticModal = new DiagnosticCalibrationModal(this.diagnosticModalHostEl, {
+        onClose: () => {
+          this.handleDiagnosticModalClose();
+        },
+        onChangeCaptureBackend: async (mode) => {
+          await this.changeCaptureBackend(mode);
+        },
+        onConfigUpdated: (cfg) => {
+          this.config = cfg;
+          if (this.modalVisible) {
+            this.renderModal();
+          }
+        },
+        onCalibrationSaved: (cfg, bucket) => {
+          this.config = cfg;
+          this.calibrationSavedInCurrentOpen = true;
+          if (this.modalVisible) {
+            this.renderModal();
+          }
+          if (this.calibrationOnboardingPending) {
+            this.calibrationOnboardingPending = false;
+            this.clearGuideChainTimer();
+            if (this.featureGuide.isVisible() && this.activeGuideKind === 'calibration') {
+              this.featureGuide.skip(true);
+            }
+            this.diagnosticModal?.close(this.selftestMode);
+            this.showStatusBanner(`已保存 ${bucket} 小地图校准，人物定位已生效，后续启动不再提醒`);
+          } else {
+            this.showStatusBanner(`已保存 ${bucket} 小地图校准并立即生效`);
+          }
+        },
+        onOpenGuide: () => {
+          this.openCalibrationGuide();
+        },
+        onRendered: () => {
+          if (this.featureGuide.isVisible() && this.activeGuideKind === 'calibration') {
+            requestAnimationFrame(() => {
+              if (this.featureGuide.isVisible() && this.activeGuideKind === 'calibration') {
+                this.featureGuide.reposition();
+              }
+            });
+          }
+        },
+        onNotice: (msg) => {
+          this.showStatusBanner(msg);
+        },
+      });
+    }
+    return this.diagnosticModal;
+  }
+
+  private handleDiagnosticModalClose(): void {
+    this.clearGuideChainTimer();
+    if (this.featureGuide.isVisible() && this.activeGuideKind === 'calibration') {
+      this.featureGuide.skip(true);
+    }
+    const wasOnboarding = this.calibrationOnboardingPending;
+    const savedInOpen = this.calibrationSavedInCurrentOpen;
+    this.calibrationOnboardingPending = false;
+    this.calibrationSavedInCurrentOpen = false;
+    this.diagnosticModal?.close(this.selftestMode);
+    if (this.modalVisible) {
+      void this.refreshDiagnosticSummary();
+    }
+
+    if (
+      wasOnboarding &&
+      !savedInOpen &&
+      !this.config.minimapCalibrationCompleted &&
+      getUnseenCalibrationEntryGuideSteps(this.config.seenGuideIds ?? []).length > 0
+    ) {
+      if (this.selftestMode) {
+        this.openCalibrationEntryGuide();
+      } else {
+        this.guideChainTimer = window.setTimeout(() => {
+          this.guideChainTimer = null;
+          if (
+            !this.diagnosticModal?.isVisible() &&
+            !this.featureGuide.isVisible() &&
+            !this.miniPillMode
+          ) {
+            this.openCalibrationEntryGuide();
+          }
+        }, 190);
+      }
+    }
+  }
+
+  private openDiagnosticModal(opts?: { onboarding?: boolean; replayGuide?: boolean }): void {
+    this.clearGuideChainTimer();
+    if (this.guideAutoTimer !== null) {
+      window.clearTimeout(this.guideAutoTimer);
+      this.guideAutoTimer = null;
+    }
+    this.toolbar.dismissOpenPopovers();
+    const isOnboarding = Boolean(opts?.onboarding);
+    this.calibrationOnboardingPending = isOnboarding;
+    this.calibrationSavedInCurrentOpen = false;
+
+    void this.ensureDiagnosticModal().then((modal) => {
+      if (this.miniPillMode || this.featureGuide.isVisible()) {
+        this.calibrationOnboardingPending = false;
+        return;
+      }
+      modal.open(this.config);
+      const shouldShowGuide =
+        Boolean(opts?.replayGuide) ||
+        (isOnboarding && getUnseenCalibrationGuideSteps(this.config.seenGuideIds ?? []).length > 0);
+      if (!shouldShowGuide) return;
+      if (this.selftestMode) {
+        this.openCalibrationGuide();
+      } else {
+        // Wait for the modal card entrance animation (240ms spModalRise) to finish so spotlight coordinates are pixel-exact
+        this.guideChainTimer = window.setTimeout(() => {
+          this.guideChainTimer = null;
+          if (this.diagnosticModal?.isVisible() && !this.featureGuide.isVisible()) {
+            this.openCalibrationGuide();
+          }
+        }, 270);
+      }
+    });
   }
 
   private async changeCaptureBackend(mode: CaptureBackendMode): Promise<void> {
     await this.patchConfig({ captureBackend: mode });
-    this.diagnosticModal.syncBackendConfig(mode);
+    this.diagnosticModal?.syncBackendConfig(mode);
     const labels: Record<CaptureBackendMode, string> = {
       auto: '自动（优先 GDI，HDR/异常自动切 WGC）',
       gdi: '仅 GDI（标准极速）',
@@ -4319,6 +2703,8 @@ export class SilverPalaceApp {
       config: this.config,
       pack: this.pack,
       progress: this.progress,
+      elevationFilter: this.elevationFilter,
+      isUndergroundView: this.activeView.kind === 'indoor',
       downloading: this.downloading,
       downloadProgress: this.downloadProgress,
       packUpdateStatus: this.packUpdateStatus,
@@ -4335,11 +2721,37 @@ export class SilverPalaceApp {
     this.renderToolbar();
     this.renderSidebar();
     this.renderFloorBar();
+    this.renderActiveNavBar();
     this.updateRecenterFab();
     this.syncMapState();
     this.renderDetail();
     this.renderModal();
   }
+}
+
+function createEmptyNavigationState(): NavigationStatePayload {
+  return {
+    active: false,
+    markerId: null,
+    itemId: null,
+    name: null,
+    region: null,
+    elevationLevel: null,
+    elevationShortLabel: null,
+    passwords: [],
+    targetKind: 'surface',
+    sceneId: null,
+    floorId: null,
+    floorLabel: null,
+    markerLatLng: null,
+    effectiveKind: 'surface',
+    effectiveLatLng: null,
+    stage: 'direct',
+    stageLabel: '',
+    stageSubtext: null,
+    distanceMeters: null,
+    autoMode: false,
+  };
 }
 
 function escapeHtml(text: string): string {

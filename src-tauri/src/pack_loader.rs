@@ -46,6 +46,7 @@ static PREFERRED_ENDPOINT: OnceLock<Mutex<Option<PreferredEndpoint>>> = OnceLock
 static RESOLVED_UPSTREAM_REF: OnceLock<Mutex<Option<String>>> = OnceLock::new();
 static ASSET_HTTP_CLIENTS: OnceLock<(reqwest::Client, reqwest::Client)> = OnceLock::new();
 static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+static PACK_RUNTIME_GEN: AtomicU64 = AtomicU64::new(1);
 
 fn preferred_slot() -> &'static Mutex<Option<PreferredEndpoint>> {
     PREFERRED_ENDPOINT.get_or_init(|| Mutex::new(None))
@@ -265,6 +266,16 @@ pub struct IndoorData {
     pub scenes: Vec<IndoorScene>,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct PackRuntimeIndex {
+    pub built: bool,
+    pub generation: u64,
+    pub marker_by_id: HashMap<String, usize>,
+    pub floor_height_map: HashMap<(String, String), f64>,
+    pub surface_indices: Vec<usize>,
+    pub indoor_indices: HashMap<(String, String), Vec<usize>>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PackData {
@@ -276,6 +287,94 @@ pub struct PackData {
     pub regions: Vec<DistrictRegion>,
     pub indoor: IndoorData,
     pub total_markers: usize,
+    #[serde(skip)]
+    pub runtime_index: PackRuntimeIndex,
+}
+
+impl PackData {
+    pub fn rebuild_runtime_index(&mut self) {
+        let mut marker_by_id = HashMap::with_capacity(self.markers.len());
+        let mut surface_indices = Vec::with_capacity(self.markers.len());
+        let mut indoor_indices: HashMap<(String, String), Vec<usize>> = HashMap::new();
+        for (idx, m) in self.markers.iter().enumerate() {
+            marker_by_id.insert(m.id.clone(), idx);
+            if let Some(ind) = &m.indoor {
+                indoor_indices
+                    .entry((ind.s.clone(), ind.f.clone()))
+                    .or_default()
+                    .push(idx);
+            } else {
+                surface_indices.push(idx);
+            }
+        }
+        let mut floor_height_map = HashMap::new();
+        for sc in &self.indoor.scenes {
+            for fl in &sc.floors {
+                floor_height_map.insert((sc.id.clone(), fl.id.clone()), fl.h as f64);
+            }
+        }
+        let generation = PACK_RUNTIME_GEN.fetch_add(1, Ordering::Relaxed);
+        self.runtime_index = PackRuntimeIndex {
+            built: true,
+            generation,
+            marker_by_id,
+            floor_height_map,
+            surface_indices,
+            indoor_indices,
+        };
+    }
+
+    pub fn marker_index_by_id(&self, id: &str) -> Option<usize> {
+        if self.runtime_index.built {
+            self.runtime_index.marker_by_id.get(id).copied()
+        } else {
+            self.markers.iter().position(|m| m.id == id)
+        }
+    }
+
+    pub fn marker_by_id(&self, id: &str) -> Option<&MarkerRecord> {
+        let idx = self.marker_index_by_id(id)?;
+        self.markers.get(idx)
+    }
+
+    pub fn floor_height(&self, scene_id: &str, floor_id: &str) -> Option<f64> {
+        if self.runtime_index.built {
+            // Avoid String allocation on lookup by scanning small floor map or checking scenes
+            self.indoor
+                .scenes
+                .iter()
+                .find(|s| s.id == scene_id)
+                .and_then(|sc| sc.floors.iter().find(|fl| fl.id == floor_id))
+                .map(|fl| fl.h as f64)
+        } else {
+            self.indoor
+                .scenes
+                .iter()
+                .find(|s| s.id == scene_id)
+                .and_then(|sc| sc.floors.iter().find(|fl| fl.id == floor_id))
+                .map(|fl| fl.h as f64)
+        }
+    }
+
+    pub fn surface_marker_indices(&self) -> Option<&[usize]> {
+        if self.runtime_index.built {
+            Some(self.runtime_index.surface_indices.as_slice())
+        } else {
+            None
+        }
+    }
+
+    pub fn indoor_marker_indices(&self, scene_id: &str, floor_id: &str) -> Option<&[usize]> {
+        if self.runtime_index.built {
+            self.runtime_index
+                .indoor_indices
+                .iter()
+                .find(|((s, f), _)| s == scene_id && f == floor_id)
+                .map(|(_, v)| v.as_slice())
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -651,7 +750,7 @@ pub fn parse_pack_from_dir(pack_dir: &Path) -> Result<PackData, String> {
         .collect();
 
     let total_markers = markers.len();
-    Ok(PackData {
+    let mut pack = PackData {
         pack_dir: pack_dir.to_string_lossy().to_string(),
         map_width: MAP_WIDTH,
         map_height: MAP_HEIGHT,
@@ -660,7 +759,10 @@ pub fn parse_pack_from_dir(pack_dir: &Path) -> Result<PackData, String> {
         regions,
         indoor,
         total_markers,
-    })
+        runtime_index: PackRuntimeIndex::default(),
+    };
+    pack.rebuild_runtime_index();
+    Ok(pack)
 }
 
 pub fn percent_decode_path(raw: &str) -> String {

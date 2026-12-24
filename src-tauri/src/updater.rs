@@ -44,6 +44,48 @@ pub const DEFAULT_RELEASE_PROXY_PREFIXES: &[&str] = &[
 
 pub const CURRENT_APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// CLI flag passed by the replacement script when falling back to relaunching the previous
+/// executable after a failed swap, preventing an infinite startup update loop.
+pub const SKIP_STARTUP_UPDATE_ARG: &str = "--skip-startup-update";
+
+const APPLY_LOCK_FILE_NAME: &str = "apply_in_progress.lock";
+const APPLY_LOCK_TTL_SECS: u64 = 12;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StagedUpdateMeta {
+    pub version: String,
+    #[serde(default)]
+    pub sha256: String,
+    #[serde(default)]
+    pub size: u64,
+    #[serde(default)]
+    pub notes: String,
+    #[serde(default)]
+    pub pub_date: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct PendingStagedUpdate {
+    pub version: String,
+    pub exe_path: PathBuf,
+    pub meta_path: Option<PathBuf>,
+    pub meta: Option<StagedUpdateMeta>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartupUpdateOutcome {
+    /// No verified newer staged update exists; continue normal startup.
+    NonePending,
+    /// Another instance recently spawned the replacement script; exit cleanly without duplicating it.
+    AlreadyInProgress,
+    /// Verified newer staged update found and replacement script spawned; caller should exit immediately.
+    AppliedAndExiting,
+    /// Newer update exists, but target exe folder is not writable or launching the swapper failed;
+    /// continue normal startup so the app is never bricked.
+    SkippedNotApplicable,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateManifest {
@@ -481,16 +523,188 @@ pub fn updates_dir(data_dir: &Path) -> PathBuf {
     data_dir.join("updates")
 }
 
-pub fn staged_exe_path(data_dir: &Path, version: &str) -> PathBuf {
-    let safe_ver: String = version
+fn safe_version_stem(version: &str) -> String {
+    version
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '-' || *c == '_')
-        .collect();
-    updates_dir(data_dir).join(format!("pending_{}.exe", safe_ver))
+        .collect()
 }
 
-/// Cleans up any `.exe.old` leftover from a previous hot-replacement restart, stale `.part`
-/// downloads, replacement scripts, and already-applied `pending_<ver>.exe` files (`ver <= current`).
+pub fn staged_exe_path(data_dir: &Path, version: &str) -> PathBuf {
+    updates_dir(data_dir).join(format!("pending_{}.exe", safe_version_stem(version)))
+}
+
+pub fn staged_meta_path(data_dir: &Path, version: &str) -> PathBuf {
+    updates_dir(data_dir).join(format!("pending_{}.json", safe_version_stem(version)))
+}
+
+fn apply_lock_path(data_dir: &Path) -> PathBuf {
+    updates_dir(data_dir).join(APPLY_LOCK_FILE_NAME)
+}
+
+fn extract_pending_version<'a>(file_name: &'a str, suffix: &str) -> Option<&'a str> {
+    if file_name.len() <= "pending_".len() + suffix.len() {
+        return None;
+    }
+    let prefix = file_name.get(.."pending_".len())?;
+    let tail = file_name.get(file_name.len() - suffix.len()..)?;
+    if !prefix.eq_ignore_ascii_case("pending_") || !tail.eq_ignore_ascii_case(suffix) {
+        return None;
+    }
+    file_name.get("pending_".len()..file_name.len() - suffix.len())
+}
+
+fn write_staged_meta(data_dir: &Path, manifest: &UpdateManifest, final_size: u64) {
+    let dir = updates_dir(data_dir);
+    let _ = fs::create_dir_all(&dir);
+    let meta = StagedUpdateMeta {
+        version: manifest.version.clone(),
+        sha256: manifest.sha256.trim().to_ascii_lowercase(),
+        size: final_size,
+        notes: manifest.notes.clone(),
+        pub_date: manifest.pub_date.clone(),
+    };
+    if let Ok(json) = serde_json::to_vec_pretty(&meta) {
+        let meta_path = staged_meta_path(data_dir, &manifest.version);
+        let tmp_path = meta_path.with_extension("json.tmp");
+        if fs::write(&tmp_path, &json).is_ok() {
+            if fs::rename(&tmp_path, &meta_path).is_err() {
+                let _ = fs::remove_file(&meta_path);
+                let _ = fs::rename(&tmp_path, &meta_path);
+            }
+        } else {
+            let _ = fs::write(&meta_path, &json);
+        }
+    }
+}
+
+fn prune_older_staged_updates(data_dir: &Path, keep_version: &str) {
+    let dir = updates_dir(data_dir);
+    let Some(new_triplet) = parse_semver_triplet(keep_version) else {
+        return;
+    };
+    if let Ok(entries) = fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let ver = extract_pending_version(name, ".exe")
+                .or_else(|| extract_pending_version(name, ".json"));
+            if let Some(v) = ver {
+                if let Some(t) = parse_semver_triplet(v) {
+                    if t < new_triplet {
+                        let _ = fs::remove_file(&p);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Scans `data_dir/updates/` for the highest-semver `pending_<ver>.exe` strictly newer than
+/// `current_version`, re-verifying PE header, size, and sidecar SHA-256 (when present).
+/// Corrupted staged files are removed automatically so they never block startup.
+pub fn find_pending_staged_update(
+    data_dir: &Path,
+    current_version: &str,
+) -> Option<PendingStagedUpdate> {
+    let dir = updates_dir(data_dir);
+    let entries = fs::read_dir(&dir).ok()?;
+    let mut candidates: Vec<((u64, u64, u64), String, PathBuf)> = Vec::new();
+
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if !p.is_file() {
+            continue;
+        }
+        let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let Some(ver) = extract_pending_version(name, ".exe") else {
+            continue;
+        };
+        let Some(triplet) = parse_semver_triplet(ver) else {
+            continue;
+        };
+        if !is_newer_version(ver, current_version) {
+            continue;
+        }
+        candidates.push((triplet, ver.to_string(), p));
+    }
+
+    candidates.sort_by(|a, b| b.0.cmp(&a.0));
+
+    for (triplet, version, exe_path) in candidates {
+        let meta_candidate = exe_path.with_extension("json");
+        let meta = if meta_candidate.is_file() {
+            fs::read_to_string(&meta_candidate)
+                .ok()
+                .and_then(|raw| serde_json::from_str::<StagedUpdateMeta>(&raw).ok())
+                .filter(|m| parse_semver_triplet(&m.version) == Some(triplet))
+        } else {
+            None
+        };
+        let expected_sha = meta
+            .as_ref()
+            .map(|m| m.sha256.as_str())
+            .unwrap_or("");
+
+        if verify_staged_executable(&exe_path, expected_sha).is_ok() {
+            let meta_path = meta_candidate.is_file().then_some(meta_candidate);
+            return Some(PendingStagedUpdate {
+                version,
+                exe_path,
+                meta_path,
+                meta,
+            });
+        }
+
+        // Remove corrupted / tampered / SHA-mismatched staged update cleanly.
+        let _ = fs::remove_file(&exe_path);
+        if meta_candidate.is_file() {
+            let _ = fs::remove_file(&meta_candidate);
+        }
+    }
+
+    None
+}
+
+/// Converts a verified local `PendingStagedUpdate` into a ready `UpdateStatusPayload` (used when
+/// startup auto-apply was skipped, e.g. read-only directory or fallback relaunch).
+pub fn pending_update_to_status(pending: &PendingStagedUpdate) -> UpdateStatusPayload {
+    let size = fs::metadata(&pending.exe_path)
+        .map(|m| m.len())
+        .unwrap_or_else(|_| pending.meta.as_ref().map(|m| m.size).unwrap_or(0));
+    let notes = pending
+        .meta
+        .as_ref()
+        .map(|m| m.notes.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let pub_date = pending
+        .meta
+        .as_ref()
+        .map(|m| m.pub_date.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    UpdateStatusPayload {
+        state: "ready".to_string(),
+        current_version: CURRENT_APP_VERSION.to_string(),
+        latest_version: Some(pending.version.clone()),
+        notes,
+        pub_date,
+        progress_pct: 100,
+        downloaded_bytes: size,
+        total_bytes: size,
+        error: None,
+        staged_path: Some(pending.exe_path.to_string_lossy().to_string()),
+        checked_at_ms: None,
+    }
+}
+
+/// Cleans up any `.exe.old` leftover from a previous hot-replacement restart, stale `.part`/`.tmp`
+/// downloads, replacement scripts, apply locks, and already-applied `pending_<ver>.exe`/`.json`
+/// files (`ver <= current`).
 pub fn cleanup_previous_update_artifacts(data_dir: &Path) {
     if let Ok(cur_exe) = std::env::current_exe() {
         let old_exe = cur_exe.with_extension("exe.old");
@@ -502,17 +716,26 @@ pub fn cleanup_previous_update_artifacts(data_dir: &Path) {
     if let Ok(entries) = fs::read_dir(&dir) {
         for entry in entries.flatten() {
             let p = entry.path();
-            let name = p
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            let is_stale_pending = name
-                .strip_prefix("pending_")
-                .and_then(|rest| rest.strip_suffix(".exe"))
+            let Some(raw_name) = p.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let name = raw_name.to_ascii_lowercase();
+            let is_stale_pending_exe = extract_pending_version(raw_name, ".exe")
                 .map(|ver| !is_newer_version(ver, CURRENT_APP_VERSION))
                 .unwrap_or(false);
-            if name.ends_with(".part") || name == "apply_update.cmd" || is_stale_pending {
+            let is_stale_or_orphan_meta = extract_pending_version(raw_name, ".json")
+                .map(|ver| {
+                    !is_newer_version(ver, CURRENT_APP_VERSION)
+                        || !p.with_extension("exe").is_file()
+                })
+                .unwrap_or(false);
+            if name.ends_with(".part")
+                || name.ends_with(".tmp")
+                || name == "apply_update.cmd"
+                || name == APPLY_LOCK_FILE_NAME
+                || is_stale_pending_exe
+                || is_stale_or_orphan_meta
+            {
                 let _ = fs::remove_file(&p);
             }
         }
@@ -532,6 +755,8 @@ where
     let dest = staged_exe_path(data_dir, &manifest.version);
     if dest.is_file() && verify_staged_executable(&dest, &manifest.sha256).is_ok() {
         let sz = fs::metadata(&dest).map(|m| m.len()).unwrap_or(manifest.size);
+        write_staged_meta(data_dir, manifest, sz);
+        prune_older_staged_updates(data_dir, &manifest.version);
         on_progress(sz, sz, 100);
         return Ok(dest);
     }
@@ -563,12 +788,18 @@ where
         {
             Ok(()) => match verify_staged_executable(&part_path, &manifest.sha256) {
                 Ok(()) => {
+                    let sz = fs::metadata(&part_path)
+                        .map(|m| m.len())
+                        .unwrap_or(manifest.size);
+                    // Persist SHA-256 sidecar before committing `pending_<ver>.exe` so a sudden exit
+                    // never leaves an unindexed staged binary.
+                    write_staged_meta(data_dir, manifest, sz);
                     if dest.is_file() {
                         let _ = fs::remove_file(&dest);
                     }
                     fs::rename(&part_path, &dest)
                         .map_err(|e| format!("保存已校验更新包失败: {}", e))?;
-                    let sz = fs::metadata(&dest).map(|m| m.len()).unwrap_or(manifest.size);
+                    prune_older_staged_updates(data_dir, &manifest.version);
                     on_progress(sz, sz, 100);
                     return Ok(dest);
                 }
@@ -650,13 +881,53 @@ pub fn build_replacement_batch_script(
     staged_exe: &Path,
     relaunch: bool,
 ) -> String {
+    build_replacement_batch_script_with_options(
+        current_exe,
+        backup_exe,
+        staged_exe,
+        None,
+        None,
+        relaunch,
+        false,
+    )
+}
+
+pub fn build_replacement_batch_script_with_options(
+    current_exe: &Path,
+    backup_exe: &Path,
+    staged_exe: &Path,
+    meta_file: Option<&Path>,
+    lock_file: Option<&Path>,
+    relaunch: bool,
+    relaunch_on_fail: bool,
+) -> String {
     let cur_str = escape_cmd_var_value(current_exe);
     let bak_str = escape_cmd_var_value(backup_exe);
     let new_str = escape_cmd_var_value(staged_exe);
-    let launch_line = if relaunch {
+
+    let (set_meta, del_meta) = match meta_file {
+        Some(p) => (
+            format!("set \"META={}\"\r\n", escape_cmd_var_value(p)),
+            "if exist \"%META%\" del /F /Q \"%META%\" >nul 2>&1\r\n",
+        ),
+        None => (String::new(), ""),
+    };
+    let (set_lock, del_lock) = match lock_file {
+        Some(p) => (
+            format!("set \"LOCK={}\"\r\n", escape_cmd_var_value(p)),
+            "if exist \"%LOCK%\" del /F /Q \"%LOCK%\" >nul 2>&1\r\n",
+        ),
+        None => (String::new(), ""),
+    };
+    let launch_ok = if relaunch {
         "start \"\" \"%CUR%\"\r\n"
     } else {
         ""
+    };
+    let launch_fail = if relaunch && relaunch_on_fail {
+        format!("start \"\" \"%CUR%\" {}\r\n", SKIP_STARTUP_UPDATE_ARG)
+    } else {
+        String::new()
     };
 
     // Note: `ping -n 2 127.0.0.1` reliably sleeps ~1 second between echo 1 and echo 2 without
@@ -664,12 +935,182 @@ pub fn build_replacement_batch_script(
     // Do NOT self-delete `%~f0` inside the batch file (which causes cmd.exe to abort with
     // "The batch file cannot be found"); `cleanup_previous_update_artifacts` removes it on next boot.
     format!(
-        "@echo off\r\nchcp 65001 >nul\r\nsetlocal\r\nset \"CUR={cur}\"\r\nset \"BAK={bak}\"\r\nset \"NEW={new}\"\r\nfor /L %%i in (1,1,20) do (\r\n  if exist \"%BAK%\" del /F /Q \"%BAK%\" >nul 2>&1\r\n  move /Y \"%CUR%\" \"%BAK%\" >nul 2>&1\r\n  if not exist \"%CUR%\" goto :swap\r\n  ping -n 2 127.0.0.1 >nul\r\n)\r\ngoto :end\r\n:swap\r\nmove /Y \"%NEW%\" \"%CUR%\" >nul 2>&1\r\nif not exist \"%CUR%\" (\r\n  move /Y \"%BAK%\" \"%CUR%\" >nul 2>&1\r\n  goto :end\r\n)\r\n{launch}:end\r\nexit /b 0\r\n",
+        "@echo off\r\nchcp 65001 >nul\r\nsetlocal\r\nset \"CUR={cur}\"\r\nset \"BAK={bak}\"\r\nset \"NEW={new}\"\r\n{set_meta}{set_lock}for /L %%i in (1,1,20) do (\r\n  if exist \"%BAK%\" del /F /Q \"%BAK%\" >nul 2>&1\r\n  move /Y \"%CUR%\" \"%BAK%\" >nul 2>&1\r\n  if not exist \"%CUR%\" goto :swap\r\n  ping -n 2 127.0.0.1 >nul\r\n)\r\ngoto :fail\r\n:swap\r\nmove /Y \"%NEW%\" \"%CUR%\" >nul 2>&1\r\nif errorlevel 1 goto :rollback\r\nif not exist \"%CUR%\" goto :rollback\r\n{del_meta}{del_lock}{launch_ok}goto :end\r\n:rollback\r\nif exist \"%BAK%\" if exist \"%CUR%\" del /F /Q \"%CUR%\" >nul 2>&1\r\nif exist \"%BAK%\" move /Y \"%BAK%\" \"%CUR%\" >nul 2>&1\r\n:fail\r\n{del_lock}{launch_fail}:end\r\nexit /b 0\r\n",
         cur = cur_str,
         bak = bak_str,
         new = new_str,
-        launch = launch_line
+        set_meta = set_meta,
+        set_lock = set_lock,
+        del_meta = del_meta,
+        del_lock = del_lock,
+        launch_ok = launch_ok,
+        launch_fail = launch_fail
     )
+}
+
+#[cfg(windows)]
+fn is_dir_writable(dir: &Path) -> bool {
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let probe = dir.join(format!(".sp_upd_probe_{}_{}.tmp", std::process::id(), nonce));
+    match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+    {
+        Ok(f) => {
+            drop(f);
+            let _ = fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+#[cfg(windows)]
+fn try_acquire_apply_lock(data_dir: &Path) -> Result<PathBuf, bool> {
+    let dir = updates_dir(data_dir);
+    if fs::create_dir_all(&dir).is_err() {
+        return Err(false);
+    }
+    let lock_path = apply_lock_path(data_dir);
+    if lock_path.is_file() {
+        let is_fresh = fs::metadata(&lock_path)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|mtime| std::time::SystemTime::now().duration_since(mtime).ok())
+            .map(|age| age < Duration::from_secs(APPLY_LOCK_TTL_SECS))
+            .unwrap_or(false);
+        if is_fresh {
+            return Err(true);
+        }
+        let _ = fs::remove_file(&lock_path);
+    }
+
+    match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&lock_path)
+    {
+        Ok(mut f) => {
+            let _ = write!(f, "{}", std::process::id());
+            Ok(lock_path)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(true),
+        Err(_) => Err(false),
+    }
+}
+
+#[cfg(windows)]
+fn spawn_replacement_script(
+    data_dir: &Path,
+    current_exe: &Path,
+    staged_exe: &Path,
+    meta_file: Option<&Path>,
+    lock_file: Option<&Path>,
+    relaunch: bool,
+    relaunch_on_fail: bool,
+) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let backup_exe = current_exe.with_extension("exe.old");
+    let script_path = updates_dir(data_dir).join("apply_update.cmd");
+    fs::create_dir_all(updates_dir(data_dir))
+        .map_err(|e| format!("创建更新目录失败: {}", e))?;
+
+    let script = build_replacement_batch_script_with_options(
+        current_exe,
+        &backup_exe,
+        staged_exe,
+        meta_file,
+        lock_file,
+        relaunch,
+        relaunch_on_fail,
+    );
+
+    fs::write(&script_path, script.as_bytes())
+        .map_err(|e| format!("写入自动更新脚本失败: {}", e))?;
+
+    // Use cmd.exe's documented outer-quote rule (`/D /C ""path""`) so script paths containing
+    // spaces together with `&`, `(`, `)`, `!`, or Chinese characters are never split by cmd.exe.
+    let quoted_script = format!(
+        "\"\"{}\"\"",
+        script_path.to_string_lossy().replace('"', "")
+    );
+    std::process::Command::new("cmd.exe")
+        .arg("/D")
+        .arg("/C")
+        .raw_arg(&quoted_script)
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .map_err(|e| format!("启动更新替换程序失败: {}", e))?;
+
+    Ok(())
+}
+
+/// Checks if a verified newer staged update was left behind from a previous session and, if so,
+/// immediately spawns the atomic replacement script before any UI/WebView2 initializes.
+#[cfg(windows)]
+pub fn try_apply_pending_update_on_startup(
+    data_dir: &Path,
+    current_version: &str,
+) -> StartupUpdateOutcome {
+    let Ok(current_exe) = std::env::current_exe() else {
+        return StartupUpdateOutcome::SkippedNotApplicable;
+    };
+    try_apply_pending_update_on_startup_for_exe(data_dir, current_version, &current_exe, true)
+}
+
+#[cfg(windows)]
+pub fn try_apply_pending_update_on_startup_for_exe(
+    data_dir: &Path,
+    current_version: &str,
+    current_exe: &Path,
+    relaunch: bool,
+) -> StartupUpdateOutcome {
+    let Some(pending) = find_pending_staged_update(data_dir, current_version) else {
+        return StartupUpdateOutcome::NonePending;
+    };
+    let Some(parent_dir) = current_exe.parent() else {
+        return StartupUpdateOutcome::SkippedNotApplicable;
+    };
+    if !is_dir_writable(parent_dir) {
+        return StartupUpdateOutcome::SkippedNotApplicable;
+    }
+
+    let lock_path = match try_acquire_apply_lock(data_dir) {
+        Ok(p) => p,
+        Err(true) => return StartupUpdateOutcome::AlreadyInProgress,
+        Err(false) => return StartupUpdateOutcome::SkippedNotApplicable,
+    };
+
+    if spawn_replacement_script(
+        data_dir,
+        current_exe,
+        &pending.exe_path,
+        pending.meta_path.as_deref(),
+        Some(lock_path.as_path()),
+        relaunch,
+        relaunch,
+    )
+    .is_ok()
+    {
+        StartupUpdateOutcome::AppliedAndExiting
+    } else {
+        let _ = fs::remove_file(&lock_path);
+        StartupUpdateOutcome::SkippedNotApplicable
+    }
+}
+
+#[cfg(not(windows))]
+pub fn try_apply_pending_update_on_startup(
+    _data_dir: &Path,
+    _current_version: &str,
+) -> StartupUpdateOutcome {
+    StartupUpdateOutcome::NonePending
 }
 
 /// Spawns a detached, windowless Windows replacement helper script (`apply_update.cmd`) that waits
@@ -678,33 +1119,41 @@ pub fn build_replacement_batch_script(
 /// Strictly avoids any process-handle Win32 APIs to stay 100% compliant with anti-cheat auditing.
 #[cfg(windows)]
 pub fn launch_staged_update_installer(data_dir: &Path, staged_exe: &Path) -> Result<(), String> {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
     if !staged_exe.is_file() {
         return Err("未找到已下载的更新文件，请重新检测更新".to_string());
     }
-    verify_staged_executable(staged_exe, "")?;
+    let meta_candidate = staged_exe.with_extension("json");
+    let expected_sha = if meta_candidate.is_file() {
+        fs::read_to_string(&meta_candidate)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<StagedUpdateMeta>(&raw).ok())
+            .map(|m| m.sha256)
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    verify_staged_executable(staged_exe, &expected_sha)?;
 
     let current_exe =
         std::env::current_exe().map_err(|e| format!("获取当前程序路径失败: {}", e))?;
-    let backup_exe = current_exe.with_extension("exe.old");
-    let script_path = updates_dir(data_dir).join("apply_update.cmd");
-    fs::create_dir_all(updates_dir(data_dir))
-        .map_err(|e| format!("创建更新目录失败: {}", e))?;
+    let meta_file = meta_candidate.is_file().then_some(meta_candidate);
+    let lock_path = apply_lock_path(data_dir);
+    let _ = fs::create_dir_all(updates_dir(data_dir));
+    let _ = fs::write(&lock_path, format!("{}", std::process::id()));
 
-    let script = build_replacement_batch_script(&current_exe, &backup_exe, staged_exe, true);
-
-    fs::write(&script_path, script.as_bytes())
-        .map_err(|e| format!("写入自动更新脚本失败: {}", e))?;
-
-    std::process::Command::new("cmd.exe")
-        .args(["/D", "/C", &script_path.to_string_lossy()])
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn()
-        .map_err(|e| format!("启动更新替换程序失败: {}", e))?;
-
-    Ok(())
+    let res = spawn_replacement_script(
+        data_dir,
+        &current_exe,
+        staged_exe,
+        meta_file.as_deref(),
+        Some(lock_path.as_path()),
+        true,
+        true,
+    );
+    if res.is_err() {
+        let _ = fs::remove_file(&lock_path);
+    }
+    res
 }
 
 #[cfg(not(windows))]
@@ -990,5 +1439,384 @@ mod tests {
         .await
         .expect("fallback should succeed when fresh probes fail");
         assert_eq!(picked3.version, "1.2.1");
+    }
+
+    fn make_valid_pe_bytes(fill: u8) -> Vec<u8> {
+        let mut data = vec![fill; 80_000];
+        data[0] = b'M';
+        data[1] = b'Z';
+        data
+    }
+
+    #[test]
+    fn find_pending_staged_update_picks_highest_verified_and_cleans_corrupted() {
+        let tmp = std::env::temp_dir().join(format!("sp_upd_find_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let udir = updates_dir(&tmp);
+        fs::create_dir_all(&udir).unwrap();
+
+        // Older / current version should be ignored
+        fs::write(staged_exe_path(&tmp, "1.2.0"), make_valid_pe_bytes(1)).unwrap();
+
+        // Valid 1.2.2 with matching SHA-256 sidecar
+        let bytes_122 = make_valid_pe_bytes(2);
+        fs::write(staged_exe_path(&tmp, "1.2.2"), &bytes_122).unwrap();
+        let meta_122 = StagedUpdateMeta {
+            version: "1.2.2".to_string(),
+            sha256: sha256_hex_bytes(&bytes_122),
+            size: bytes_122.len() as u64,
+            notes: "v1.2.2".to_string(),
+            pub_date: "2026-12-24".to_string(),
+        };
+        fs::write(
+            staged_meta_path(&tmp, "1.2.2"),
+            serde_json::to_vec(&meta_122).unwrap(),
+        )
+        .unwrap();
+
+        // Valid 1.2.3 without sidecar (backwards compatibility)
+        let bytes_123 = make_valid_pe_bytes(3);
+        fs::write(staged_exe_path(&tmp, "1.2.3"), &bytes_123).unwrap();
+
+        // Corrupted 1.2.4 (SHA mismatch with sidecar) -> must be deleted & skipped
+        let bytes_124 = make_valid_pe_bytes(4);
+        let path_124 = staged_exe_path(&tmp, "1.2.4");
+        let meta_path_124 = staged_meta_path(&tmp, "1.2.4");
+        fs::write(&path_124, &bytes_124).unwrap();
+        let bad_meta_124 = StagedUpdateMeta {
+            version: "1.2.4".to_string(),
+            sha256: "0000000000000000000000000000000000000000000000000000000000000000".to_string(),
+            size: bytes_124.len() as u64,
+            notes: "bad".to_string(),
+            pub_date: "2026-12-24".to_string(),
+        };
+        fs::write(&meta_path_124, serde_json::to_vec(&bad_meta_124).unwrap()).unwrap();
+
+        let picked = find_pending_staged_update(&tmp, "1.2.1").expect("should find 1.2.3");
+        assert_eq!(picked.version, "1.2.3");
+        assert_eq!(picked.exe_path, staged_exe_path(&tmp, "1.2.3"));
+        assert!(!path_124.exists(), "corrupted 1.2.4 exe must be pruned");
+        assert!(!meta_path_124.exists(), "corrupted 1.2.4 meta must be pruned");
+
+        // When current version is already >= 1.2.3, nothing is pending
+        assert!(find_pending_staged_update(&tmp, "1.2.3").is_none());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn cleanup_removes_orphan_meta_and_apply_lock_while_preserving_newer_pair() {
+        let tmp = std::env::temp_dir().join(format!("sp_upd_clean_meta_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let udir = updates_dir(&tmp);
+        fs::create_dir_all(&udir).unwrap();
+
+        let newer_exe = staged_exe_path(&tmp, "9.9.9");
+        let newer_meta = staged_meta_path(&tmp, "9.9.9");
+        let orphan_meta = staged_meta_path(&tmp, "9.9.8");
+        let stale_meta = staged_meta_path(&tmp, CURRENT_APP_VERSION);
+        let lock_file = apply_lock_path(&tmp);
+
+        fs::write(&newer_exe, make_valid_pe_bytes(9)).unwrap();
+        fs::write(&newer_meta, b"{}").unwrap();
+        fs::write(&orphan_meta, b"{}").unwrap();
+        fs::write(&stale_meta, b"{}").unwrap();
+        fs::write(&lock_file, b"1234").unwrap();
+
+        cleanup_previous_update_artifacts(&tmp);
+
+        assert!(newer_exe.exists(), "newer staged exe must be preserved");
+        assert!(newer_meta.exists(), "matching newer meta must be preserved");
+        assert!(!orphan_meta.exists(), "orphan meta without exe must be removed");
+        assert!(!stale_meta.exists(), "stale current-version meta must be removed");
+        assert!(!lock_file.exists(), "apply lock must be removed on normal startup");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn startup_auto_apply_swaps_locked_exe_dedups_concurrent_launch_and_cleans_artifacts() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "sp startup & auto (测试) !中文 {}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let data_dir = tmp.join("data");
+        let app_dir = tmp.join("app (v1)");
+        fs::create_dir_all(updates_dir(&data_dir)).unwrap();
+        fs::create_dir_all(&app_dir).unwrap();
+
+        let cur_exe = app_dir.join("白银之城全收集地图助手.exe");
+        let bak_exe = cur_exe.with_extension("exe.old");
+        let old_bytes = make_valid_pe_bytes(0x11);
+        let new_bytes = make_valid_pe_bytes(0x22);
+        fs::write(&cur_exe, &old_bytes).unwrap();
+
+        let staged_exe = staged_exe_path(&data_dir, "9.9.9");
+        let staged_meta = staged_meta_path(&data_dir, "9.9.9");
+        fs::write(&staged_exe, &new_bytes).unwrap();
+        let meta = StagedUpdateMeta {
+            version: "9.9.9".to_string(),
+            sha256: sha256_hex_bytes(&new_bytes),
+            size: new_bytes.len() as u64,
+            notes: "auto apply".to_string(),
+            pub_date: "2026-12-24".to_string(),
+        };
+        fs::write(&staged_meta, serde_json::to_vec(&meta).unwrap()).unwrap();
+
+        // Hold an exclusive lock on cur_exe to simulate the exiting old instance
+        let locked = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&cur_exe)
+            .expect("lock cur_exe");
+
+        let outcome1 = try_apply_pending_update_on_startup_for_exe(
+            &data_dir,
+            CURRENT_APP_VERSION,
+            &cur_exe,
+            false,
+        );
+        assert_eq!(outcome1, StartupUpdateOutcome::AppliedAndExiting);
+
+        // Second concurrent launch while lock is active must deduplicate cleanly
+        let outcome2 = try_apply_pending_update_on_startup_for_exe(
+            &data_dir,
+            CURRENT_APP_VERSION,
+            &cur_exe,
+            false,
+        );
+        assert_eq!(outcome2, StartupUpdateOutcome::AlreadyInProgress);
+
+        // Simulate old process exiting after 300ms
+        std::thread::sleep(Duration::from_millis(300));
+        drop(locked);
+
+        // Wait for background apply_update.cmd to finish swapping & cleaning up
+        let deadline = std::time::Instant::now() + Duration::from_secs(8);
+        while std::time::Instant::now() < deadline {
+            if !staged_exe.exists() && !apply_lock_path(&data_dir).exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+
+        assert_eq!(
+            fs::read(&cur_exe).expect("read swapped exe"),
+            new_bytes,
+            "startup auto-apply must replace executable with staged binary"
+        );
+        assert_eq!(
+            fs::read(&bak_exe).expect("read backup exe"),
+            old_bytes,
+            "backup must retain old binary"
+        );
+        assert!(!staged_exe.exists(), "staged exe must be moved into place");
+        assert!(!staged_meta.exists(), "staged meta must be deleted on success");
+        assert!(
+            !apply_lock_path(&data_dir).exists(),
+            "apply lock must be deleted on completion"
+        );
+        assert_eq!(
+            try_apply_pending_update_on_startup_for_exe(
+                &data_dir,
+                CURRENT_APP_VERSION,
+                &cur_exe,
+                false,
+            ),
+            StartupUpdateOutcome::NonePending
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn replacement_script_rolls_back_on_missing_new_file_and_includes_skip_flag() {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let tmp = std::env::temp_dir().join(format!("sp_upd_rollback_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let cur_exe = tmp.join("app.exe");
+        let bak_exe = cur_exe.with_extension("exe.old");
+        let missing_new = tmp.join("missing_pending.exe");
+        let lock_file = tmp.join("apply_in_progress.lock");
+        let script_path = tmp.join("apply_update.cmd");
+
+        fs::write(&cur_exe, b"MZ_ORIGINAL").unwrap();
+        fs::write(&lock_file, b"1").unwrap();
+
+        // 1. Verify relaunch_on_fail script emits skip flag on fail path and clean launch on success
+        let script_with_relaunch = build_replacement_batch_script_with_options(
+            &cur_exe,
+            &bak_exe,
+            &missing_new,
+            None,
+            Some(&lock_file),
+            true,
+            true,
+        );
+        assert!(script_with_relaunch.contains("start \"\" \"%CUR%\"\r\n"));
+        assert!(script_with_relaunch.contains(&format!(
+            "start \"\" \"%CUR%\" {}\r\n",
+            SKIP_STARTUP_UPDATE_ARG
+        )));
+
+        // 2. Execute rollback path (relaunch=false) when NEW file is missing
+        let script_exec = build_replacement_batch_script_with_options(
+            &cur_exe,
+            &bak_exe,
+            &missing_new,
+            None,
+            Some(&lock_file),
+            false,
+            false,
+        );
+        fs::write(&script_path, script_exec.as_bytes()).unwrap();
+        let status = std::process::Command::new("cmd.exe")
+            .args(["/D", "/C", &script_path.to_string_lossy()])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+            .expect("run rollback batch");
+        assert!(status.success());
+        assert_eq!(
+            fs::read(&cur_exe).expect("cur_exe restored"),
+            b"MZ_ORIGINAL",
+            "failed swap must roll back original executable cleanly"
+        );
+        assert!(!lock_file.exists(), "apply lock must be removed on failure");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn pending_update_to_status_populates_ready_payload_from_sidecar() {
+        let tmp = std::env::temp_dir().join(format!("sp_upd_status_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(updates_dir(&tmp)).unwrap();
+
+        let bytes = make_valid_pe_bytes(0x55);
+        let exe = staged_exe_path(&tmp, "9.9.9");
+        let meta_path = staged_meta_path(&tmp, "9.9.9");
+        fs::write(&exe, &bytes).unwrap();
+        let meta = StagedUpdateMeta {
+            version: "9.9.9".to_string(),
+            sha256: sha256_hex_bytes(&bytes),
+            size: bytes.len() as u64,
+            notes: "1. 边缘呼吸光效\n2. 下次启动自动应用".to_string(),
+            pub_date: "2026-12-24".to_string(),
+        };
+        fs::write(&meta_path, serde_json::to_vec(&meta).unwrap()).unwrap();
+
+        let pending = find_pending_staged_update(&tmp, "1.2.1").expect("pending found");
+        let payload = pending_update_to_status(&pending);
+        assert_eq!(payload.state, "ready");
+        assert_eq!(payload.latest_version.as_deref(), Some("9.9.9"));
+        assert_eq!(payload.progress_pct, 100);
+        assert_eq!(payload.downloaded_bytes, bytes.len() as u64);
+        assert_eq!(payload.total_bytes, bytes.len() as u64);
+        assert!(payload.notes.as_deref().unwrap_or("").contains("下次启动自动应用"));
+        assert_eq!(payload.pub_date.as_deref(), Some("2026-12-24"));
+        assert_eq!(
+            payload.staged_path.as_deref(),
+            Some(exe.to_string_lossy().as_ref())
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn download_and_verify_stages_exe_and_meta_prunes_older_and_hits_cache() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let tmp = std::env::temp_dir().join(format!("sp_upd_http_dl_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(updates_dir(&tmp)).unwrap();
+
+        // Pre-populate an older staged version that must be pruned after newer download commits
+        let old_exe = staged_exe_path(&tmp, "9.9.8");
+        let old_meta = staged_meta_path(&tmp, "9.9.8");
+        fs::write(&old_exe, make_valid_pe_bytes(0x01)).unwrap();
+        fs::write(&old_meta, b"{}").unwrap();
+
+        let payload = Arc::new(make_valid_pe_bytes(0x7A));
+        let expected_sha = sha256_hex_bytes(&payload);
+        let hits = Arc::new(AtomicUsize::new(0));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_payload = payload.clone();
+        let server_hits = hits.clone();
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                server_hits.fetch_add(1, Ordering::SeqCst);
+                let mut req_buf = [0u8; 1024];
+                let _ = sock.read(&mut req_buf).await;
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    server_payload.len()
+                );
+                let _ = sock.write_all(header.as_bytes()).await;
+                let _ = sock.write_all(&server_payload).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let manifest = UpdateManifest {
+            version: "9.9.9".to_string(),
+            pub_date: "2026-12-24".to_string(),
+            notes: "本地 HTTP 端到端下载测试".to_string(),
+            asset_name: "SilverPalaceMapCompanion.exe".to_string(),
+            sha256: expected_sha.clone(),
+            size: payload.len() as u64,
+            github_url: String::new(),
+            mirror_urls: vec![format!("http://{}/SilverPalaceMapCompanion.exe", addr)],
+            proxy_prefixes: Vec::new(),
+        };
+
+        let mut last_pct = 0u8;
+        let staged = download_and_verify_update(&tmp, &manifest, |_, _, pct| {
+            last_pct = pct;
+        })
+        .await
+        .expect("download should succeed");
+
+        assert_eq!(last_pct, 100);
+        assert_eq!(staged, staged_exe_path(&tmp, "9.9.9"));
+        assert!(staged_meta_path(&tmp, "9.9.9").is_file(), "sidecar meta must be written");
+        assert!(!old_exe.exists(), "older staged exe must be pruned");
+        assert!(!old_meta.exists(), "older staged meta must be pruned");
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // Second call must hit verified local cache with zero extra HTTP requests
+        let staged_again = download_and_verify_update(&tmp, &manifest, |_, _, _| {})
+            .await
+            .expect("cached hit should succeed");
+        assert_eq!(staged_again, staged);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // Next-startup scanner must find the freshly downloaded update with full SHA-256 metadata
+        let found = find_pending_staged_update(&tmp, "1.2.1").expect("next startup must find update");
+        assert_eq!(found.version, "9.9.9");
+        assert_eq!(
+            found.meta.as_ref().map(|m| m.sha256.as_str()),
+            Some(expected_sha.as_str())
+        );
+
+        server.abort();
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

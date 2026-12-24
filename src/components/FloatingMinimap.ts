@@ -1,0 +1,1432 @@
+import '../styles-radar.css';
+
+import { invoke } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
+import { getVisualSpec, ITEM_VISUALS, packAssetUrl, setPackAssetRevision } from '../markerVisuals';
+import type {
+  AccentPreset,
+  NavigationStatePayload,
+  PlayerPosePayload,
+  RadarBootstrapPayload,
+  RadarFloorInfo,
+  RadarGeometry,
+  RadarMarkerBrief,
+  RadarSceneEntry,
+  ThemeChangedPayload,
+  ThemeMode,
+  TrackingAvailabilityPayload,
+} from '../types';
+
+type ResizeAxis = 'left' | 'right' | 'top' | 'bottom' | 'corner';
+
+interface RadarDataUpdatePayload {
+  rotateWithHeading: boolean;
+  zoom: number;
+  opacity: number;
+  showPlayerTrail: boolean;
+  trailWindowMinutes: number;
+  showElevationBadges: boolean;
+  mapWidth: number;
+  mapHeight: number;
+  packRevision: string;
+  floors: RadarFloorInfo[];
+  sewerEntries: RadarSceneEntry[];
+  markers: RadarMarkerBrief[];
+}
+
+interface RadarDisplaySettingsPayload {
+  rotateWithHeading: boolean;
+  zoom: number;
+  opacity: number;
+  showPlayerTrail: boolean;
+  trailWindowMinutes: number;
+  showElevationBadges: boolean;
+}
+
+interface ScreenMarkerHit {
+  marker: RadarMarkerBrief;
+  x: number;
+  y: number;
+  radius: number;
+}
+
+const RADAR_MIN_SIZE = 160;
+const RADAR_MAX_SIZE = 420;
+const RADAR_MIN_ZOOM = 0.6;
+const RADAR_MAX_ZOOM = 2.2;
+const MAX_DPR = 2.0;
+
+/**
+ * Lightweight standalone Floating Minimap window (pure 2D Canvas, zero Leaflet).
+ * Renders local map crop, rotating compass dial (real-time True North needle), uncollected markers
+ * with elevation & Clock deferred corner badges, fading player trail, and active tracking line.
+ */
+export class FloatingMinimap {
+  private host: HTMLElement;
+  private cardEl!: HTMLElement;
+  private canvas!: HTMLCanvasElement;
+  private ctx!: CanvasRenderingContext2D;
+  private badgeEl!: HTMLElement;
+  private compassEl!: HTMLElement;
+  private compassNeedleEl!: SVGGElement;
+  private compassNEl!: SVGTextElement;
+  private topBarEl!: HTMLElement;
+  private btnRotEl!: HTMLButtonElement;
+  private btnAlphaEl!: HTMLButtonElement;
+  private btnExpandEl!: HTMLButtonElement;
+  private hoverTipEl!: HTMLElement;
+  private statusStripEl!: HTMLElement;
+  private noticeEl!: HTMLElement;
+
+  private interactive = false;
+  private isDragging = false;
+  private isResizing = false;
+  private noticeTimer: number | null = null;
+  private zoomPersistTimer: number | null = null;
+  private geomRafPending = false;
+  private pendingGeom: {
+    x: number;
+    y: number;
+    width: number;
+    height: number;
+    persist: boolean;
+    resizing: boolean;
+  } | null = null;
+
+  private geom: RadarGeometry = {
+    x: 1660,
+    y: 88,
+    width: 220,
+    height: 220,
+    avoidedMinimap: false,
+  };
+
+  private rotateWithHeading = false;
+  private zoom = 1.0;
+  private opacity = 0.92;
+  private showPlayerTrail = true;
+  private trailWindowMinutes = 10;
+  private showElevationBadges = true;
+  private mapWidth = 6144;
+  private mapHeight = 4096;
+  private floors: RadarFloorInfo[] = [];
+  private sewerEntries: RadarSceneEntry[] = [];
+  private surfaceMarkers: RadarMarkerBrief[] = [];
+  private indoorMarkersByKey = new Map<string, RadarMarkerBrief[]>();
+  private lastPackRevision = '';
+  private suppressNextClick = false;
+
+  private playerPose: PlayerPosePayload | null = null;
+  private availability: TrackingAvailabilityPayload = { status: 'idle', episodeId: 0 };
+  private navigation: NavigationStatePayload | null = null;
+
+  private loadedMapImages = new Map<string, HTMLImageElement>();
+  private loadedIcons = new Map<string, HTMLImageElement>();
+  private medallionSprites = new Map<string, HTMLCanvasElement>();
+  private screenHits: ScreenMarkerHit[] = [];
+  private hoveredMarker: RadarMarkerBrief | null = null;
+  private rafId: number | null = null;
+  private iconBatchTimer: number | null = null;
+  private iconsPreloaded = false;
+  private radarVisible = false;
+  private smoothedHeadingDeg = 0;
+  private targetHeadingDeg = 0;
+  private hasHeadingInit = false;
+
+  constructor(container: HTMLElement) {
+    this.host = container;
+    document.documentElement.classList.add('radar-window-mode');
+    document.body.classList.add('radar-window-mode');
+    this.mountShell();
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden && this.radarVisible) {
+        this.scheduleDraw();
+      }
+    });
+    void this.init();
+  }
+
+  private mountShell(): void {
+    this.host.innerHTML = `
+      <div class="radar-root" id="radarRoot">
+        <div class="radar-card is-passthrough" id="radarCard">
+          <canvas class="radar-canvas" id="radarCanvas"></canvas>
+
+          <div class="radar-passthrough-badge" id="radarPassthroughBadge">等待定位</div>
+
+          <div class="radar-compass-dial" id="radarCompassDial" title="实时指北针（红尖始终指向正北）">
+            <svg width="32" height="32" viewBox="0 0 36 36" aria-hidden="true">
+              <circle cx="18" cy="18" r="16" fill="none" stroke="rgba(148,163,184,0.28)" stroke-width="1"/>
+              <g id="radarCompassNeedle" transform="rotate(0 18 18)">
+                <polygon points="18,10.5 20.6,18 15.4,18" fill="#ef4444"/>
+                <polygon points="18,25.5 20.6,18 15.4,18" fill="#64748b"/>
+                <circle cx="18" cy="18" r="2.1" fill="#f8fafc"/>
+              </g>
+              <text id="radarCompassN" x="18" y="5.4" text-anchor="middle" dominant-baseline="central" fill="#fef2f2" stroke="rgba(12,16,26,0.85)" stroke-width="2" paint-order="stroke" font-size="7.5" font-weight="800">N</text>
+            </svg>
+          </div>
+
+          <div class="radar-topbar" id="radarTopBar">
+            <span class="radar-topbar-title">悬浮小地图</span>
+            <div class="radar-topbar-btns">
+              <button type="button" class="radar-mini-btn" id="btnRadarRot" title="切换固定朝北 / 随视角旋转">朝北</button>
+              <button type="button" class="radar-mini-btn" id="btnRadarAlpha" title="切换透明度">92%</button>
+              <button type="button" class="radar-mini-btn is-accent" id="btnRadarExpand" title="展开大地图">展开</button>
+            </div>
+          </div>
+
+          <div class="radar-status-strip" id="radarStatusStrip" hidden></div>
+          <div class="radar-hover-tip" id="radarHoverTip" hidden></div>
+          <div class="radar-notice" id="radarNotice" hidden></div>
+
+          <div class="radar-resize-edge is-left" data-resize="left"></div>
+          <div class="radar-resize-edge is-right" data-resize="right"></div>
+          <div class="radar-resize-edge is-bottom" data-resize="bottom"></div>
+          <div class="radar-resize-grip" data-resize="corner" title="拖拽调节小地图大小">
+            <svg width="10" height="10" viewBox="0 0 10 10" stroke="currentColor" stroke-width="1.35" stroke-linecap="round">
+              <path d="M9 3L3 9M9 6.5L6.5 9"/>
+            </svg>
+          </div>
+        </div>
+      </div>
+    `;
+
+    this.cardEl = this.host.querySelector('#radarCard') as HTMLElement;
+    this.canvas = this.host.querySelector('#radarCanvas') as HTMLCanvasElement;
+    const ctx = this.canvas.getContext('2d');
+    if (!ctx) throw new Error('Failed to create 2D context for FloatingMinimap');
+    this.ctx = ctx;
+
+    this.badgeEl = this.host.querySelector('#radarPassthroughBadge') as HTMLElement;
+    this.compassEl = this.host.querySelector('#radarCompassDial') as HTMLElement;
+    this.compassNeedleEl = this.host.querySelector('#radarCompassNeedle') as unknown as SVGGElement;
+    this.compassNEl = this.host.querySelector('#radarCompassN') as unknown as SVGTextElement;
+    this.topBarEl = this.host.querySelector('#radarTopBar') as HTMLElement;
+    this.btnRotEl = this.host.querySelector('#btnRadarRot') as HTMLButtonElement;
+    this.btnAlphaEl = this.host.querySelector('#btnRadarAlpha') as HTMLButtonElement;
+    this.btnExpandEl = this.host.querySelector('#btnRadarExpand') as HTMLButtonElement;
+    this.hoverTipEl = this.host.querySelector('#radarHoverTip') as HTMLElement;
+    this.statusStripEl = this.host.querySelector('#radarStatusStrip') as HTMLElement;
+    this.noticeEl = this.host.querySelector('#radarNotice') as HTMLElement;
+
+    this.canvas.addEventListener('contextlost', (e) => {
+      e.preventDefault();
+      this.canvas.width = 0;
+      this.canvas.height = 0;
+    });
+    this.canvas.addEventListener('contextrestored', () => {
+      this.scheduleDraw();
+    });
+
+    window.addEventListener('resize', () => {
+      this.scheduleDraw();
+    });
+
+    this.bindInteractions();
+  }
+
+  private ensureIconsPreloaded(): void {
+    if (this.iconsPreloaded) return;
+    this.iconsPreloaded = true;
+    const urls = new Set<string>();
+    for (const spec of Object.values(ITEM_VISUALS)) {
+      urls.add(spec.iconUrl);
+    }
+    for (const url of urls) {
+      const img = new Image();
+      img.decoding = 'async';
+      img.onload = () => {
+        this.loadedIcons.set(url, img);
+        if (this.iconBatchTimer === null) {
+          this.iconBatchTimer = window.setTimeout(() => {
+            this.iconBatchTimer = null;
+            this.medallionSprites.clear();
+            this.scheduleDraw();
+          }, 24);
+        }
+      };
+      img.src = url;
+    }
+  }
+
+  private ensureMapImage(relPath: string): HTMLImageElement | null {
+    const url = packAssetUrl(relPath);
+    const existing = this.loadedMapImages.get(url);
+    if (existing) {
+      return existing.complete && existing.naturalWidth > 0 ? existing : null;
+    }
+    const img = new Image();
+    img.decoding = 'async';
+    img.onload = () => {
+      this.scheduleDraw();
+    };
+    img.src = url;
+    this.loadedMapImages.set(url, img);
+    return null;
+  }
+
+  private async init(): Promise<void> {
+    await listen<boolean>('radar-interactive-changed', (ev) => {
+      this.interactive = ev.payload;
+      if (!this.interactive) {
+        this.hoveredMarker = null;
+        this.hoverTipEl.hidden = true;
+      }
+      this.applyInteractiveUi();
+      this.scheduleDraw();
+    });
+
+    await listen<boolean>('radar-appear', () => {
+      this.radarVisible = true;
+      this.ensureIconsPreloaded();
+      this.scheduleDraw();
+    });
+
+    await listen<boolean>('radar-hidden', () => {
+      this.radarVisible = false;
+      this.hoveredMarker = null;
+      this.hoverTipEl.hidden = true;
+      if (this.rafId !== null) {
+        cancelAnimationFrame(this.rafId);
+        this.rafId = null;
+      }
+    });
+
+    await listen<ThemeChangedPayload>('theme-changed', (ev) => {
+      this.applyTheme(ev.payload.themeMode, ev.payload.accentPreset);
+      this.scheduleDraw();
+    });
+
+    await listen<RadarGeometry>('radar-geometry-reset', (ev) => {
+      this.geom = ev.payload;
+      this.scheduleDraw();
+    });
+
+    await listen<RadarDataUpdatePayload>('radar-data-updated', (ev) => {
+      this.applyDataUpdate(ev.payload);
+      this.scheduleDraw();
+    });
+
+    await listen<RadarDisplaySettingsPayload>('radar-settings-updated', (ev) => {
+      const s = ev.payload;
+      this.rotateWithHeading = s.rotateWithHeading;
+      this.zoom = clamp(s.zoom, RADAR_MIN_ZOOM, RADAR_MAX_ZOOM);
+      this.opacity = clamp(s.opacity, 0.45, 1.0);
+      this.showPlayerTrail = s.showPlayerTrail;
+      this.trailWindowMinutes = s.trailWindowMinutes;
+      this.showElevationBadges = s.showElevationBadges;
+      this.applyInteractiveUi();
+      this.scheduleDraw();
+    });
+
+    await listen<PlayerPosePayload>('player-pose-updated', (ev) => {
+      this.applyPoseUpdate(ev.payload);
+      this.scheduleDraw();
+    });
+
+    await listen<TrackingAvailabilityPayload>('tracking-availability-changed', (ev) => {
+      this.availability = ev.payload;
+      this.updateStatusStrip();
+      this.scheduleDraw();
+    });
+
+    await listen<NavigationStatePayload>('navigation-state-updated', (ev) => {
+      this.navigation = ev.payload;
+      this.scheduleDraw();
+    });
+
+    try {
+      const boot = await invoke<RadarBootstrapPayload>('get_radar_initial_state');
+      this.applyTheme(boot.themeMode, boot.accentPreset);
+      this.interactive = boot.interactive;
+      this.geom = boot.geometry;
+      this.applyDataUpdate({
+        rotateWithHeading: boot.rotateWithHeading,
+        zoom: boot.zoom,
+        opacity: boot.opacity,
+        showPlayerTrail: boot.showPlayerTrail,
+        trailWindowMinutes: boot.trailWindowMinutes,
+        showElevationBadges: boot.showElevationBadges,
+        mapWidth: boot.mapWidth,
+        mapHeight: boot.mapHeight,
+        packRevision: boot.packRevision,
+        floors: boot.floors,
+        sewerEntries: boot.sewerEntries,
+        markers: boot.markers,
+      });
+      this.availability = boot.trackingAvailability;
+      this.navigation = boot.navigationState;
+      this.applyPoseUpdate(boot.playerPose);
+      this.applyInteractiveUi();
+      this.updateStatusStrip();
+      this.scheduleDraw();
+    } catch {
+      // Wait for next backend push
+    }
+  }
+
+  private applyTheme(mode: ThemeMode, preset: AccentPreset): void {
+    document.documentElement.dataset.theme = mode;
+    document.documentElement.dataset.accent = preset;
+  }
+
+  private applyDataUpdate(data: RadarDataUpdatePayload): void {
+    if (data.packRevision && data.packRevision !== this.lastPackRevision) {
+      this.lastPackRevision = data.packRevision;
+      this.loadedMapImages.clear();
+      setPackAssetRevision(data.packRevision);
+    } else if (data.packRevision) {
+      setPackAssetRevision(data.packRevision);
+    }
+    this.rotateWithHeading = data.rotateWithHeading;
+    this.zoom = clamp(data.zoom, RADAR_MIN_ZOOM, RADAR_MAX_ZOOM);
+    this.opacity = clamp(data.opacity, 0.45, 1.0);
+    this.showPlayerTrail = data.showPlayerTrail;
+    this.trailWindowMinutes = data.trailWindowMinutes;
+    this.showElevationBadges = data.showElevationBadges;
+    this.mapWidth = data.mapWidth || 6144;
+    this.mapHeight = data.mapHeight || 4096;
+    this.floors = data.floors;
+    this.sewerEntries = data.sewerEntries;
+
+    // Partition markers once by layer so drawNow() only iterates markers on the active layer
+    const surface: RadarMarkerBrief[] = [];
+    const indoorMap = new Map<string, RadarMarkerBrief[]>();
+    for (const m of data.markers) {
+      if (m.sceneId === null) {
+        surface.push(m);
+      } else {
+        const key = `${m.sceneId}::${m.floorId ?? ''}`;
+        let list = indoorMap.get(key);
+        if (!list) {
+          list = [];
+          indoorMap.set(key, list);
+        }
+        list.push(m);
+      }
+    }
+    this.surfaceMarkers = surface;
+    this.indoorMarkersByKey = indoorMap;
+    this.applyInteractiveUi();
+  }
+
+  private applyPoseUpdate(next: PlayerPosePayload): void {
+    if (next.trailIncremental && this.playerPose) {
+      // Append incrementally in place and prune expired points without deep-cloning 7,200 points/tick
+      const segs = this.playerPose.segments;
+      for (const incSeg of next.segments) {
+        const last = segs[segs.length - 1];
+        if (
+          last &&
+          last.targetKind === incSeg.targetKind &&
+          last.sceneId === incSeg.sceneId &&
+          last.floorId === incSeg.floorId &&
+          !next.teleported
+        ) {
+          for (let i = 0; i < incSeg.points.length; i++) {
+            last.points.push(incSeg.points[i]);
+          }
+        } else {
+          segs.push({ ...incSeg, points: [...incSeg.points] });
+        }
+      }
+      const cutoff = Date.now() - Math.max(60_000, this.trailWindowMinutes * 60_000);
+      while (segs.length > 0) {
+        const firstPts = segs[0].points;
+        let drop = 0;
+        while (drop < firstPts.length && firstPts[drop].timestampMs < cutoff) drop++;
+        if (drop >= firstPts.length) {
+          segs.shift();
+        } else {
+          if (drop > 0) firstPts.splice(0, drop);
+          break;
+        }
+      }
+      this.playerPose = { ...next, segments: segs, trailIncremental: false };
+    } else {
+      this.playerPose = next;
+    }
+
+    if (next.matched) {
+      this.targetHeadingDeg = next.headingDeg;
+      if (!this.hasHeadingInit) {
+        this.smoothedHeadingDeg = next.headingDeg;
+        this.hasHeadingInit = true;
+      } else {
+        const delta = wrapSigned180(next.headingDeg - this.smoothedHeadingDeg);
+        this.smoothedHeadingDeg = wrapSigned180(this.smoothedHeadingDeg + 0.42 * delta);
+      }
+    }
+    this.updateBadgeText();
+    this.updateCompassDial();
+    this.updateStatusStrip();
+  }
+
+  private applyInteractiveUi(): void {
+    this.cardEl.classList.toggle('is-interactive', this.interactive);
+    this.cardEl.classList.toggle('is-passthrough', !this.interactive);
+    this.cardEl.style.opacity = String(this.opacity);
+    this.btnRotEl.textContent = this.rotateWithHeading ? '随视角' : '朝北';
+    this.btnAlphaEl.textContent = `${Math.round(this.opacity * 100)}%`;
+    this.compassEl.classList.toggle('is-shifted', this.interactive);
+    this.updateBadgeText();
+    this.updateCompassDial();
+  }
+
+  private updateBadgeText(): void {
+    const modeLabel = this.rotateWithHeading ? '随视角' : '朝北';
+    if (!this.playerPose?.matched) {
+      this.badgeEl.textContent = `小地图 · ${modeLabel}`;
+      return;
+    }
+    if (this.playerPose.targetKind === 'indoor' && this.playerPose.sceneId && this.playerPose.floorId) {
+      const fl = this.floors.find(
+        (f) => f.sceneId === this.playerPose?.sceneId && f.floorId === this.playerPose?.floorId,
+      );
+      if (fl) {
+        const shortScene = fl.sceneName.replace(/·下水道$/, '');
+        this.badgeEl.textContent = `${shortScene} ${fl.floorLabel} · ${modeLabel}`;
+        return;
+      }
+    }
+    this.badgeEl.textContent = `地表 · ${modeLabel}`;
+  }
+
+  private updateCompassDial(): void {
+    const northAngleDeg = this.rotateWithHeading ? -this.smoothedHeadingDeg : 0;
+    this.compassNeedleEl.setAttribute('transform', `rotate(${northAngleDeg.toFixed(1)} 18 18)`);
+    const nRad = ((northAngleDeg - 90) * Math.PI) / 180;
+    const nx = 18 + Math.cos(nRad) * 12.6;
+    const ny = 18 + Math.sin(nRad) * 12.6;
+    this.compassNEl.setAttribute('x', nx.toFixed(1));
+    this.compassNEl.setAttribute('y', ny.toFixed(1));
+  }
+
+  private getMedallionSprite(
+    itemId: string,
+    radius: number,
+    ringColor: string,
+    iconUrl: string,
+    isHovered: boolean,
+  ): HTMLCanvasElement {
+    const iconImg = this.loadedIcons.get(iconUrl);
+    const hasIcon = Boolean(iconImg && iconImg.complete && iconImg.naturalWidth > 0);
+    const key = `${itemId}:${radius}:${isHovered ? 1 : 0}:${hasIcon ? 1 : 0}`;
+    const cached = this.medallionSprites.get(key);
+    if (cached) return cached;
+
+    const pad = 3;
+    const logicalSize = Math.ceil((radius + pad) * 2);
+    const scale = 2;
+    const off = document.createElement('canvas');
+    off.width = logicalSize * scale;
+    off.height = logicalSize * scale;
+    const octx = off.getContext('2d');
+    if (octx) {
+      octx.scale(scale, scale);
+      const mid = logicalSize / 2;
+      octx.beginPath();
+      octx.arc(mid, mid, radius, 0, Math.PI * 2);
+      octx.fillStyle = '#151b28';
+      octx.fill();
+      octx.lineWidth = isHovered ? 2.4 : 1.9;
+      octx.strokeStyle = ringColor;
+      octx.stroke();
+
+      if (hasIcon && iconImg) {
+        octx.save();
+        octx.beginPath();
+        octx.arc(mid, mid, radius - 1.8, 0, Math.PI * 2);
+        octx.clip();
+        const sz = (radius - 1.5) * 2;
+        octx.drawImage(iconImg, mid - sz / 2, mid - sz / 2, sz, sz);
+        octx.restore();
+      }
+    }
+    this.medallionSprites.set(key, off);
+    return off;
+  }
+
+  private updateStatusStrip(): void {
+    if (this.availability.status === 'unavailable') {
+      this.statusStripEl.textContent = '非跑图画面 · 暂停定位';
+      this.statusStripEl.hidden = false;
+    } else if (this.availability.status === 'in_room') {
+      this.statusStripEl.textContent = '普通室内 · 保持上次位置';
+      this.statusStripEl.hidden = false;
+    } else if (!this.playerPose?.matched) {
+      this.statusStripEl.textContent = '等待游戏内定位...';
+      this.statusStripEl.hidden = false;
+    } else {
+      this.statusStripEl.hidden = true;
+    }
+  }
+
+  private showInlineNotice(msg: string): void {
+    if (this.noticeTimer !== null) {
+      window.clearTimeout(this.noticeTimer);
+    }
+    this.noticeEl.textContent = msg;
+    this.noticeEl.hidden = false;
+    this.noticeTimer = window.setTimeout(() => {
+      this.noticeEl.hidden = true;
+      this.noticeTimer = null;
+    }, 2200);
+  }
+
+  private scheduleDraw(): void {
+    if (!this.radarVisible || document.hidden) return;
+    if (this.rafId !== null) return;
+    this.rafId = requestAnimationFrame(() => {
+      this.rafId = null;
+      if (!this.radarVisible || document.hidden) return;
+      this.drawNow();
+    });
+  }
+
+  private drawNow(): void {
+    // Settle heading smoothing cleanly when rotating with player heading
+    let needsHeadingSettle = false;
+    if (this.rotateWithHeading && this.hasHeadingInit && this.playerPose?.matched) {
+      const rem = wrapSigned180(this.targetHeadingDeg - this.smoothedHeadingDeg);
+      if (Math.abs(rem) > 0.45) {
+        this.smoothedHeadingDeg = wrapSigned180(this.smoothedHeadingDeg + 0.28 * rem);
+        this.updateCompassDial();
+        needsHeadingSettle = true;
+      } else if (Math.abs(rem) > 0.01) {
+        this.smoothedHeadingDeg = this.targetHeadingDeg;
+        this.updateCompassDial();
+      }
+    }
+    const rect = this.cardEl.getBoundingClientRect();
+    const cssW = Math.max(120, Math.round(rect.width));
+    const cssH = Math.max(120, Math.round(rect.height));
+    const dpr = Math.min(MAX_DPR, window.devicePixelRatio || 1);
+    const targetW = Math.round(cssW * dpr);
+    const targetH = Math.round(cssH * dpr);
+    if (this.canvas.width !== targetW || this.canvas.height !== targetH) {
+      this.canvas.width = targetW;
+      this.canvas.height = targetH;
+    }
+
+    const ctx = this.ctx;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    const isLight = document.documentElement.dataset.theme === 'light';
+    ctx.clearRect(0, 0, cssW, cssH);
+    ctx.fillStyle = isLight ? '#d8e2ee' : '#10151f';
+    ctx.fillRect(0, 0, cssW, cssH);
+
+    const cx = cssW / 2;
+    const cy = cssH / 2;
+
+    const pose = this.playerPose;
+    const isIndoor = pose?.matched && pose.targetKind === 'indoor' && pose.sceneId && pose.floorId;
+    const activeFloor = isIndoor
+      ? this.floors.find((f) => f.sceneId === pose.sceneId && f.floorId === pose.floorId)
+      : undefined;
+
+    const layerW = activeFloor ? activeFloor.w : this.mapWidth;
+    const layerH = activeFloor ? activeFloor.h : this.mapHeight;
+    const mapImgPath = activeFloor ? activeFloor.img : 'assets/map.webp';
+    const mapImg = this.ensureMapImage(mapImgPath);
+
+    // Player pixel coordinates in image top-left space (x = lng, y = layerH - lat)
+    const playerLat = pose?.matched && pose.latLng ? pose.latLng[0] : layerH * 0.5;
+    const playerLng = pose?.matched && pose.latLng ? pose.latLng[1] : layerW * 0.5;
+    const playerImgX = playerLng;
+    const playerImgY = layerH - playerLat;
+
+    // Base scale calibrated so ~1.8 minimap radii fit comfortably across radar at zoom=1.0
+    const basePxScale = (Math.min(cssW, cssH) / (activeFloor ? 210 : 390)) * this.zoom;
+    const mapRotRad = this.rotateWithHeading ? (-this.smoothedHeadingDeg * Math.PI) / 180 : 0;
+
+    // 1. Draw rotated & scaled offline map crop
+    ctx.save();
+    ctx.translate(cx, cy);
+    ctx.rotate(mapRotRad);
+    ctx.scale(basePxScale, basePxScale);
+    ctx.translate(-playerImgX, -playerImgY);
+
+    if (mapImg) {
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = 'high';
+      // Source-rect crop to visible world region (accounts for rotation diagonal)
+      // Avoids sampling/compositing the entire 6144x4096 (25MP) texture on every frame!
+      const halfDiagWorld = Math.hypot(cssW, cssH) * 0.5 / basePxScale + 8;
+      const sx = Math.max(0, Math.floor(playerImgX - halfDiagWorld));
+      const sy = Math.max(0, Math.floor(playerImgY - halfDiagWorld));
+      const ex = Math.min(layerW, Math.ceil(playerImgX + halfDiagWorld));
+      const ey = Math.min(layerH, Math.ceil(playerImgY + halfDiagWorld));
+      const sw = ex - sx;
+      const sh = ey - sy;
+      if (sw > 0 && sh > 0) {
+        const imgScaleX = mapImg.naturalWidth / layerW;
+        const imgScaleY = mapImg.naturalHeight / layerH;
+        ctx.drawImage(
+          mapImg,
+          sx * imgScaleX,
+          sy * imgScaleY,
+          sw * imgScaleX,
+          sh * imgScaleY,
+          sx,
+          sy,
+          sw,
+          sh,
+        );
+        // Subtle matte contrast veil only over visible crop
+        ctx.fillStyle = isLight ? 'rgba(241, 245, 249, 0.14)' : 'rgba(10, 14, 22, 0.22)';
+        ctx.fillRect(sx, sy, sw, sh);
+      }
+    } else {
+      ctx.strokeStyle = 'rgba(148, 163, 184, 0.14)';
+      ctx.lineWidth = 1 / basePxScale;
+      const step = 120;
+      const x0 = Math.floor((playerImgX - 500) / step) * step;
+      const y0 = Math.floor((playerImgY - 500) / step) * step;
+      for (let gx = x0; gx <= playerImgX + 500; gx += step) {
+        ctx.beginPath();
+        ctx.moveTo(gx, playerImgY - 500);
+        ctx.lineTo(gx, playerImgY + 500);
+        ctx.stroke();
+      }
+      for (let gy = y0; gy <= playerImgY + 500; gy += step) {
+        ctx.beginPath();
+        ctx.moveTo(playerImgX - 500, gy);
+        ctx.lineTo(playerImgX + 500, gy);
+        ctx.stroke();
+      }
+    }
+
+    // 2. Draw player fading trail in active layer (batched into 8 alpha bands: <=8 strokes/frame!)
+    if (this.showPlayerTrail && pose?.matched && pose.segments.length > 0) {
+      const nowMs = Date.now();
+      const windowMs = Math.max(60_000, this.trailWindowMinutes * 60_000);
+      const activeKind = activeFloor ? 'indoor' : 'surface';
+      const BANDS = 8;
+      const bandBuckets: Array<Array<[number, number, number, number]>> = Array.from(
+        { length: BANDS },
+        () => [],
+      );
+      const halfDiagWorld = Math.hypot(cssW, cssH) * 0.5 / basePxScale + 24;
+      const minX = playerImgX - halfDiagWorld;
+      const maxX = playerImgX + halfDiagWorld;
+      const minY = playerImgY - halfDiagWorld;
+      const maxY = playerImgY + halfDiagWorld;
+
+      for (const seg of pose.segments) {
+        if (seg.targetKind !== activeKind) continue;
+        if (activeFloor && (seg.sceneId !== activeFloor.sceneId || seg.floorId !== activeFloor.floorId)) {
+          continue;
+        }
+        if (seg.points.length < 2) continue;
+        for (let i = 1; i < seg.points.length; i++) {
+          const p0 = seg.points[i - 1];
+          const p1 = seg.points[i];
+          const age = Math.max(0, nowMs - p1.timestampMs);
+          if (age > windowMs) continue;
+          const x0 = p0.lng;
+          const y0 = layerH - p0.lat;
+          const x1 = p1.lng;
+          const y1 = layerH - p1.lat;
+          if (
+            (x0 < minX && x1 < minX) ||
+            (x0 > maxX && x1 > maxX) ||
+            (y0 < minY && y1 < minY) ||
+            (y0 > maxY && y1 > maxY)
+          ) {
+            continue;
+          }
+          const frac = 1 - age / windowMs;
+          const bandIdx = Math.min(BANDS - 1, Math.max(0, Math.floor(frac * BANDS)));
+          bandBuckets[bandIdx].push([x0, y0, x1, y1]);
+        }
+      }
+
+      ctx.lineWidth = Math.max(2.2 / basePxScale, 1.5);
+      ctx.lineCap = 'round';
+      for (let b = 0; b < BANDS; b++) {
+        const lines = bandBuckets[b];
+        if (lines.length === 0) continue;
+        const alpha = Math.max(0.12, (b + 0.5) / BANDS) * 0.85;
+        ctx.strokeStyle = `rgba(56, 189, 248, ${alpha.toFixed(2)})`;
+        ctx.beginPath();
+        for (let i = 0; i < lines.length; i++) {
+          const [x0, y0, x1, y1] = lines[i];
+          ctx.moveTo(x0, y0);
+          ctx.lineTo(x1, y1);
+        }
+        ctx.stroke();
+      }
+    }
+
+    // 3. Draw active tracking dashed line in world coordinates (when same effective layer)
+    const nav = this.navigation;
+    const navOnCurrentLayer =
+      Boolean(nav?.active && nav.effectiveLatLng) &&
+      ((activeFloor && nav?.effectiveKind === 'indoor' && nav.sceneId === activeFloor.sceneId && nav.floorId === activeFloor.floorId) ||
+        (!activeFloor && nav?.effectiveKind === 'surface'));
+
+    if (navOnCurrentLayer && nav?.effectiveLatLng && pose?.matched) {
+      const tx = nav.effectiveLatLng[1];
+      const ty = layerH - nav.effectiveLatLng[0];
+      ctx.save();
+      ctx.strokeStyle = nav.stage === 'to_sewer_entry' ? '#2dd4bf' : '#60a5fa';
+      ctx.lineWidth = 2.0 / basePxScale;
+      ctx.setLineDash([6 / basePxScale, 5 / basePxScale]);
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(playerImgX, playerImgY);
+      ctx.lineTo(tx, ty);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    ctx.restore();
+
+    // Helper: transform map lat/lng to radar CSS screen coordinates
+    const cos = Math.cos(mapRotRad);
+    const sin = Math.sin(mapRotRad);
+    const worldToScreen = (lat: number, lng: number): [number, number] => {
+      const dx = (lng - playerImgX) * basePxScale;
+      const dy = (layerH - lat - playerImgY) * basePxScale;
+      return [cx + dx * cos - dy * sin, cy + dx * sin + dy * cos];
+    };
+
+    // 4. Orbiting perimeter North 'N' indicator when rotating with heading
+    if (this.rotateWithHeading) {
+      const northRad = mapRotRad - Math.PI / 2;
+      const dx = Math.cos(northRad);
+      const dy = Math.sin(northRad);
+      const halfW = cssW / 2 - 11;
+      const halfH = cssH / 2 - 11;
+      const tx = Math.abs(dx) > 1e-4 ? halfW / Math.abs(dx) : 1e9;
+      const ty = Math.abs(dy) > 1e-4 ? halfH / Math.abs(dy) : 1e9;
+      const t = Math.min(tx, ty);
+      const ex = cx + dx * t;
+      const ey = cy + dy * t;
+      ctx.save();
+      ctx.beginPath();
+      ctx.arc(ex, ey, 8, 0, Math.PI * 2);
+      ctx.fillStyle = 'rgba(239, 68, 68, 0.90)';
+      ctx.fill();
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 1.4;
+      ctx.stroke();
+      ctx.fillStyle = '#ffffff';
+      ctx.font = 'bold 9.5px sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText('N', ex, ey + 0.5);
+      ctx.restore();
+    }
+
+    // 4.5. Render surface sewer entrance markers so underground access points stay visible on the minimap
+    if (!activeFloor && this.sewerEntries.length > 0) {
+      for (const entry of this.sewerEntries) {
+        const [ex, ey] = worldToScreen(entry.lat, entry.lng);
+        if (ex < -14 || ex > cssW + 14 || ey < -14 || ey > cssH + 14) continue;
+        ctx.beginPath();
+        ctx.arc(ex, ey, 6, 0, Math.PI * 2);
+        ctx.fillStyle = 'rgba(19, 28, 38, 0.88)';
+        ctx.fill();
+        ctx.lineWidth = 1.6;
+        ctx.strokeStyle = '#2dd4bf';
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.moveTo(ex, ey + 2.8);
+        ctx.lineTo(ex - 2.6, ey - 1.5);
+        ctx.lineTo(ex + 2.6, ey - 1.5);
+        ctx.closePath();
+        ctx.fillStyle = '#ccfbf1';
+        ctx.fill();
+      }
+    }
+
+    // 5. Render visible uncollected markers upright & collect screen hits
+    this.screenHits = [];
+    const cullPad = 16;
+    const pinnedId = nav?.active ? nav.markerId : null;
+    const layerMarkers = activeFloor
+      ? (this.indoorMarkersByKey.get(`${activeFloor.sceneId}::${activeFloor.floorId}`) ?? [])
+      : this.surfaceMarkers;
+    const halfDiagCullWorld = (Math.hypot(cssW, cssH) * 0.5 + cullPad) / basePxScale;
+
+    for (let i = 0; i < layerMarkers.length; i++) {
+      const m = layerMarkers[i];
+      if (
+        Math.abs(m.lng - playerImgX) > halfDiagCullWorld ||
+        Math.abs(layerH - m.lat - playerImgY) > halfDiagCullWorld
+      ) {
+        continue;
+      }
+
+      const [sx, sy] = worldToScreen(m.lat, m.lng);
+      if (sx < -cullPad || sx > cssW + cullPad || sy < -cullPad || sy > cssH + cullPad) {
+        continue;
+      }
+
+      const isPinned = m.id === pinnedId;
+      const isHovered = this.hoveredMarker?.id === m.id;
+      const r = isPinned || isHovered ? 11.5 : 9.5;
+      const spec = getVisualSpec(m.itemId);
+
+      if (isPinned) {
+        ctx.beginPath();
+        ctx.arc(sx, sy, r + 4.5, 0, Math.PI * 2);
+        ctx.strokeStyle = 'rgba(96, 165, 250, 0.9)';
+        ctx.lineWidth = 2.2;
+        ctx.stroke();
+      }
+
+      // Pre-baked offscreen circular medallion sprite (zero per-marker clip/save/restore!)
+      const sprite = this.getMedallionSprite(m.itemId, r, spec.ringColor, spec.iconUrl, isHovered);
+      const drawSize = sprite.width / 2;
+      ctx.drawImage(sprite, sx - drawSize / 2, sy - drawSize / 2, drawSize, drawSize);
+
+      // Elevation mini corner pill (top-right, when non-ground)
+      if (this.showElevationBadges && m.elevationLevel !== 'ground') {
+        const badgeChar =
+          m.elevationLevel === 'air'
+            ? '空'
+            : m.elevationLevel === 'high'
+              ? '高'
+              : m.elevationLevel === 'indoor'
+                ? '室'
+                : m.elevationLevel === 'low'
+                  ? '低'
+                  : '?';
+        const badgeBg =
+          m.elevationLevel === 'air'
+            ? '#f472b6'
+            : m.elevationLevel === 'high'
+              ? '#f59e0b'
+              : m.elevationLevel === 'indoor'
+                ? '#3b82f6'
+                : m.elevationLevel === 'low'
+                  ? '#2dd4bf'
+                  : '#fb923c';
+        ctx.fillStyle = badgeBg;
+        ctx.beginPath();
+        ctx.roundRect(sx + 3, sy - r - 3, 12, 11, 3);
+        ctx.fill();
+        ctx.fillStyle = '#0e1015';
+        ctx.font = 'bold 8px sans-serif';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(badgeChar, sx + 9, sy - r + 2.6);
+      }
+
+      // Deferred CLOCK badge (top-left, unmistakably "稍后再拿", never star)
+      if (m.isDeferred) {
+        const bx = sx - r + 1.5;
+        const by = sy - r + 1.5;
+        ctx.beginPath();
+        ctx.arc(bx, by, 5.5, 0, Math.PI * 2);
+        ctx.fillStyle = '#f59e0b';
+        ctx.fill();
+        ctx.strokeStyle = '#0e1015';
+        ctx.lineWidth = 1.3;
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.moveTo(bx, by - 2.8);
+        ctx.lineTo(bx, by);
+        ctx.lineTo(bx + 2.2, by + 1.2);
+        ctx.strokeStyle = '#0e1015';
+        ctx.lineWidth = 1.4;
+        ctx.lineCap = 'round';
+        ctx.lineJoin = 'round';
+        ctx.stroke();
+      }
+
+      this.screenHits.push({ marker: m, x: sx, y: sy, radius: r + 3 });
+    }
+
+    // 6. Highlight sewer entry target OR off-screen edge chevron for active tracking target
+    if (navOnCurrentLayer && nav?.effectiveLatLng) {
+      const [tx, ty] = worldToScreen(nav.effectiveLatLng[0], nav.effectiveLatLng[1]);
+      const edgePad = 14;
+      const offScreen =
+        tx < edgePad || tx > cssW - edgePad || ty < edgePad || ty > cssH - edgePad;
+      const navColor = nav.stage === 'to_sewer_entry' ? '#2dd4bf' : '#60a5fa';
+
+      if (offScreen) {
+        const ang = Math.atan2(ty - cy, tx - cx);
+        const dx = Math.cos(ang);
+        const dy = Math.sin(ang);
+        const hw = cssW / 2 - edgePad;
+        const hh = cssH / 2 - edgePad;
+        const stepX = Math.abs(dx) > 1e-4 ? hw / Math.abs(dx) : 1e9;
+        const stepY = Math.abs(dy) > 1e-4 ? hh / Math.abs(dy) : 1e9;
+        const t = Math.min(stepX, stepY);
+        const ex = cx + dx * t;
+        const ey = cy + dy * t;
+        ctx.save();
+        ctx.translate(ex, ey);
+        ctx.rotate(ang + Math.PI / 2);
+        ctx.fillStyle = navColor;
+        ctx.strokeStyle = '#0e1015';
+        ctx.lineWidth = 1.6;
+        ctx.beginPath();
+        ctx.moveTo(0, -8);
+        ctx.lineTo(6.5, 6);
+        ctx.lineTo(0, 2.8);
+        ctx.lineTo(-6.5, 6);
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+        ctx.restore();
+      } else if (nav.stage === 'to_sewer_entry') {
+        // Highlight target sewer entrance circle
+        ctx.beginPath();
+        ctx.arc(tx, ty, 11, 0, Math.PI * 2);
+        ctx.fillStyle = 'rgba(19, 28, 38, 0.9)';
+        ctx.fill();
+        ctx.strokeStyle = '#2dd4bf';
+        ctx.lineWidth = 2.4;
+        ctx.stroke();
+        ctx.fillStyle = '#ccfbf1';
+        ctx.font = 'bold 9.5px sans-serif';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText('入', tx, ty + 0.5);
+      }
+    }
+
+    // 7. Player heading cone & chevron at center
+    if (pose?.matched) {
+      const coneRad = this.rotateWithHeading ? 0 : (this.smoothedHeadingDeg * Math.PI) / 180;
+      ctx.save();
+      ctx.translate(cx, cy);
+      ctx.rotate(coneRad);
+
+      const coneR = Math.min(cssW, cssH) * 0.24;
+      const grad = ctx.createRadialGradient(0, 0, 3, 0, 0, coneR);
+      grad.addColorStop(0, 'rgba(56, 189, 248, 0.36)');
+      grad.addColorStop(1, 'rgba(56, 189, 248, 0)');
+      ctx.fillStyle = grad;
+      ctx.beginPath();
+      ctx.moveTo(0, 0);
+      ctx.arc(0, 0, coneR, -Math.PI / 2 - 0.52, -Math.PI / 2 + 0.52);
+      ctx.closePath();
+      ctx.fill();
+
+      ctx.fillStyle = '#38bdf8';
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(0, -8);
+      ctx.lineTo(6, 6);
+      ctx.lineTo(0, 3);
+      ctx.lineTo(-6, 6);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+      ctx.restore();
+    }
+    if (needsHeadingSettle) {
+      this.scheduleDraw();
+    }
+  }
+
+  private hitTestMarker(clientX: number, clientY: number): RadarMarkerBrief | null {
+    const rect = this.canvas.getBoundingClientRect();
+    const x = clientX - rect.left;
+    const y = clientY - rect.top;
+    let best: RadarMarkerBrief | null = null;
+    let bestDist = Infinity;
+    for (let i = this.screenHits.length - 1; i >= 0; i--) {
+      const h = this.screenHits[i];
+      const d = Math.hypot(x - h.x, y - h.y);
+      if (d <= h.radius && d < bestDist) {
+        best = h.marker;
+        bestDist = d;
+      }
+    }
+    return best;
+  }
+
+  private renderHoverTip(): void {
+    const m = this.hoveredMarker;
+    if (!m || !this.interactive) {
+      this.hoverTipEl.hidden = true;
+      return;
+    }
+    const pwdPart = m.passwords.length > 0 ? ` · ${m.passwords[0]}` : '';
+    const elevPart = m.elevationLevel !== 'ground' ? m.elevationShortLabel : '';
+    this.hoverTipEl.hidden = false;
+    this.hoverTipEl.innerHTML = `
+      <div class="radar-tip-row">
+        <span class="radar-tip-name">${escapeHtml(m.name)}${escapeHtml(pwdPart)}</span>
+        ${elevPart ? `<span class="radar-tip-elev is-${escapeHtml(m.elevationLevel)}">${escapeHtml(elevPart)}</span>` : ''}
+      </div>
+      <div class="radar-tip-hint">左键追踪 · 右键收集 · Shift+右稍后再拿</div>
+    `;
+  }
+
+  private scheduleGeometrySync(payload: {
+    x: number;
+    y: number;
+    width: number;
+    height: number;
+    persist: boolean;
+    resizing: boolean;
+  }): void {
+    this.pendingGeom = payload;
+    if (payload.persist) {
+      this.flushGeometrySync();
+      return;
+    }
+    if (this.geomRafPending) return;
+    this.geomRafPending = true;
+    requestAnimationFrame(() => {
+      this.geomRafPending = false;
+      this.flushGeometrySync();
+    });
+  }
+
+  private flushGeometrySync(): void {
+    const req = this.pendingGeom;
+    if (!req) return;
+    this.pendingGeom = null;
+    void invoke<RadarGeometry>('radar_set_geometry', {
+      x: Math.round(req.x),
+      y: Math.round(req.y),
+      width: Math.round(req.width),
+      height: Math.round(req.height),
+      persist: req.persist,
+      resizing: req.resizing,
+    })
+      .then((res) => {
+        if (!this.isDragging && !this.isResizing) {
+          this.geom = res;
+        }
+        if (req.persist && res.avoidedMinimap) {
+          this.showInlineNotice('已自动避让左上角小地图');
+        }
+      })
+      .catch(() => {});
+  }
+
+  private bindInteractions(): void {
+    this.btnRotEl.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.rotateWithHeading = !this.rotateWithHeading;
+      this.applyInteractiveUi();
+      this.scheduleDraw();
+      void invoke('update_config', { patch: { radarRotateWithHeading: this.rotateWithHeading } });
+    });
+
+    this.btnAlphaEl.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.opacity = this.opacity > 0.85 ? 0.72 : this.opacity > 0.62 ? 0.54 : 0.92;
+      this.applyInteractiveUi();
+      void invoke('update_config', { patch: { radarOpacity: this.opacity } });
+    });
+
+    this.btnExpandEl.addEventListener('click', (e) => {
+      e.stopPropagation();
+      void invoke('set_mini_pill_mode', { collapsed: false, syncOnExpand: true });
+    });
+
+    // Wheel zoom
+    this.canvas.addEventListener(
+      'wheel',
+      (e) => {
+        if (!this.interactive) return;
+        e.preventDefault();
+        const factor = e.deltaY < 0 ? 1.12 : 1 / 1.12;
+        this.zoom = clamp(Math.round(this.zoom * factor * 100) / 100, RADAR_MIN_ZOOM, RADAR_MAX_ZOOM);
+        this.scheduleDraw();
+        if (this.zoomPersistTimer !== null) {
+          window.clearTimeout(this.zoomPersistTimer);
+        }
+        this.zoomPersistTimer = window.setTimeout(() => {
+          this.zoomPersistTimer = null;
+          void invoke('update_config', { patch: { radarZoom: this.zoom } });
+        }, 280);
+      },
+      { passive: false },
+    );
+
+    // Hover tooltip on markers
+    this.canvas.addEventListener('mousemove', (e) => {
+      if (!this.interactive || this.isDragging || this.isResizing) return;
+      const hit = this.hitTestMarker(e.clientX, e.clientY);
+      if (hit?.id !== this.hoveredMarker?.id) {
+        this.hoveredMarker = hit;
+        this.canvas.style.cursor = hit ? 'pointer' : 'grab';
+        this.renderHoverTip();
+        this.scheduleDraw();
+      }
+    });
+
+    this.canvas.addEventListener('mouseleave', () => {
+      if (this.hoveredMarker) {
+        this.hoveredMarker = null;
+        this.renderHoverTip();
+        this.scheduleDraw();
+      }
+    });
+
+    // Left-click: pin marker for tracking (or open detail in main if already tracked)
+    this.canvas.addEventListener('click', (e) => {
+      if (this.suppressNextClick) {
+        this.suppressNextClick = false;
+        return;
+      }
+      if (!this.interactive || this.isDragging) return;
+      const hit = this.hitTestMarker(e.clientX, e.clientY);
+      if (!hit) return;
+      if (this.navigation?.active && this.navigation.markerId === hit.id) {
+        void invoke('hud_open_marker_in_main', { markerId: hit.id });
+      } else {
+        void invoke('pin_navigation_target', { markerId: hit.id }).then(() => {
+          this.showInlineNotice(`正在追踪收集：${hit.name}`);
+        });
+      }
+    });
+
+    // Drag empty canvas area to reposition window (with 4px threshold so marker clicks stay crisp)
+    this.canvas.addEventListener('pointerdown', (e) => {
+      if (!this.interactive || e.button !== 0) return;
+      const hit = this.hitTestMarker(e.clientX, e.clientY);
+      if (hit) return;
+      const startX = e.screenX;
+      const startY = e.screenY;
+      const origX = this.geom.x;
+      const origY = this.geom.y;
+      let moved = false;
+      this.canvas.setPointerCapture(e.pointerId);
+      const onMove = (ev: PointerEvent) => {
+        const dx = ev.screenX - startX;
+        const dy = ev.screenY - startY;
+        if (!moved && Math.hypot(dx, dy) < 4) return;
+        if (!moved) {
+          moved = true;
+          this.isDragging = true;
+          this.canvas.style.cursor = 'grabbing';
+        }
+        const nx = origX + dx;
+        const ny = origY + dy;
+        this.geom = { ...this.geom, x: nx, y: ny };
+        this.scheduleGeometrySync({
+          x: nx,
+          y: ny,
+          width: this.geom.width,
+          height: this.geom.height,
+          persist: false,
+          resizing: false,
+        });
+      };
+      const onUp = (ev: PointerEvent) => {
+        this.canvas.removeEventListener('pointermove', onMove);
+        this.canvas.removeEventListener('pointerup', onUp);
+        this.canvas.removeEventListener('pointercancel', onUp);
+        try {
+          this.canvas.releasePointerCapture(ev.pointerId);
+        } catch {}
+        if (moved) {
+          this.isDragging = false;
+          this.suppressNextClick = true;
+          this.canvas.style.cursor = 'grab';
+          const nx = origX + (ev.screenX - startX);
+          const ny = origY + (ev.screenY - startY);
+          this.geom = { ...this.geom, x: nx, y: ny };
+          this.scheduleGeometrySync({
+            x: nx,
+            y: ny,
+            width: this.geom.width,
+            height: this.geom.height,
+            persist: true,
+            resizing: false,
+          });
+        }
+      };
+      this.canvas.addEventListener('pointermove', onMove);
+      this.canvas.addEventListener('pointerup', onUp);
+      this.canvas.addEventListener('pointercancel', onUp);
+    });
+
+    // Right-click (including while holding Alt in-game): quick-mark collected; Shift+Right-click: toggle 稍后再拿
+    this.canvas.addEventListener('contextmenu', (e) => {
+      e.preventDefault();
+      if (!this.interactive) return;
+      const hit = this.hitTestMarker(e.clientX, e.clientY);
+      if (!hit) return;
+      if (e.shiftKey) {
+        const nextDef = !hit.isDeferred;
+        void invoke('set_marker_deferred', {
+          id: hit.id,
+          deferred: nextDef,
+          reason: null,
+        }).then(() => {
+          this.showInlineNotice(nextDef ? '已标记「稍后再拿」' : '已取消「稍后再拿」');
+        });
+      } else {
+        void invoke('hud_quick_mark_marker', { markerId: hit.id }).then(() => {
+          this.showInlineNotice(`已收集：${hit.name}`);
+        });
+      }
+    });
+
+    // Drag topbar to reposition window
+    const startDragMove = (anchor: HTMLElement, e: PointerEvent) => {
+      if (!this.interactive || e.button !== 0) return;
+      e.preventDefault();
+      this.isDragging = true;
+      anchor.setPointerCapture(e.pointerId);
+      const startScreenX = e.screenX;
+      const startScreenY = e.screenY;
+      const startX = this.geom.x;
+      const startY = this.geom.y;
+
+      const onMove = (me: PointerEvent) => {
+        if (!this.isDragging) return;
+        const nx = Math.round(startX + (me.screenX - startScreenX));
+        const ny = Math.round(startY + (me.screenY - startScreenY));
+        this.geom.x = nx;
+        this.geom.y = ny;
+        this.scheduleGeometrySync({
+          x: nx,
+          y: ny,
+          width: this.geom.width,
+          height: this.geom.height,
+          persist: false,
+          resizing: true,
+        });
+      };
+
+      const finish = () => {
+        if (!this.isDragging) return;
+        this.isDragging = false;
+        anchor.removeEventListener('pointermove', onMove);
+        anchor.removeEventListener('pointerup', finish);
+        anchor.removeEventListener('pointercancel', finish);
+        try {
+          if (anchor.hasPointerCapture(e.pointerId)) {
+            anchor.releasePointerCapture(e.pointerId);
+          }
+        } catch {
+          // ignore
+        }
+        this.scheduleGeometrySync({
+          x: this.geom.x,
+          y: this.geom.y,
+          width: this.geom.width,
+          height: this.geom.height,
+          persist: true,
+          resizing: false,
+        });
+      };
+
+      anchor.addEventListener('pointermove', onMove);
+      anchor.addEventListener('pointerup', finish);
+      anchor.addEventListener('pointercancel', finish);
+    };
+
+    this.topBarEl.addEventListener('pointerdown', (e) => {
+      if ((e.target as HTMLElement | null)?.closest('button')) return;
+      startDragMove(this.topBarEl, e);
+    });
+
+    // Resize edges & corner grip
+    this.cardEl.querySelectorAll<HTMLElement>('[data-resize]').forEach((handle) => {
+      const axis = handle.dataset.resize as ResizeAxis;
+      handle.addEventListener('pointerdown', (e) => {
+        if (!this.interactive || e.button !== 0) return;
+        e.preventDefault();
+        e.stopPropagation();
+        this.isResizing = true;
+        handle.setPointerCapture(e.pointerId);
+
+        const startScreenX = e.screenX;
+        const startScreenY = e.screenY;
+        const startX = this.geom.x;
+        const startY = this.geom.y;
+        const startW = this.geom.width;
+        const startH = this.geom.height;
+
+        const onMove = (me: PointerEvent) => {
+          if (!this.isResizing) return;
+          const dx = Math.round(me.screenX - startScreenX);
+          const dy = Math.round(me.screenY - startScreenY);
+
+          let nx = startX;
+          let nw = startW;
+          let nh = startH;
+
+          if (axis === 'right' || axis === 'corner') {
+            nw = clamp(startW + dx, RADAR_MIN_SIZE, RADAR_MAX_SIZE);
+          } else if (axis === 'left') {
+            nw = clamp(startW - dx, RADAR_MIN_SIZE, RADAR_MAX_SIZE);
+            nx = startX + (startW - nw);
+          }
+
+          if (axis === 'bottom' || axis === 'corner') {
+            nh = clamp(startH + dy, RADAR_MIN_SIZE, RADAR_MAX_SIZE);
+          }
+
+          this.geom.x = nx;
+          this.geom.y = startY;
+          this.geom.width = nw;
+          this.geom.height = nh;
+          this.scheduleGeometrySync({
+            x: nx,
+            y: startY,
+            width: nw,
+            height: nh,
+            persist: false,
+            resizing: true,
+          });
+          this.scheduleDraw();
+        };
+
+        const finish = () => {
+          if (!this.isResizing) return;
+          this.isResizing = false;
+          handle.removeEventListener('pointermove', onMove);
+          handle.removeEventListener('pointerup', finish);
+          handle.removeEventListener('pointercancel', finish);
+          try {
+            if (handle.hasPointerCapture(e.pointerId)) {
+              handle.releasePointerCapture(e.pointerId);
+            }
+          } catch {
+            // ignore
+          }
+          this.scheduleGeometrySync({
+            x: this.geom.x,
+            y: this.geom.y,
+            width: this.geom.width,
+            height: this.geom.height,
+            persist: true,
+            resizing: false,
+          });
+          this.scheduleDraw();
+        };
+
+        handle.addEventListener('pointermove', onMove);
+        handle.addEventListener('pointerup', finish);
+        handle.addEventListener('pointercancel', finish);
+      });
+    });
+  }
+}
+
+function wrapSigned180(deg: number): number {
+  let d = ((deg + 180) % 360 + 360) % 360 - 180;
+  if (d <= -180) d += 360;
+  return d;
+}
+
+function clamp(v: number, lo: number, hi: number): number {
+  return Math.max(lo, Math.min(hi, v));
+}
+
+function escapeHtml(text: string): string {
+  return text
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}

@@ -1,4 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
+import { activeBackendLabel, backendConfigLabel, roiSourceLabel } from '../diagnosticLabels';
 import { iconHtml } from '../icons';
 import type {
   AppConfig,
@@ -14,6 +15,9 @@ export interface DiagnosticCalibrationCallbacks {
   onClose: () => void;
   onChangeCaptureBackend: (mode: CaptureBackendMode) => Promise<void>;
   onConfigUpdated: (cfg: AppConfig) => void;
+  onCalibrationSaved?: (cfg: AppConfig, aspectBucket: string) => void;
+  onOpenGuide?: () => void;
+  onRendered?: () => void;
   onNotice: (msg: string) => void;
 }
 
@@ -27,6 +31,7 @@ export class DiagnosticCalibrationModal {
   private wheelTestTimer: number | null = null;
   private autoRefreshEnabled = false;
   private busy = false;
+  private openEpoch = 0;
   private pendingRefresh: { hideBriefly: boolean; syncDraft: boolean } | null = null;
   private draggingMode: 'none' | 'move' | 'resize' = 'none';
 
@@ -59,17 +64,19 @@ export class DiagnosticCalibrationModal {
       this.closeTimer = null;
     }
     this.captureBackend = config.captureBackend ?? 'auto';
+    this.openEpoch += 1;
     this.visible = true;
     this.dirty = false;
     this.pendingRefresh = null;
     this.statusMessage = null;
     this.el.hidden = false;
     this.render(true);
-    void this.refreshPreview(false, true);
+    void this.refreshPreview(false, true, true);
   }
 
   public close(instant = false): void {
     if (!this.visible && this.el.hidden) return;
+    this.openEpoch += 1;
     this.visible = false;
     this.stopAutoRefresh();
     if (this.wheelTestTimer !== null) {
@@ -100,6 +107,7 @@ export class DiagnosticCalibrationModal {
 
   /** Injects a synthetic preview payload in selftest mode to audit pixel-exact SVG circle alignment & UI states. */
   public applySyntheticPreviewForTest(payload: DiagnosticPreviewPayload): void {
+    this.openEpoch += 1;
     this.preview = payload;
     this.diagnostic = payload.diagnostic;
     this.draftRoi = { ...payload.activeRoi };
@@ -147,6 +155,7 @@ export class DiagnosticCalibrationModal {
     }
     this.busy = true;
     this.updateBusyState();
+    const epoch = this.openEpoch;
     try {
       const prevOk = Boolean(this.preview?.ok && this.preview.imageDataUrl);
       const prevWideW = this.preview?.wideRect[2] ?? 0;
@@ -156,7 +165,7 @@ export class DiagnosticCalibrationModal {
       const res = await invoke<DiagnosticPreviewPayload>('capture_diagnostic_preview', {
         hideWindowBriefly: hideBriefly,
       });
-      if (!this.visible) return;
+      if (!this.visible || this.openEpoch !== epoch) return;
       this.preview = res;
       this.diagnostic = res.diagnostic;
       if (syncDraft || !this.dirty) {
@@ -183,7 +192,7 @@ export class DiagnosticCalibrationModal {
         this.render(false);
       }
     } catch (err) {
-      if (!this.visible) return;
+      if (!this.visible || this.openEpoch !== epoch) return;
       this.statusMessage = `刷新诊断预览失败：${String(err)}`;
       this.render(false);
     } finally {
@@ -199,15 +208,16 @@ export class DiagnosticCalibrationModal {
 
   private async runAutoDetect(): Promise<void> {
     if (this.busy) return;
+    const epoch = this.openEpoch;
     if (!this.preview?.ok) {
       await this.refreshPreview(Boolean(this.preview?.occludedBySelf), true);
-      if (!this.preview?.ok) return;
+      if (!this.visible || this.openEpoch !== epoch || !this.preview?.ok) return;
     }
     this.busy = true;
     this.updateBusyState();
     try {
       const res = await invoke<AutoCalibrateResult>('auto_calibrate_minimap_roi');
-      if (!this.visible) return;
+      if (!this.visible || this.openEpoch !== epoch) return;
       this.statusMessage = res.message;
       if (res.found && res.calibration) {
         this.draftRoi = { ...res.calibration };
@@ -216,6 +226,7 @@ export class DiagnosticCalibrationModal {
       }
       this.render(false);
     } catch (err) {
+      if (!this.visible || this.openEpoch !== epoch) return;
       this.statusMessage = String(err);
       this.render(false);
     } finally {
@@ -226,6 +237,7 @@ export class DiagnosticCalibrationModal {
 
   private async runTestDraft(): Promise<void> {
     if (this.busy || !this.preview?.ok) return;
+    const epoch = this.openEpoch;
     this.busy = true;
     this.updateBusyState();
     try {
@@ -234,13 +246,14 @@ export class DiagnosticCalibrationModal {
         cyRatio: this.draftRoi.cyRatio,
         rRatio: this.draftRoi.rRatio,
       });
-      if (!this.visible) return;
+      if (!this.visible || this.openEpoch !== epoch) return;
       this.testResult = res;
       this.statusMessage = res.message;
       if (!this.patchLivePreviewInPlace()) {
         this.render(false);
       }
     } catch (err) {
+      if (!this.visible || this.openEpoch !== epoch) return;
       this.statusMessage = String(err);
       this.render(false);
     } finally {
@@ -251,6 +264,7 @@ export class DiagnosticCalibrationModal {
 
   private async saveCalibration(): Promise<void> {
     if (this.busy) return;
+    const epoch = this.openEpoch;
     const bucket = this.preview?.aspectBucket ?? this.diagnostic?.aspectBucket ?? '16:9';
     const cw = this.preview?.clientRect[2] || this.diagnostic?.clientWidth || 1920;
     const ch = this.preview?.clientRect[3] || this.diagnostic?.clientHeight || 1080;
@@ -270,7 +284,6 @@ export class DiagnosticCalibrationModal {
       });
       this.dirty = false;
       this.callbacks.onConfigUpdated(nextCfg);
-      this.callbacks.onNotice(`已保存 ${bucket} 小地图校准并立即生效`);
       if (this.preview) {
         this.preview.roiSource = 'manual';
         this.preview.activeRoi = { ...payload };
@@ -279,9 +292,17 @@ export class DiagnosticCalibrationModal {
         this.diagnostic.roiSource = 'manual';
         this.diagnostic.activeRoi = { ...payload };
       }
+      if (this.callbacks.onCalibrationSaved) {
+        this.callbacks.onCalibrationSaved(nextCfg, bucket);
+      } else {
+        this.callbacks.onNotice(`已保存 ${bucket} 小地图校准并立即生效`);
+      }
+      if (!this.visible || this.openEpoch !== epoch) return;
       await this.runTestDraftQuiet();
+      if (!this.visible || this.openEpoch !== epoch) return;
       this.render(false);
     } catch (err) {
+      if (!this.visible || this.openEpoch !== epoch) return;
       this.statusMessage = `保存校准失败：${String(err)}`;
       this.render(false);
     } finally {
@@ -391,6 +412,7 @@ export class DiagnosticCalibrationModal {
     verdictHost.innerHTML = this.renderVerdictHtml();
     rightCol.innerHTML = this.renderStatusAndMetricsHtml(d, p?.roiSource ?? d?.roiSource ?? 'default');
     this.updateBusyState();
+    this.callbacks.onRendered?.();
     return true;
   }
 
@@ -537,7 +559,11 @@ export class DiagnosticCalibrationModal {
       <div class="diag-metrics-card">
         <div class="diag-metric-row">
           <span class="diag-metric-k">游戏窗口</span>
-          <span class="diag-metric-v">${
+          <span class="diag-metric-v" title="${
+            d?.gameDetected
+              ? `${escapeHtml(d.gameTitle ?? '已识别')} (${d.clientWidth}×${d.clientHeight})`
+              : '未检测到'
+          }">${
             d?.gameDetected
               ? `${escapeHtml(d.gameTitle ?? '已识别')} (${d.clientWidth}×${d.clientHeight})`
               : '未检测到'
@@ -545,7 +571,7 @@ export class DiagnosticCalibrationModal {
         </div>
         <div class="diag-metric-row">
           <span class="diag-metric-k">实际截屏后端</span>
-          <span class="diag-metric-v">${escapeHtml(activeBackendLabel(d?.activeBackend ?? 'gdi'))}</span>
+          <span class="diag-metric-v" title="${escapeHtml(activeBackendLabel(d?.activeBackend ?? 'gdi'))}">${escapeHtml(activeBackendLabel(d?.activeBackend ?? 'gdi'))}</span>
         </div>
         ${
           d?.autoFallbackReason
@@ -554,7 +580,13 @@ export class DiagnosticCalibrationModal {
         }
         <div class="diag-metric-row">
           <span class="diag-metric-k">显示器 HDR</span>
-          <span class="diag-metric-v">${
+          <span class="diag-metric-v" title="${
+            d?.hdrEnabled
+              ? `已开启（SDR ${d.sdrWhiteNits} nits）`
+              : d?.hdrSupported
+                ? '支持 · 未开启'
+                : '未开启 (SDR)'
+          }">${
             d?.hdrEnabled
               ? `已开启（SDR ${d.sdrWhiteNits} nits）`
               : d?.hdrSupported
@@ -564,7 +596,13 @@ export class DiagnosticCalibrationModal {
         </div>
         <div class="diag-metric-row">
           <span class="diag-metric-k">WGC 特性</span>
-          <span class="diag-metric-v">${
+          <span class="diag-metric-v" title="${
+            d?.wgcSupported
+              ? d.wgcBorderlessSupported
+                ? '支持 · 无黄框'
+                : '支持（旧版系统可能带黄框）'
+              : '当前系统不支持'
+          }">${
             d?.wgcSupported
               ? d.wgcBorderlessSupported
                 ? '支持 · 无黄框'
@@ -574,7 +612,7 @@ export class DiagnosticCalibrationModal {
         </div>
         <div class="diag-metric-row">
           <span class="diag-metric-k">当前校准来源</span>
-          <span class="diag-metric-v" id="valDiagRoiSrc">${escapeHtml(roiSourceLabel(roiSrc))}${this.dirty ? '（未保存）' : ''}</span>
+          <span class="diag-metric-v" id="valDiagRoiSrc" title="${escapeHtml(roiSourceLabel(roiSrc))}${this.dirty ? '（未保存）' : ''}">${escapeHtml(roiSourceLabel(roiSrc))}${this.dirty ? '（未保存）' : ''}</span>
         </div>
         <div class="diag-metric-row">
           <span class="diag-metric-k">抓帧 / 匹配耗时</span>
@@ -663,6 +701,7 @@ export class DiagnosticCalibrationModal {
                   })
                   .join('')}
               </div>
+              <button type="button" class="tb-btn icon-only" id="btnDiagGuide" title="查看小地图校准引导">${iconHtml('helpCircle', 15)}</button>
               <button type="button" class="tb-btn icon-only" id="btnCloseDiag" title="关闭">${iconHtml('x', 16)}</button>
             </div>
           </div>
@@ -755,9 +794,13 @@ export class DiagnosticCalibrationModal {
       const card = this.el.querySelector('.diag-modal-card');
       if (card) card.scrollTop = savedScrollTop;
     }
+    this.callbacks.onRendered?.();
   }
 
   private bindEvents(): void {
+    this.el.querySelector('#btnDiagGuide')?.addEventListener('click', () => {
+      this.callbacks.onOpenGuide?.();
+    });
     this.el.querySelector('#btnCloseDiag')?.addEventListener('click', () => {
       this.callbacks.onClose();
     });
@@ -925,38 +968,7 @@ export class DiagnosticCalibrationModal {
   }
 }
 
-export function backendConfigLabel(mode: CaptureBackendMode | string): string {
-  switch (mode) {
-    case 'gdi':
-      return '仅 GDI';
-    case 'wgc':
-      return '强制 WGC';
-    default:
-      return '自动';
-  }
-}
-
-export function activeBackendLabel(backend: string): string {
-  switch (backend) {
-    case 'wgc_hdr':
-      return 'WGC（HDR 色调映射）';
-    case 'wgc_sdr':
-      return 'WGC（窗口直采）';
-    default:
-      return 'GDI（标准极速）';
-  }
-}
-
-export function roiSourceLabel(source: string): string {
-  switch (source) {
-    case 'manual':
-      return '手动已校准';
-    case 'auto':
-      return '后台自动适配';
-    default:
-      return '默认 16:9 公式';
-  }
-}
+export { activeBackendLabel, backendConfigLabel, roiSourceLabel };
 
 function getStageTone(stage: string): 'ok' | 'warn' | 'err' {
   if (stage === 'tracking') return 'ok';

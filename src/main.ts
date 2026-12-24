@@ -1,14 +1,17 @@
-import './styles.css';
-
 import { invoke } from '@tauri-apps/api/core';
 
 const params = new URLSearchParams(window.location.search);
 const isStandalonePillWindow = params.get('pill') === '1';
 const isStandaloneHudWindow = params.get('hud') === '1';
+const isStandaloneRadarWindow = params.get('radar') === '1';
 
 if (isStandalonePillWindow) {
+  document.documentElement.classList.add('pill-window-mode');
+  document.body.classList.add('pill-window-mode');
+  document.documentElement.style.background = 'transparent';
+  document.body.style.background = 'transparent';
   // Keep the 44x44 floating pill WebView2 process ultra-lightweight:
-  // never load Leaflet, MapCanvas, or the 1,629-record elevation dataset inside the pill window.
+  // load only styles-pill.css (~6KB) — zero Leaflet, MapCanvas, or main app CSS.
   void import('./components/MiniPill').then(({ MiniPill }) => {
     const root = document.getElementById('app');
     if (!root) return;
@@ -21,7 +24,11 @@ if (isStandalonePillWindow) {
     pill.render(true);
   });
 } else if (isStandaloneHudWindow) {
-  // Keep the standalone proximity HUD WebView2 process ultra-lightweight (zero Leaflet/full pack).
+  document.documentElement.classList.add('hud-window-mode');
+  document.body.classList.add('hud-window-mode');
+  document.documentElement.style.background = 'transparent';
+  document.body.style.background = 'transparent';
+  // Keep the standalone proximity HUD WebView2 process ultra-lightweight (styles-hud.css only).
   void import('./components/ProximityHud').then(({ ProximityHud }) => {
     const root = document.getElementById('app');
     if (!root) return;
@@ -29,6 +36,20 @@ if (isStandalonePillWindow) {
     const host = root.querySelector<HTMLElement>('#proximityHudHost');
     if (!host) return;
     new ProximityHud(host);
+  });
+} else if (isStandaloneRadarWindow) {
+  document.documentElement.classList.add('radar-window-mode');
+  document.body.classList.add('radar-window-mode');
+  document.documentElement.style.background = 'transparent';
+  document.body.style.background = 'transparent';
+  // Keep the standalone Floating Minimap WebView2 process ultra-lightweight (pure 2D Canvas + styles-radar.css).
+  void import('./components/FloatingMinimap').then(({ FloatingMinimap }) => {
+    const root = document.getElementById('app');
+    if (!root) return;
+    root.innerHTML = '<div id="floatingMinimapHost"></div>';
+    const host = root.querySelector<HTMLElement>('#floatingMinimapHost');
+    if (!host) return;
+    new FloatingMinimap(host);
   });
 } else {
   void import('./SilverPalaceApp').then(({ SilverPalaceApp }) => {
