@@ -36,6 +36,9 @@
   <a href="#credits--license">Credits & License</a>
 </p>
 
+> [!TIP]
+> Enjoying the companion? Consider giving it a **⭐ Star** at the top right so more Silver Palace players can find it!
+
 ---
 
 ## What's New in v1.3.1
