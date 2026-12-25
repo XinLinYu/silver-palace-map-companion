@@ -5,12 +5,12 @@
 <h1 align="center">Silver Palace · Trail Atlas</h1>
 
 <p align="center">
-  An external all-collectibles map companion for <strong>Silver Palace</strong> on Windows<br />
-  <strong>0 injection · 0 memory access · 0 decompilation</strong> — live player tracking, movement trails, and all 1,629 collectibles at a glance
+  An external interactive map &amp; all-collectibles companion for <strong>Silver Palace (白银之城 / 白銀之城)</strong> on Windows<br />
+  <strong>0 injection · 0 memory access · 0 decompilation</strong> — live player tracking, movement trails, floating minimap, and all 1,629 collectibles at a glance
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Version-v1.3.1-3b82f6?style=flat-square" alt="Version v1.3.1" />
+  <img src="https://img.shields.io/badge/Version-v1.3.2-3b82f6?style=flat-square" alt="Version v1.3.2" />
   <a href="https://github.com/XinLinYu/silver-palace-map-companion/releases">
     <img src="https://img.shields.io/github/downloads/XinLinYu/silver-palace-map-companion/total?style=flat-square&label=Downloads&color=f59e0b" alt="Total Downloads" />
   </a>
@@ -26,7 +26,7 @@
 </p>
 
 <p align="center">
-  <a href="#whats-new-in-v131">v1.3.1 New</a> ·
+  <a href="#whats-new-in-v132">What's New in v1.3.2</a> ·
   <a href="#highlights">Highlights</a> ·
   <a href="#screenshots">Screenshots</a> ·
   <a href="#features">Features</a> ·
@@ -41,12 +41,12 @@
 
 ---
 
-## What's New in v1.3.1
+## What's New in v1.3.2
 
-- **Quick Peek Guide Photo Overlay (default `Alt + Q`)**: hold `Alt + Q` in-game without alt-tabbing to instantly preview the location photo, height tag, 4-digit safe passcode, and prerequisite hints for your tracked target or nearby uncollected item — hides on release and never steals game focus. When tracking an underground item from the surface, shows the nearest sewer entrance photo first. Switch between hold and press-to-toggle in **Settings → Minimap & HUD**, or rebind the hotkey in **Hotkeys & Theme**.
-- **Map Quick Filter Bar & Custom Filter Presets**: a collapsible **Quick Filter Bar** at the top-left of the map lets you filter by height (High / Indoor / Ground / Low / Unknown — switching to Upper / Secret Room / Canal underground) or **Password Only** in one click, synced across the main map, Floating Minimap, Proximity HUD, and `Alt + N` Find Nearest. Save up to **8 custom presets** in the left sidebar to switch filter combos anytime.
-- **Sewer Entrance Photo Preview**: hover any sewer entrance badge on the surface map to preview its real in-game entrance photo (left-click to enter the sewer layer, right-click to open the full-size image). While tracking an underground collectible from the surface, hold `Alt` and hover the Proximity HUD target card — or press `Alt + Q` — to see the nearest entrance photo.
-- **Live Multi-Language UI & Bilingual Search**: switch instantly between **Follow System**, **简体中文**, **繁體中文**, and **English** under **Settings → Hotkeys & Theme → Language** with no restart — updating the main map, Floating Minimap, Proximity HUD, Quick Peek overlay, mini orb, and system tray together. The search bar also supports mixed Chinese and English keywords.
+- **Underground tracking**: Improved floor detection in similar Central Toroid corridors and reduced false matches on browser and File Explorer windows.
+- **HUD and minimap**: Distance labels, passcodes and Undo fit better in narrow windows. The north marker and navigation arrow stay clear of the toolbar.
+- **Progress and language**: Undo restores the Collect Later tag and reason. Rapid language changes now keep your last choice.
+- **Performance**: Faster map redraws and search. After the trail reaches 7,200 points, continuous movement sends new points and a cutoff instead of the entire trail.
 
 ---
 
@@ -242,8 +242,8 @@ All **1,629 collectibles** are tagged by height relative to your current floor (
 ## Quick Start
 
 1. **Download & extract**: grab the latest version from the [Releases page](https://github.com/XinLinYu/silver-palace-map-companion/releases/latest):
-   - **Full edition (`SilverPalaceMapCompanion-v1.3.1-win-x64-full.zip`, recommended)**: includes the offline map and all 1,629 markers. **Extract the whole ZIP to a folder** first, then run `白银之城全收集地图助手.exe` (don't launch from inside the ZIP or pull out only the `.exe`).
-   - **Lite edition (`SilverPalaceMapCompanion-v1.3.1-win-x64-lite.zip`)**: app executable only. On first launch, click **Download Data** (~7 MB) and you're ready in seconds.
+   - **Full edition (`SilverPalaceMapCompanion-v1.3.2-win-x64-full.zip`, recommended)**: includes the offline map and all 1,629 markers. **Extract the whole ZIP to a folder** first, then run `白银之城全收集地图助手.exe` (don't launch from inside the ZIP or pull out only the `.exe`).
+   - **Lite edition (`SilverPalaceMapCompanion-v1.3.2-win-x64-lite.zip`)**: app executable only. On first launch, click **Download Data** (~7 MB) and you're ready in seconds.
 2. **Set game display mode**: set Silver Palace to **Borderless Windowed** or **Windowed** so the map and floating minimap can stay on top of the game.
 3. **Wait a few seconds on first launch**: the first run takes about **5–10 seconds** to build the local positioning index. Once it shows ready, switch back to the game — future launches are instant.
 4. **Start clearing**: press `Alt + M` anytime to toggle between the main map and Floating Minimap, press `Alt + N` to track the nearest item, hold `Alt + Q` to Quick Peek location photos, and right-click markers as you collect them.
@@ -363,4 +363,4 @@ node scripts/test-all-markers-and-features.mjs
 
 - **Map data & rights**: collectible coordinates, indoor maps, base map, and guide screenshots loaded by this companion come from the community project **[Gucia Library · Silver Palace Collectibles Map (Hyperlayer)](https://github.com/Mercynuonuo/gucia-library-map)**. Huge thanks to the original author and every player who maintains the markers! Please note: the upstream **MulanPSL-1.0** license applies strictly to its listed original source code; map data files (`data.js`, `indoor-data.js`, etc.) are excluded from that code license, and game maps, screenshots, and artwork remain the property of their respective rights holders. This companion is permanently free — **never for paid resale or commercial redistribution**.
 - **Program license**: the [MIT License](LICENSE) in this repository applies **solely to the original source code of this desktop companion** (excluding upstream map data, third-party dependencies, and game-related assets or screenshots).
-- **Disclaimer**: this is an unofficial, fan-made third-party tool with no affiliation to the Silver Palace developers. Issues and suggestions are welcome via GitHub Issues.
+- **Disclaimer**: this is an unofficial, fan-made third-party tool with no affiliation to the Silver Palace developers. Bug reports, marker feedback, and feature suggestions are welcome via [GitHub Issues](https://github.com/XinLinYu/silver-palace-map-companion/issues) or [Discussions](https://github.com/XinLinYu/silver-palace-map-companion/discussions).

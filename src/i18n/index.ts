@@ -12,6 +12,7 @@ const inflightLoads = new Map<ResolvedLocale, Promise<void>>();
 
 let currentPref: LocalePreference = 'auto';
 let currentResolved: ResolvedLocale = detectBrowserLocale();
+let localeRequest = 0;
 const listeners = new Set<(locale: ResolvedLocale, pref: LocalePreference) => void>();
 
 export function detectBrowserLocale(): ResolvedLocale {
@@ -84,9 +85,11 @@ export function ensureLocaleLoaded(resolved: ResolvedLocale): Promise<void> {
 
 /** Async locale setter that guarantees the target bundle is loaded before updating subscribers. */
 export async function loadLocalePreference(raw: string | null | undefined): Promise<boolean> {
+  const request = ++localeRequest;
   const nextPref = normalizeLocalePref(raw);
   const nextResolved = resolveLocalePreference(nextPref);
   await ensureLocaleLoaded(nextResolved);
+  if (request !== localeRequest) return false;
   const changed = nextPref !== currentPref || nextResolved !== currentResolved;
   currentPref = nextPref;
   currentResolved = nextResolved;
@@ -98,6 +101,7 @@ export async function loadLocalePreference(raw: string | null | undefined): Prom
 }
 
 export function setLocalePreference(raw: string | null | undefined): boolean {
+  localeRequest++;
   const nextPref = normalizeLocalePref(raw);
   const nextResolved = resolveLocalePreference(nextPref);
   const changed = nextPref !== currentPref || nextResolved !== currentResolved;

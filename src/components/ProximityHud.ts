@@ -117,8 +117,10 @@ export class ProximityHud {
             <span class="hud-header-badge" id="hudStatusBadge"></span>
           </div>
           <div class="hud-conflict-banner" id="hudConflictBanner" hidden></div>
-          <div class="hud-pin-host" id="hudPinHost" hidden></div>
-          <div class="hud-list" id="hudList"></div>
+          <div class="hud-body">
+            <div class="hud-pin-host" id="hudPinHost" hidden></div>
+            <div class="hud-list" id="hudList"></div>
+          </div>
           <div class="hud-resize-edge is-left" data-resize="left" title="${escapeHtml(t('hud.resizeWidthTip'))}"></div>
           <div class="hud-resize-edge is-right" data-resize="right" title="${escapeHtml(t('hud.resizeWidthTip'))}"></div>
           <div class="hud-resize-edge is-bottom" data-resize="bottom" title="${escapeHtml(t('hud.resizeHeightTip'))}"></div>
@@ -205,6 +207,9 @@ export class ProximityHud {
       if (boot.locale) {
         await loadLocalePreference(boot.locale);
       }
+      if (boot.packRevision) {
+        setPackAssetRevision(boot.packRevision);
+      }
       this.applyLocaleChrome();
       this.interactive = boot.interactive;
       this.geom = boot.geometry;
@@ -235,6 +240,7 @@ export class ProximityHud {
 
   private applyContainerStyle(): void {
     this.cardEl.style.maxHeight = `${this.geom.maxHeight}px`;
+    this.cardEl.classList.toggle('is-short', this.geom.maxHeight < 230);
     if (this.isResizing) {
       this.cardEl.style.height = `${this.geom.maxHeight}px`;
     } else {
@@ -290,7 +296,8 @@ export class ProximityHud {
     this.rootEl.classList.toggle('is-visible', visible);
     const hasCardBody = Boolean(pinned) || items.length > 0;
     this.cardEl.hidden = !hasCardBody;
-    this.regionEl.textContent = localizeHudRegionLabel(regionLabel, getResolvedLocale());
+    const region = localizeHudRegionLabel(regionLabel, getResolvedLocale());
+    if (this.regionEl.textContent !== region) this.regionEl.textContent = region;
     this.updateHeaderBadge();
     this.renderSlotConflictBanner();
     this.renderPinnedCard(pinned);
@@ -338,6 +345,8 @@ export class ProximityHud {
       pinned.name,
       pinned.elevationLevel,
       pinned.stage,
+      pinned.stageLabel,
+      pinned.stageSubtext ?? '',
       pinned.floorLabel ?? '',
       pinned.entryId ?? '',
       pinned.image ?? '',
@@ -345,6 +354,7 @@ export class ProximityHud {
       pinned.passwords.join('/'),
       showKbd ? '1' : '0',
       isConflict ? '1' : '0',
+      this.snapshot.hotkeyModifier,
     ].join('|');
 
     this.pinHostEl.hidden = false;
@@ -595,7 +605,7 @@ export class ProximityHud {
         const warnHtml = item.warningText
           ? `<div class="hud-warn-strip">
                <span class="hud-warn-icon">${iconHtml('alertTriangle', 12)}</span>
-               <span class="hud-warn-text">${escapeHtml(item.warningText)}</span>
+               <span class="hud-warn-text" title="${escapeHtml(item.warningText)}">${escapeHtml(item.warningText)}</span>
              </div>`
           : '';
         const drawerText = item.noteExcerpt ?? (loc === 'zh-CN' ? item.elevationDetailTag : '');
@@ -717,6 +727,9 @@ export class ProximityHud {
       }, 32);
     });
     this.resizeObserver.observe(this.rootEl);
+    this.resizeObserver.observe(this.pinHostEl);
+    this.resizeObserver.observe(this.undoHostEl);
+    this.resizeObserver.observe(this.noticeEl);
   }
 
   private computeDesiredVisibleHeight(): number {
@@ -726,9 +739,13 @@ export class ProximityHud {
         (this.noticeEl.hidden ? 0 : this.noticeEl.offsetHeight + 6);
       return Math.max(88, Math.ceil(this.geom.maxHeight + extraH + HUD_PAD_SHADOW_Y));
     }
-    const cardH = this.cardEl.hidden
-      ? 0
-      : Math.min(this.geom.maxHeight, Math.ceil(this.cardEl.scrollHeight + 2));
+    // The monitor can cap the native height. Measure the unscrolled contents
+    // so reserving space for Undo never becomes a permanently smaller height.
+    const cardH = this.cardEl.hidden ? 0 : Math.min(
+      this.geom.maxHeight,
+      this.headerEl.offsetHeight + this.conflictBannerEl.offsetHeight +
+        this.pinHostEl.offsetHeight + this.listEl.scrollHeight + 2,
+    );
     const undoH = this.undoHostEl.hidden ? 0 : Math.ceil(this.undoHostEl.offsetHeight + 6);
     const noticeH = this.noticeEl.hidden ? 0 : Math.ceil(this.noticeEl.offsetHeight + 6);
     return Math.max(56, cardH + undoH + noticeH + HUD_PAD_SHADOW_Y);
@@ -758,18 +775,17 @@ export class ProximityHud {
     const desiredH = this.pendingHeightSync;
     if (desiredH === null) return;
     this.pendingHeightSync = null;
-    void invoke<HudGeometry>('hud_sync_height', {
+    void invoke<HudGeometry | null>('hud_sync_height', {
       visibleHeight: Math.round(desiredH),
     })
       .then((res) => {
         if (res && !this.isDragging && !this.isResizing) {
           this.geom = res;
-          this.lastSentVisibleHeight = res.visibleHeight;
           this.applyContainerStyle();
         }
       })
       .catch(() => {
-        // Ignore transient IPC cancellation
+        this.lastSentVisibleHeight = 0;
       });
   }
 

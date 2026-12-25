@@ -32,6 +32,7 @@ export const zhTW: Record<MessageKey, string> = {
   'toolbar.updatePopCurrent': '目前 v{ver}',
   'toolbar.updateDefaultNotes': '包含功能最佳化與體驗修復。',
   'toolbar.updatePopHint': '保留進度 · 下次開啟自動更新',
+  'toolbar.updatePopStar': '好用？去 GitHub 點 Star / 提建議',
   'toolbar.updateInstallNow': '立即重啟更新',
   'toolbar.findNearestFull': '尋找最近收集品',
   'toolbar.findNearestCompact': '最近收集',
@@ -251,8 +252,8 @@ export const zhTW: Record<MessageKey, string> = {
   'settings.tabData': '資料與更新',
   'settings.footerLeft': '修改後自動儲存 · 0 注入免費開源',
   'settings.footerMadeBy': 'Made by',
-  'settings.footerGithub': 'GitHub',
-  'settings.footerGithubTip': '在瀏覽器開啟開源倉庫（github.com/XinLinYu/silver-palace-map-companion）',
+  'settings.footerGithub': 'GitHub · Star',
+  'settings.footerGithubTip': '在瀏覽器開啟 GitHub 開源倉庫點 Star 或回饋建議（github.com/XinLinYu/silver-palace-map-companion）',
   'settings.collapseGroup': '收起大地圖後顯示',
   'settings.collapseModeLabel': '收起形態',
   'settings.collapseModeRadar': '懸浮小地圖',
@@ -367,9 +368,12 @@ export const zhTW: Record<MessageKey, string> = {
   'settings.backupEmpty': '匯入、重設或批次操作前會自動保留最近 5 份備份。',
   'settings.backupCollected': '{reason} · 已收集 {count} 項',
   'settings.backupRestore': '還原',
-  'settings.helpGroup': '說明',
+  'settings.helpGroup': '說明與支持',
   'settings.helpGuideSub': '重新查看右鍵收集、高度標記、懸浮小地圖與 HUD 等核心功能',
   'settings.helpGuideBtn': '查看引導',
+  'settings.supportLabel': '開源支持與回饋',
+  'settings.supportSub': '永久免費無廣告，覺得好用歡迎點個 Star，點位勘誤或建議也可去 GitHub 留言',
+  'settings.supportStarBtn': '去 GitHub 點 Star',
   'settings.attribution':
     '純畫面辨識運作，0 注入 · 0 讀記憶體。地圖資料與攻略截圖源自社群專案 <b>Gucia Library (Hyperlayer)</b>，本工具永久免費。',
   'settings.hkErrWin': '暫不支援 Win 鍵組合，請改用 Ctrl / Alt / Shift 或 F1~F12',
@@ -598,7 +602,13 @@ export const zhTW: Record<MessageKey, string> = {
   'toast.appUpToDate': '目前已是最新版本 v{ver}',
   'toast.appUpdateReady': '新版本 v{ver} 已下載就緒',
   'toast.appUpdating': '正在套用更新並重啟...',
+  'toast.thanksForStar': '已開啟 GitHub 倉庫，感謝支持開源專案',
   'toast.lightboxAlt': '實機位置截圖',
+
+  // Milestone Star Nudge (one-time)
+  'starNudge.message': '已收集 {count} 處！如果尋跡圖鑑幫到了你，歡迎去 GitHub 點個 Star 支持開源',
+  'starNudge.action': '去點 Star',
+  'starNudge.dismiss': '不再提示',
 
   // Empty Canvas Map-Data Status Card
   'emptyState.title': '尚未載入地圖資料',

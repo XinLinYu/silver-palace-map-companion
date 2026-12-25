@@ -6,6 +6,10 @@ const isStandaloneHudWindow = params.get('hud') === '1';
 const isStandaloneRadarWindow = params.get('radar') === '1';
 const isStandalonePeekWindow = params.get('peek') === '1';
 
+if ('__SP_SELF_TEST__' in window && params.size > 0) {
+  void import('./selftestOverlay');
+}
+
 if (isStandalonePillWindow) {
   document.documentElement.classList.add('pill-window-mode');
   document.body.classList.add('pill-window-mode');

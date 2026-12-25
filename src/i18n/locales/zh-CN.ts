@@ -30,6 +30,7 @@ export const zhCN = {
   'toolbar.updatePopCurrent': '当前 v{ver}',
   'toolbar.updateDefaultNotes': '包含功能优化与体验修复。',
   'toolbar.updatePopHint': '保留进度 · 下次打开自动更新',
+  'toolbar.updatePopStar': '好用？去 GitHub 点 Star / 提建议',
   'toolbar.updateInstallNow': '立即重启更新',
   'toolbar.findNearestFull': '寻找最近收集品',
   'toolbar.findNearestCompact': '最近收集',
@@ -249,8 +250,8 @@ export const zhCN = {
   'settings.tabData': '数据与更新',
   'settings.footerLeft': '修改后自动保存 · 0 注入免费开源',
   'settings.footerMadeBy': 'Made by',
-  'settings.footerGithub': 'GitHub',
-  'settings.footerGithubTip': '在浏览器打开开源仓库（github.com/XinLinYu/silver-palace-map-companion）',
+  'settings.footerGithub': 'GitHub · Star',
+  'settings.footerGithubTip': '在浏览器打开 GitHub 开源仓库点 Star 或反馈建议（github.com/XinLinYu/silver-palace-map-companion）',
   'settings.collapseGroup': '收起大地图后显示',
   'settings.collapseModeLabel': '收起形态',
   'settings.collapseModeRadar': '悬浮小地图',
@@ -365,9 +366,12 @@ export const zhCN = {
   'settings.backupEmpty': '导入、重置或批量操作前会自动保留最近 5 份备份。',
   'settings.backupCollected': '{reason} · 已收集 {count} 项',
   'settings.backupRestore': '恢复',
-  'settings.helpGroup': '帮助',
+  'settings.helpGroup': '帮助与支持',
   'settings.helpGuideSub': '重新查看右键收集、高度标记、悬浮小地图与 HUD 等核心功能',
   'settings.helpGuideBtn': '查看引导',
+  'settings.supportLabel': '开源支持与反馈',
+  'settings.supportSub': '永久免费无广告，觉得好用欢迎点个 Star，点位勘误或建议也可去 GitHub 留言',
+  'settings.supportStarBtn': '去 GitHub 点 Star',
   'settings.attribution':
     '纯画面识别运行，0 注入 · 0 读内存。地图数据与攻略截图源自社区项目 <b>Gucia Library (Hyperlayer)</b>，本工具永久免费。',
   'settings.hkErrWin': '暂不支持 Win 键组合，请改用 Ctrl / Alt / Shift 或 F1~F12',
@@ -596,7 +600,13 @@ export const zhCN = {
   'toast.appUpToDate': '当前已是最新版本 v{ver}',
   'toast.appUpdateReady': '新版本 v{ver} 已下载就绪',
   'toast.appUpdating': '正在应用更新并重启...',
+  'toast.thanksForStar': '已打开 GitHub 仓库，感谢支持开源项目',
   'toast.lightboxAlt': '实机位置截图',
+
+  // Milestone Star Nudge (one-time)
+  'starNudge.message': '已收集 {count} 处！如果寻迹图鉴帮到了你，欢迎去 GitHub 点个 Star 支持开源',
+  'starNudge.action': '去点 Star',
+  'starNudge.dismiss': '不再提示',
 
   // Empty Canvas Map-Data Status Card
   'emptyState.title': '尚未加载地图数据',

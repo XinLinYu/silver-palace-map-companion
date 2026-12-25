@@ -98,6 +98,7 @@ pub struct HudBootstrapPayload {
     pub theme_mode: String,
     pub accent_preset: String,
     pub locale: String,
+    pub pack_revision: String,
     pub interactive: bool,
     pub geometry: HudGeometry,
     pub snapshot: ProximityHudPayload,
@@ -3054,7 +3055,7 @@ fn perform_hud_quick_mark_marker(
         .ok()
         .and_then(|g| g.as_ref().and_then(|p| p.marker_by_id(marker_id).cloned()));
 
-    let (summary, elev_pair) = {
+    let (summary, elev_pair, previous_reason) = {
         let mut store = state
             .progress
             .lock()
@@ -3062,14 +3063,21 @@ fn perform_hud_quick_mark_marker(
         let elev = marker_opt
             .as_ref()
             .map(|m| resolve_marker_elevation(m, &store.elevation_overrides));
+        let norm = storage::migrate_point_id(marker_id);
+        if store.collected_ids.contains(&norm) {
+            return Ok(store.to_summary());
+        }
+        let previous_reason = store.deferred.get(&norm).cloned();
         store.set_collected(&[marker_id.to_string()], true, None);
         save_progress(&state.data_dir, &store)?;
-        (store.to_summary(), elev)
+        (store.to_summary(), elev, previous_reason)
     };
 
     if let (Some(marker), Some(elev)) = (marker_opt, elev_pair) {
         if let Ok(mut engine) = state.proximity_hud.lock() {
-            engine.record_quick_mark(&marker, &elev.level, &elev.short_label, now_epoch_ms());
+            engine.record_quick_mark_with_reason(
+                &marker, &elev.level, &elev.short_label, now_epoch_ms(), previous_reason,
+            );
         }
     }
 
@@ -3109,25 +3117,24 @@ fn perform_hud_quick_undo(app: &AppHandle) -> Result<Option<ProgressSummary>, St
         .proximity_hud
         .lock()
         .ok()
-        .and_then(|mut engine| engine.consume_quick_undo(now_epoch_ms()));
-    let Some(marker_id) = undone_id else {
+        .and_then(|mut engine| engine.consume_quick_undo_with_reason(now_epoch_ms()));
+    let Some((marker_id, previous_reason)) = undone_id else {
         return Ok(None);
     };
 
-    let undone_marker_id = marker_id.clone();
     let summary = {
         let mut store = state
             .progress
             .lock()
             .map_err(|_| "进度锁获取失败".to_string())?;
-        store.set_collected(&[marker_id], false, None);
+        store.undo_collection(&marker_id, previous_reason.as_deref());
         save_progress(&state.data_dir, &store)?;
         store.to_summary()
     };
 
     handle_progress_mutated_for_navigation(app, None);
     let _ = app.emit_to("main", "progress-synced", summary.clone());
-    emit_radar_markers_delta(app, &[undone_marker_id]);
+    emit_radar_markers_delta(app, &[marker_id]);
     sync_hud_window_and_hotkeys(app, false);
     Ok(Some(summary))
 }
@@ -5735,6 +5742,7 @@ async fn expand_main_window_smoothly(
             updated_at_ms: now_epoch_ms(),
             segments: Vec::new(),
             trail_incremental: false,
+            trail_start_ms: None,
         }
     };
     let availability_payload = state
@@ -5956,6 +5964,7 @@ fn get_initial_state(state: State<'_, AppState>) -> AppBootstrapPayload {
             updated_at_ms: now_epoch_ms(),
             segments: Vec::new(),
             trail_incremental: false,
+            trail_start_ms: None,
         });
 
     let tracking_availability = state
@@ -6477,6 +6486,7 @@ fn get_player_tracking_state(state: State<'_, AppState>) -> PlayerPosePayload {
             updated_at_ms: now_epoch_ms(),
             segments: Vec::new(),
             trail_incremental: false,
+            trail_start_ms: None,
         })
 }
 
@@ -6723,6 +6733,7 @@ fn update_config(
     let radar_markers_changed = patch.hidden_item_ids.is_some()
         || patch.elevation_filter.is_some()
         || patch.only_with_password.is_some();
+    let trail_window_changed = patch.trail_window_minutes.is_some_and(|v| v != cfg.trail_window_minutes);
     let radar_display_changed = patch.show_elevation_badges.is_some()
         || patch.show_player_trail.is_some()
         || patch.trail_window_minutes.is_some()
@@ -6936,6 +6947,9 @@ fn update_config(
         emit_radar_data_snapshot(&app);
     } else if radar_display_changed {
         emit_radar_display_settings(&app, &out);
+    }
+    if trail_window_changed {
+        emit_player_pose_snapshot(&app);
     }
     sync_hud_window_and_hotkeys(&app, collapse_mode_changed);
     if hud_hk_reprobe {
@@ -7636,13 +7650,20 @@ fn set_markers_collected(
     ids: Vec<String>,
     collected: bool,
     snapshot_reason: Option<String>,
+    restore_deferred: Option<BTreeMap<String, String>>,
 ) -> Result<ProgressSummary, String> {
     let summary = {
         let mut store = state
             .progress
             .lock()
             .map_err(|_| "进度锁获取失败".to_string())?;
-        store.set_collected(&ids, collected, snapshot_reason.as_deref());
+        if let (false, Some(reasons)) = (collected, restore_deferred) {
+            for id in &ids {
+                store.undo_collection(id, reasons.get(id).map(String::as_str));
+            }
+        } else {
+            store.set_collected(&ids, collected, snapshot_reason.as_deref());
+        }
         save_progress(&state.data_dir, &store)?;
         store.to_summary()
     };
@@ -7912,6 +7933,7 @@ async fn get_radar_initial_state(app: AppHandle) -> Result<RadarBootstrapPayload
                 updated_at_ms: now_epoch_ms(),
                 segments: Vec::new(),
                 trail_incremental: false,
+                trail_start_ms: None,
             });
         let tracking_availability = st
             .availability
@@ -8051,10 +8073,17 @@ async fn get_hud_initial_state(app: AppHandle) -> Result<HudBootstrapPayload, St
                 avoided_minimap: false,
             }
         };
+        let pack_revision = st
+            .pack_update_status
+            .lock()
+            .ok()
+            .and_then(|s| s.current_ref.clone())
+            .unwrap_or_else(|| "local".to_string());
         Ok(HudBootstrapPayload {
             theme_mode,
             accent_preset,
             locale,
+            pack_revision,
             interactive,
             geometry,
             snapshot,
@@ -8125,7 +8154,10 @@ async fn peek_sync_height(app: AppHandle, height: u32) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn open_project_github() -> Result<(), String> {
+fn open_project_github(state: State<'_, AppState>) -> Result<(), String> {
+    if state.selftest_mode {
+        return Ok(());
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -8186,15 +8218,19 @@ async fn hud_open_marker_in_main(app: AppHandle, marker_id: String) -> Result<()
 }
 
 #[tauri::command]
-async fn hud_sync_height(app: AppHandle, visible_height: u32) -> Result<HudGeometry, String> {
+async fn hud_sync_height(app: AppHandle, visible_height: u32) -> Result<Option<HudGeometry>, String> {
     let app_c = app.clone();
-    on_main_thread(&app, move || -> Result<HudGeometry, String> {
+    on_main_thread(&app, move || -> Result<Option<HudGeometry>, String> {
         let st = app_c.state::<AppState>();
+        // Preview sizes are explicit. Do not replace them with the user's saved geometry.
+        if st.selftest_overlay_lock.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
         if st.hud_resizing.load(Ordering::Relaxed) {
             let hud_win = app_c
                 .get_webview_window("hud")
                 .ok_or_else(|| "HUD 窗口不存在".to_string())?;
-            return Ok(resolve_current_hud_geometry(&hud_win, &st, None).0);
+            return Ok(Some(resolve_current_hud_geometry(&hud_win, &st, None).0));
         }
         let hud_win = app_c
             .get_webview_window("hud")
@@ -8205,7 +8241,7 @@ async fn hud_sync_height(app: AppHandle, visible_height: u32) -> Result<HudGeome
             .store(geom.visible_height as u64, Ordering::SeqCst);
         let aot = st.config.lock().map(|c| c.always_on_top).unwrap_or(true);
         apply_hud_window_rect_no_activate(&hud_win, &phys_rect, aot);
-        Ok(geom)
+        Ok(Some(geom))
     })
     .await?
 }
@@ -8627,6 +8663,7 @@ async fn capture_selftest_screenshot(
         Some("hud") => "hud",
         Some("radar") => "radar",
         Some("pill") => "pill",
+        Some("peek") => "peek",
         _ => "main",
     };
 
@@ -8645,14 +8682,12 @@ async fn capture_selftest_screenshot(
     })
     .await?;
 
-    let Some(rect) = rect_opt else {
-        return Ok(false);
-    };
+    let rect = rect_opt.ok_or_else(|| format!("自检截图时窗口不可见: {target_label}"))?;
 
     let out_dir = PathBuf::from(shot_dir_raw);
     let out_path = out_dir.join(format!("{}.png", clean_name));
     tokio::task::spawn_blocking(move || -> Result<bool, String> {
-        let _ = std::fs::create_dir_all(&out_dir);
+        std::fs::create_dir_all(&out_dir).map_err(|e| format!("创建自检截图目录失败: {e}"))?;
         let rgba = capture_rect_rgba(rect)?;
         rgba.save(&out_path)
             .map_err(|e| format!("保存自检截图失败: {}", e))?;
@@ -8699,9 +8734,10 @@ async fn selftest_preview_hud(
         let max_h = max_height
             .unwrap_or(HUD_DEFAULT_MAX_HEIGHT)
             .clamp(HUD_MIN_HEIGHT, HUD_MAX_HEIGHT);
-        let vis_h = visible_height.unwrap_or(max_h).clamp(80, max_h);
+        let vis_h = visible_height.unwrap_or(max_h).clamp(80, max_h + 72);
         st.hud_visible_height.store(vis_h as u64, Ordering::SeqCst);
-        let (_, phys_rect) = compute_hud_geometry_clamped(&hud_win, &st, 120, 120, w, max_h, vis_h);
+        let (geom, phys_rect) = compute_hud_geometry_clamped(&hud_win, &st, 120, 120, w, max_h, vis_h);
+        let _ = app_c.emit_to("hud", "hud-geometry-updated", geom);
         disable_dwm_transitions(&hud_win);
         apply_hud_window_rect_no_activate(&hud_win, &phys_rect, true);
         show_hud_window_no_activate(&hud_win, !is_interactive, true);
@@ -8773,6 +8809,52 @@ async fn selftest_preview_radar(
         let _ = app.emit_to("radar", "radar-hidden", true);
     }
     Ok(shown)
+}
+
+#[tauri::command]
+async fn selftest_preview_peek(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    show: bool,
+    payload: Option<QuickPeekPayload>,
+) -> Result<bool, String> {
+    if !state.selftest_mode {
+        return Ok(false);
+    }
+    state.selftest_overlay_lock.store(show, Ordering::SeqCst);
+    state.peek_visible.store(show, Ordering::SeqCst);
+    if let Some(p) = payload {
+        if let Ok(mut g) = state.last_peek_payload.lock() {
+            *g = p.clone();
+        }
+        let _ = app.emit_to("peek", "quick-peek-updated", p);
+    } else if !show {
+        let mut hidden_p = QuickPeekPayload::default();
+        hidden_p.visible = false;
+        let _ = app.emit_to("peek", "quick-peek-updated", hidden_p);
+    }
+
+    let app_c = app.clone();
+    on_main_thread(&app, move || {
+        let st = app_c.state::<AppState>();
+        let Some(peek_win) = app_c.get_webview_window("peek") else {
+            return false;
+        };
+        if !show {
+            hide_hud_window_cleanly(&peek_win);
+            return true;
+        }
+        let h = st
+            .peek_height
+            .load(Ordering::Relaxed)
+            .clamp(PEEK_MIN_HEIGHT as u64, PEEK_MAX_HEIGHT as u64) as u32;
+        let phys_rect = compute_peek_window_rect(&peek_win, &app_c, &st, h);
+        disable_dwm_transitions(&peek_win);
+        apply_hud_window_rect_no_activate(&peek_win, &phys_rect, true);
+        show_hud_window_no_activate(&peek_win, true, true);
+        true
+    })
+    .await
 }
 
 #[tauri::command]
@@ -8935,7 +9017,11 @@ pub fn run() {
         selftest_overlay_lock: AtomicBool::new(false),
     };
 
-    tauri::Builder::default()
+    let mut builder = tauri::Builder::default();
+    if selftest_mode {
+        builder = builder.append_invoke_initialization_script("window.__SP_SELF_TEST__ = true;");
+    }
+    builder
         .manage(initial_state)
         .plugin(tauri_plugin_dialog::init())
         .on_window_event(|window, event| {
@@ -9414,6 +9500,7 @@ pub fn run() {
             capture_selftest_screenshot,
             selftest_preview_hud,
             selftest_preview_radar,
+            selftest_preview_peek,
             finish_selftest,
         ])
         .run(tauri::generate_context!())
@@ -9738,6 +9825,7 @@ mod security_audit_tests {
                 updated_at_ms: 0,
                 segments: vec![],
                 trail_incremental: false,
+                trail_start_ms: None,
             },
             tracking_availability: crate::minimap_tracker::TrackingAvailabilityPayload::default(),
             navigation_state: crate::navigation::NavigationStatePayload::default(),

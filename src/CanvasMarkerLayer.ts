@@ -20,6 +20,7 @@ export interface MarkerStack {
   deferredReason?: string;
   firstPassword: string | null;
   priority: number;
+  baseSize?: number;
   forceShowElevationBadge?: boolean;
 }
 
@@ -50,6 +51,13 @@ interface ScreenEntry {
 type SpriteState = 'normal' | 'collected' | 'selected' | 'hover';
 type SpriteElevationBadge = 'none' | 'air' | 'high' | 'indoor' | 'low' | 'low_bl' | 'unknown';
 
+interface BakedSprite {
+  canvas: HTMLCanvasElement;
+  lodSize: number;
+  logicalTotal: number;
+  lastFrame: number;
+}
+
 const GRID_CELL = 64;
 const MAX_CANVAS_DPR = 2.0;
 const MAX_SPRITE_CACHE_ENTRIES = 320;
@@ -74,7 +82,9 @@ export class CanvasMarkerLayer {
   private paused = false;
 
   private loadedImages = new Map<string, HTMLImageElement>();
-  private spriteCache = new Map<string, HTMLCanvasElement>();
+  private spriteCache = new Map<string, BakedSprite>();
+  private frame = 0;
+  private overlayPillCache = new Map<string, { canvas: HTMLCanvasElement; logicalW: number; logicalH: number }>();
   private spriteLoadPromise: Promise<void>;
 
   private grid = new Map<number, ScreenEntry[]>();
@@ -177,7 +187,7 @@ export class CanvasMarkerLayer {
 
   private clearSpriteCacheForUrl(url: string): void {
     if (this.spriteCache.size === 0) return;
-    for (const [key, canvas] of this.spriteCache) {
+    for (const [key, { canvas }] of this.spriteCache) {
       const colonIdx = key.indexOf(':');
       const itemId = colonIdx > 0 ? key.slice(0, colonIdx) : key;
       if (getVisualSpec(itemId).iconUrl === url) {
@@ -298,11 +308,105 @@ export class CanvasMarkerLayer {
   }
 
   private clearSpriteCache(): void {
-    for (const cv of this.spriteCache.values()) {
+    for (const { canvas: cv } of this.spriteCache.values()) {
       cv.width = 0;
       cv.height = 0;
     }
     this.spriteCache.clear();
+    for (const entry of this.overlayPillCache.values()) {
+      entry.canvas.width = 0;
+      entry.canvas.height = 0;
+    }
+    this.overlayPillCache.clear();
+  }
+
+  private getOrBakeOverlayPill(
+    kind: 'stack' | 'pwd' | 'clock',
+    text: string,
+    dpr: number,
+  ): { canvas: HTMLCanvasElement; logicalW: number; logicalH: number } {
+    const key = `${kind}:${text}:${dpr}`;
+    const cached = this.overlayPillCache.get(key);
+    if (cached && cached.canvas.width > 0) return cached;
+
+    if (this.overlayPillCache.size >= 192) {
+      let evicted = 0;
+      for (const [k, v] of this.overlayPillCache) {
+        v.canvas.width = 0;
+        v.canvas.height = 0;
+        this.overlayPillCache.delete(k);
+        if (++evicted >= 48) break;
+      }
+    }
+
+    const pad = 2;
+    let logicalW: number;
+    let logicalH: number;
+    const off = document.createElement('canvas');
+
+    if (kind === 'clock') {
+      const br = Number(text) || 6;
+      const d = Math.ceil((br + 1.5 + pad) * 2);
+      logicalW = d;
+      logicalH = d;
+      off.width = Math.ceil(logicalW * dpr);
+      off.height = Math.ceil(logicalH * dpr);
+      const c = off.getContext('2d')!;
+      c.scale(dpr, dpr);
+      const cx = logicalW / 2;
+      const cy = logicalH / 2;
+      c.beginPath();
+      c.arc(cx, cy, br + 1.1, 0, Math.PI * 2);
+      c.fillStyle = 'rgba(5, 8, 15, 0.94)';
+      c.fill();
+      c.beginPath();
+      c.arc(cx, cy, br, 0, Math.PI * 2);
+      c.fillStyle = '#f59e0b';
+      c.fill();
+      c.beginPath();
+      c.moveTo(cx, cy - br * 0.54);
+      c.lineTo(cx, cy);
+      c.lineTo(cx + br * 0.42, cy + br * 0.24);
+      c.strokeStyle = '#0e1015';
+      c.lineWidth = 1.55;
+      c.lineCap = 'round';
+      c.lineJoin = 'round';
+      c.stroke();
+    } else if (kind === 'stack') {
+      const pw = text.length > 2 ? 22 : 18;
+      const ph = 14.5;
+      logicalW = Math.ceil(pw + pad * 2);
+      logicalH = Math.ceil(ph + pad * 2);
+      off.width = Math.ceil(logicalW * dpr);
+      off.height = Math.ceil(logicalH * dpr);
+      const c = off.getContext('2d')!;
+      c.scale(dpr, dpr);
+      drawRoundedPill(c, pad, pad, pw, ph, '#141821', 'rgba(226, 232, 240, 0.34)', 1.1);
+      c.font = '700 9.5px "Segoe UI", "Microsoft YaHei", sans-serif';
+      c.fillStyle = '#f1f5f9';
+      c.textAlign = 'center';
+      c.textBaseline = 'middle';
+      c.fillText(text, pad + pw / 2, pad + ph / 2 + 0.5);
+    } else {
+      const pw = 36;
+      const ph = 15;
+      logicalW = Math.ceil(pw + pad * 2);
+      logicalH = Math.ceil(ph + pad * 2);
+      off.width = Math.ceil(logicalW * dpr);
+      off.height = Math.ceil(logicalH * dpr);
+      const c = off.getContext('2d')!;
+      c.scale(dpr, dpr);
+      drawRoundedPill(c, pad, pad, pw, ph, '#991b1b', 'rgba(254, 226, 226, 0.32)', 1.0);
+      c.font = '700 10px ui-monospace, "Cascadia Code", Consolas, monospace';
+      c.fillStyle = '#fef2f2';
+      c.textAlign = 'center';
+      c.textBaseline = 'middle';
+      c.fillText(text, pad + pw / 2, pad + ph / 2 + 0.5);
+    }
+
+    const res = { canvas: off, logicalW, logicalH };
+    this.overlayPillCache.set(key, res);
+    return res;
   }
 
   private getOrBakeSprite(
@@ -310,25 +414,28 @@ export class CanvasMarkerLayer {
     state: SpriteState,
     drawSize: number,
     badgeKey: SpriteElevationBadge,
-  ): { canvas: HTMLCanvasElement; lodSize: number; logicalTotal: number } {
+    dpr = Math.min(window.devicePixelRatio || 1, MAX_CANVAS_DPR),
+  ): BakedSprite {
     // 2 fixed LOD tiers (32px / 44px) prevent mid-zoom sprite cache thrashing & re-bake stalls
     // across the entire zoom range while remaining razor-sharp at up to 2x DPR.
     const lodSize = drawSize <= 33 ? 32 : 44;
-    const dpr = Math.min(window.devicePixelRatio || 1, MAX_CANVAS_DPR);
     const total = lodSize + SPRITE_PAD * 2;
-    const key = `${itemId}:${state}:${badgeKey}:${lodSize}:${dpr.toFixed(1)}`;
+    const key = `${itemId}:${state}:${badgeKey}:${lodSize}:${dpr}`;
     const existing = this.spriteCache.get(key);
-    if (existing && existing.width > 0 && existing.height > 0) {
-      // O(1) LRU touch
-      this.spriteCache.delete(key);
-      this.spriteCache.set(key, existing);
-      return { canvas: existing, lodSize, logicalTotal: total };
+    if (existing && existing.canvas.width > 0 && existing.canvas.height > 0) {
+      // Identical items share a sprite. Touch the LRU once per frame, not once per marker.
+      if (existing.lastFrame !== this.frame) {
+        existing.lastFrame = this.frame;
+        this.spriteCache.delete(key);
+        this.spriteCache.set(key, existing);
+      }
+      return existing;
     }
 
     // True LRU eviction (evict oldest 48 entries instead of nuking the entire cache mid-zoom)
     if (this.spriteCache.size >= MAX_SPRITE_CACHE_ENTRIES) {
       let evicted = 0;
-      for (const [oldKey, oldCanvas] of this.spriteCache) {
+      for (const [oldKey, { canvas: oldCanvas }] of this.spriteCache) {
         oldCanvas.width = 0;
         oldCanvas.height = 0;
         this.spriteCache.delete(oldKey);
@@ -472,8 +579,9 @@ export class CanvasMarkerLayer {
     }
 
     c.restore();
-    this.spriteCache.set(key, off);
-    return { canvas: off, lodSize, logicalTotal: total };
+    const baked = { canvas: off, lodSize, logicalTotal: total, lastFrame: this.frame };
+    this.spriteCache.set(key, baked);
+    return baked;
   }
 
   public renderNow(): void {
@@ -482,6 +590,7 @@ export class CanvasMarkerLayer {
     const t0 = performance.now();
     const size = this.map.getSize();
     if (size.x <= 0 || size.y <= 0) return;
+    this.frame++;
 
     const dpr = Math.min(window.devicePixelRatio || 1, MAX_CANVAS_DPR);
     const targetW = Math.ceil(size.x * dpr);
@@ -507,14 +616,13 @@ export class CanvasMarkerLayer {
     let deferredHover: { entry: ScreenEntry; drawSize: number } | null = null;
     let deferredSelected: { entry: ScreenEntry; drawSize: number } | null = null;
 
-    // Inline CRS.Simple affine projection computed ONCE per frame (zero per-marker L.Point allocations)
+    // Leaflet rounds container points. Sampling a second point to infer scale
+    // magnifies that rounding into a multi-pixel error near the far map edge.
     const p0 = this.map.latLngToContainerPoint([0, 0]);
-    const pLng = this.map.latLngToContainerPoint([0, 1000]);
-    const pLat = this.map.latLngToContainerPoint([1000, 0]);
     const ox = p0.x;
     const oy = p0.y;
-    const sx = (pLng.x - ox) * 0.001;
-    const sy = (pLat.y - oy) * 0.001;
+    const sx = L.CRS.Simple.scale(this.map.getZoom());
+    const sy = -sx;
     const minX = -margin;
     const maxX = size.x + margin;
     const minY = -margin;
@@ -528,16 +636,17 @@ export class CanvasMarkerLayer {
         continue;
       }
 
-      const vis = getVisualSpec(st.rep.itemId);
+      const baseSize = st.baseSize ?? getVisualSpec(st.rep.itemId).baseSize;
       const isSelected =
         this.selectedId !== null &&
-        (st.rep.id === this.selectedId || st.items.some((x) => x.id === this.selectedId));
+        (st.rep.id === this.selectedId ||
+          (st.items.length > 1 && st.items.some((x) => x.id === this.selectedId)));
       const isHovered = this.hoveredKey !== null && st.key === this.hoveredKey;
       const hoverEase = isHovered
         ? easeOutBezier(Math.min(1, (t0 - this.hoverAnimStart) / 145))
         : 0;
       const drawSize =
-        vis.baseSize * zScale * (isSelected ? 1.15 : isHovered ? 1.0 + 0.12 * hoverEase : 1.0);
+        baseSize * zScale * (isSelected ? 1.15 : isHovered ? 1.0 + 0.12 * hoverEase : 1.0);
       const entry: ScreenEntry = { stack: st, x: px, y: py, radius: Math.max(14, drawSize * 0.54) };
       this.screenEntries.push(entry);
 
@@ -550,14 +659,14 @@ export class CanvasMarkerLayer {
         continue;
       }
 
-      this.drawEntry(ctx, entry, drawSize, st.isCollected ? 'collected' : 'normal');
+      this.drawEntry(ctx, entry, drawSize, st.isCollected ? 'collected' : 'normal', dpr);
     }
 
     if (deferredHover) {
-      this.drawEntry(ctx, deferredHover.entry, deferredHover.drawSize, 'hover');
+      this.drawEntry(ctx, deferredHover.entry, deferredHover.drawSize, 'hover', dpr);
     }
     if (deferredSelected) {
-      this.drawEntry(ctx, deferredSelected.entry, deferredSelected.drawSize, 'selected');
+      this.drawEntry(ctx, deferredSelected.entry, deferredSelected.drawSize, 'selected', dpr);
     }
 
     if (this.hoveredKey && t0 - this.hoverAnimStart < 155) {
@@ -572,6 +681,7 @@ export class CanvasMarkerLayer {
     entry: ScreenEntry,
     drawSize: number,
     state: SpriteState,
+    dpr: number,
   ): void {
     const st = entry.stack;
     let badgeKey: SpriteElevationBadge = 'none';
@@ -584,6 +694,7 @@ export class CanvasMarkerLayer {
       state,
       drawSize,
       badgeKey,
+      dpr,
     );
     const scaledTotal = logicalTotal * (drawSize / lodSize);
     ctx.drawImage(
@@ -596,59 +707,32 @@ export class CanvasMarkerLayer {
 
     const half = drawSize / 2;
 
-    // Deferred CLOCK corner badge at 4:30 bottom-right (uncollected only; zero collision with 10:30/12:00/1:30/6:00)
+    // Pre-baked offscreen sprites for deferred clock, stack count (×N), and 4-digit passcode pills:
+    // eliminates per-marker ctx.font re-parsing, ctx.fillText, and path rasterization inside 60fps renderNow!
     if (st.isDeferred && !st.isCollected) {
+      const br = Math.round(Math.max(5.2, Math.min(7.0, drawSize * 0.18)) * 2) / 2;
+      const pill = this.getOrBakeOverlayPill('clock', String(br), dpr);
       const bx = entry.x + half * 0.62;
       const by = entry.y + half * 0.62;
-      const br = Math.max(5.2, Math.min(7.0, drawSize * 0.18));
-      ctx.save();
-      ctx.beginPath();
-      ctx.arc(bx, by, br + 1.1, 0, Math.PI * 2);
-      ctx.fillStyle = 'rgba(5, 8, 15, 0.94)';
-      ctx.fill();
-      ctx.beginPath();
-      ctx.arc(bx, by, br, 0, Math.PI * 2);
-      ctx.fillStyle = '#f59e0b';
-      ctx.fill();
-      ctx.beginPath();
-      ctx.moveTo(bx, by - br * 0.54);
-      ctx.lineTo(bx, by);
-      ctx.lineTo(bx + br * 0.42, by + br * 0.24);
-      ctx.strokeStyle = '#0e1015';
-      ctx.lineWidth = 1.55;
-      ctx.lineCap = 'round';
-      ctx.lineJoin = 'round';
-      ctx.stroke();
-      ctx.restore();
+      ctx.drawImage(pill.canvas, bx - pill.logicalW / 2, by - pill.logicalH / 2, pill.logicalW, pill.logicalH);
     }
 
-    // Co-located stack count badge (×N) — flat clean dark pill
     if (st.items.length > 1) {
-      const label = `×${st.items.length}`;
+      const pill = this.getOrBakeOverlayPill('stack', `×${st.items.length}`, dpr);
       const bx = entry.x + half * 0.70;
       const by = entry.y - half * 0.70;
-      const pw = label.length > 2 ? 22 : 18;
-      const ph = 14.5;
-      drawRoundedPill(ctx, bx - pw / 2, by - ph / 2, pw, ph, '#141821', 'rgba(226, 232, 240, 0.34)', 1.1);
-      ctx.font = '700 9.5px "Segoe UI", "Microsoft YaHei", sans-serif';
-      ctx.fillStyle = '#f1f5f9';
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'middle';
-      ctx.fillText(label, bx, by + 0.5);
+      ctx.drawImage(pill.canvas, bx - pill.logicalW / 2, by - pill.logicalH / 2, pill.logicalW, pill.logicalH);
     }
 
-    // 4-digit passcode capsule under safes / locked puzzles — clean high-contrast flat badge
     if (st.firstPassword) {
-      const pw = 36;
-      const ph = 15;
-      const px = entry.x - pw / 2;
-      const py = entry.y + half + 1;
-      drawRoundedPill(ctx, px, py, pw, ph, '#991b1b', 'rgba(254, 226, 226, 0.32)', 1.0);
-      ctx.font = '700 10px ui-monospace, "Cascadia Code", Consolas, monospace';
-      ctx.fillStyle = '#fef2f2';
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'middle';
-      ctx.fillText(st.firstPassword, entry.x, py + ph / 2 + 0.5);
+      const pill = this.getOrBakeOverlayPill('pwd', st.firstPassword, dpr);
+      ctx.drawImage(
+        pill.canvas,
+        entry.x - pill.logicalW / 2,
+        entry.y + half - 1,
+        pill.logicalW,
+        pill.logicalH,
+      );
     }
   }
 
@@ -694,9 +778,12 @@ export class CanvasMarkerLayer {
         if (!bucket) continue;
         for (let i = bucket.length - 1; i >= 0; i--) {
           const entry = bucket[i];
-          const dist = Math.hypot(entry.x - x, entry.y - y);
-          if (dist <= entry.radius + 3) {
-            const score = dist - entry.stack.priority * 0.015;
+          const hitR = entry.radius + 3;
+          const dxPx = entry.x - x;
+          const dyPx = entry.y - y;
+          const distSq = dxPx * dxPx + dyPx * dyPx;
+          if (distSq <= hitR * hitR) {
+            const score = Math.sqrt(distSq) - entry.stack.priority * 0.015;
             if (score < bestScore) {
               bestScore = score;
               best = entry;
@@ -709,7 +796,7 @@ export class CanvasMarkerLayer {
   }
 
   private isEventOverUiOverlay(target: EventTarget | null): boolean {
-    if (!(target instanceof HTMLElement)) return false;
+    if (!(target instanceof Element)) return false;
     return Boolean(target.closest('.sp-sewer-entry, .sp-canvas-tooltip'));
   }
 

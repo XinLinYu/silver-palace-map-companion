@@ -13,6 +13,8 @@ import {
   t,
 } from './i18n';
 import { getVisualSpec, packAssetUrl } from './markerVisuals';
+import { iconHtml } from './icons';
+import { mergePlayerTrail } from './playerTrail';
 import {
   STACK_MERGE_RADIUS_PX,
   buildMarkerStaticHaystack,
@@ -111,8 +113,9 @@ export class MapCanvas {
   private lastNotifiedHasPose: boolean | null = null;
   private trackCanvasDirty = false;
   private lastTrackRenderMs = 0;
-  private trackBuckets: Array<Array<{ pts: Array<{ x: number; y: number }>; idx: number }>> =
-    Array.from({ length: 16 }, () => []);
+  // Flat zero-allocation reusable buffers for 60fps Catmull-Rom trail rendering
+  private trackSegX: number[] = [];
+  private trackSegY: number[] = [];
 
   private visibleMarkersMap = new Map<string, { marker: MarkerRecord; latLng: L.LatLng }>();
 
@@ -244,6 +247,7 @@ export class MapCanvas {
 
     this.map.on('move zoom viewreset resize', this.scheduleTrackRedraw);
     this.map.on('move zoom viewreset resize', this.updateSyncMaskOverlay);
+    this.map.on('zoomend', () => this.fitSewerLabels());
 
     this.setupWheelZoom();
     this.setupBoxSelect();
@@ -437,37 +441,7 @@ export class MapCanvas {
     if (pose.matched && !this.isPlayablePose(pose)) {
       return;
     }
-    if (pose.trailIncremental && this.playerPose && this.playerPose.segments.length > 0) {
-      const prevSegs = this.playerPose.segments;
-      for (let s = 0; s < pose.segments.length; s++) {
-        const deltaSeg = pose.segments[s];
-        if (!deltaSeg || deltaSeg.points.length === 0) continue;
-        const tailSeg = prevSegs[prevSegs.length - 1];
-        if (
-          tailSeg &&
-          !pose.teleported &&
-          tailSeg.targetKind === deltaSeg.targetKind &&
-          tailSeg.sceneId === deltaSeg.sceneId &&
-          tailSeg.floorId === deltaSeg.floorId
-        ) {
-          for (let i = 0; i < deltaSeg.points.length; i++) {
-            tailSeg.points.push(deltaSeg.points[i]);
-          }
-          if (tailSeg.points.length > 7400) {
-            tailSeg.points.splice(0, tailSeg.points.length - 7200);
-          }
-        } else {
-          prevSegs.push({ ...deltaSeg, points: [...deltaSeg.points] });
-        }
-      }
-      this.playerPose = {
-        ...pose,
-        segments: prevSegs,
-        trailIncremental: false,
-      };
-    } else {
-      this.playerPose = pose;
-    }
+    this.playerPose = mergePlayerTrail(this.playerPose, pose, this.trailWindowMinutes);
     if (forceCenter) {
       this.followLocked = true;
     }
@@ -602,7 +576,7 @@ export class MapCanvas {
 
     this.container.addEventListener('mousedown', (e) => {
       if (!e.shiftKey || e.button !== 0) return;
-      if (e.target instanceof HTMLElement && e.target.closest('.sp-sewer-entry')) return;
+      if (e.target instanceof Element && e.target.closest('.sp-sewer-entry')) return;
       e.preventDefault();
       e.stopPropagation();
       this.map.dragging.disable();
@@ -692,7 +666,6 @@ export class MapCanvas {
     const indoorMap = new Map<string, MarkerRecord[]>();
     for (let i = 0; i < pack.markers.length; i++) {
       const m = pack.markers[i];
-      this.searchHaystackById.set(m.id, buildMarkerStaticHaystack(m));
       if (!m.indoor) {
         surface.push(m);
         this.markerLatLngById.set(m.id, L.latLng(m.pos[0], m.pos[1]));
@@ -937,6 +910,16 @@ export class MapCanvas {
     }
   }
 
+  // Normal searches already supply the ID set from the app's index. Only build
+  // the fallback strings when a caller actually searches without that index.
+  private searchText(marker: MarkerRecord): string {
+    const cached = this.searchHaystackById.get(marker.id);
+    if (cached !== undefined) return cached;
+    const text = buildMarkerStaticHaystack(marker);
+    this.searchHaystackById.set(marker.id, text);
+    return text;
+  }
+
   private hasAnyMatchingMarkerUnclipped(): boolean {
     if (!this.pack) return false;
     const layerMarkers = this.getActiveLayerMarkers();
@@ -953,7 +936,7 @@ export class MapCanvas {
         if (this.searchMatchIdSet) {
           if (!this.searchMatchIdSet.has(m.id)) continue;
         } else {
-          const staticHay = this.searchHaystackById.get(m.id) ?? buildMarkerStaticHaystack(m);
+          const staticHay = this.searchText(m);
           if (!markerMatchesSearchQuery(m, this.searchQuery, staticHay, elev, this.customNotes[m.id])) {
             continue;
           }
@@ -1305,6 +1288,19 @@ export class MapCanvas {
     }, 90);
   }
 
+  private fitSewerLabels(): void {
+    const entries = this.entryLayer.getLayers() as L.Marker[];
+    if (entries.length < 2) return;
+    const points = entries.map((m) => this.map.latLngToLayerPoint(m.getLatLng()));
+    const badges = entries.map((m) => m.getElement()?.querySelector<HTMLElement>('.sp-sewer-entry'));
+    const widths = badges.map((el) => (el?.querySelector('span')?.offsetWidth ?? 0) + 22);
+    badges.forEach((el, i) => {
+      const crowded = points.some((p, j) => j !== i &&
+        Math.abs(p.y - points[i].y) < 32 && Math.abs(p.x - points[i].x) < (widths[i] + widths[j]) / 2 + 4);
+      el?.classList.toggle('is-compact', crowded);
+    });
+  }
+
   private renderSewerEntries(): void {
     this.entryLayer.clearLayers();
     this.hideSewerEntryPreview(true);
@@ -1325,10 +1321,11 @@ export class MapCanvas {
         const m = L.marker(entry.pos, {
           icon: L.divIcon({
             className: '',
-            html: `<div class="sp-sewer-entry" title="${escapeHtml(t('map.sewerBadgeTitle', { name: fullName }))}">${escapeHtml(t('map.sewerBadge', { name: shortName }))}</div>`,
+            html: `<div class="sp-sewer-entry" title="${escapeHtml(t('map.sewerBadgeTitle', { name: fullName }))}">${iconHtml('layers', 14)}<span>${escapeHtml(t('map.sewerBadge', { name: shortName }))}</span></div>`,
             iconSize: [0, 0],
           }),
           zIndexOffset: 200,
+          riseOnHover: true,
         });
         m.on('click', (ev) => {
           L.DomEvent.stopPropagation(ev);
@@ -1352,6 +1349,7 @@ export class MapCanvas {
         m.addTo(this.entryLayer);
       }
     }
+    this.fitSewerLabels();
   }
 
   public renderMarkers(): void {
@@ -1416,7 +1414,7 @@ export class MapCanvas {
         if (this.searchMatchIdSet) {
           if (!this.searchMatchIdSet.has(m.id)) continue;
         } else {
-          const staticHay = this.searchHaystackById.get(m.id) ?? buildMarkerStaticHaystack(m);
+          const staticHay = this.searchText(m);
           if (
             !markerMatchesSearchQuery(m, this.searchQuery, staticHay, elev, this.customNotes[m.id])
           ) {
@@ -1492,47 +1490,80 @@ export class MapCanvas {
       STACK_MERGE_RADIUS_PX,
     );
 
-    const stacks: MarkerStack[] = [];
-    for (const cluster of clusters) {
-      // Order co-located stacked markers from highest elevation to lowest (reusing cached elev)
-      const sortedPairs = cluster.items
-        .map((entry, idx) => ({
-          entry,
-          idx,
-          elev: entry.elev,
-        }))
-        .sort((a, b) =>
-          b.elev.sortRank !== a.elev.sortRank ? b.elev.sortRank - a.elev.sortRank : a.idx - b.idx,
-        );
-      const items = sortedPairs.map((p) => p.entry.marker);
-      const itemElevations = sortedPairs.map((p) => p.elev);
+    const stacks: MarkerStack[] = new Array(clusters.length);
+    const showcaseId = this.guideShowcaseOverride?.markerId ?? null;
+    const forceShowGuideBadge = Boolean(this.guideShowcaseOverride?.forceShowElevationBadge);
 
-      const showcaseId = this.guideShowcaseOverride?.markerId ?? null;
-      const repIdx = (() => {
+    for (let ci = 0; ci < clusters.length; ci++) {
+      const cluster = clusters[ci];
+      const clItems = cluster.items;
+      let items: MarkerRecord[];
+      let itemElevations: ReturnType<typeof resolveMarkerElevation>[];
+      let repEntry: (typeof clItems)[number];
+      let repElevation: ReturnType<typeof resolveMarkerElevation>;
+
+      if (clItems.length === 1) {
+        // Zero-allocation fast path for ~90% of stacks (single marker, no sorting needed)
+        repEntry = clItems[0];
+        items = [repEntry.marker];
+        repElevation = repEntry.elev;
+        itemElevations = [repElevation];
+      } else {
+        // Order co-located stacked markers from highest elevation to lowest (reusing cached elev)
+        const sortedPairs = clItems
+          .map((entry, idx) => ({
+            entry,
+            idx,
+            elev: entry.elev,
+          }))
+          .sort((a, b) =>
+            b.elev.sortRank !== a.elev.sortRank ? b.elev.sortRank - a.elev.sortRank : a.idx - b.idx,
+          );
+        items = sortedPairs.map((p) => p.entry.marker);
+        itemElevations = sortedPairs.map((p) => p.elev);
+
+        let repIdx = 0;
         if (showcaseId) {
           const showIdx = items.findIndex((x) => x.id === showcaseId);
-          if (showIdx >= 0) return showIdx;
+          if (showIdx >= 0) repIdx = showIdx;
+        } else if (this.selectedId) {
+          const selIdx = items.findIndex((x) => x.id === this.selectedId);
+          if (selIdx >= 0) {
+            repIdx = selIdx;
+          } else {
+            const uncolIdx = items.findIndex((x) => !this.collectedSet.has(x.id));
+            if (uncolIdx >= 0) repIdx = uncolIdx;
+          }
+        } else {
+          const uncolIdx = items.findIndex((x) => !this.collectedSet.has(x.id));
+          if (uncolIdx >= 0) repIdx = uncolIdx;
         }
-        const selIdx = items.findIndex((x) => x.id === this.selectedId);
-        if (selIdx >= 0) return selIdx;
-        const uncolIdx = items.findIndex((x) => !this.collectedSet.has(x.id));
-        if (uncolIdx >= 0) return uncolIdx;
-        return 0;
-      })();
-      const repEntry = sortedPairs[repIdx].entry;
+        repEntry = sortedPairs[repIdx].entry;
+        repElevation = itemElevations[repIdx];
+      }
+
       const rep = repEntry.marker;
-      const repElevation = itemElevations[repIdx];
       const isShowcased = showcaseId !== null && rep.id === showcaseId;
       const isCollected = isShowcased ? false : this.collectedSet.has(rep.id);
-      const forceShowElevationBadge =
-        isShowcased && Boolean(this.guideShowcaseOverride?.forceShowElevationBadge);
+      const forceShowElevationBadge = isShowcased && forceShowGuideBadge;
       const isDeferred =
         !isCollected && Object.prototype.hasOwnProperty.call(this.deferredMap, rep.id);
       const deferredReason = isDeferred ? (this.deferredMap[rep.id] ?? '') : '';
       const vis = getVisualSpec(rep.itemId);
-      const firstPassword =
-        items.find((x) => x.passwords.length > 0 && !this.collectedSet.has(x.id))?.passwords[0] ??
-        null;
+      let firstPassword: string | null = null;
+      if (items.length === 1) {
+        if (rep.passwords.length > 0 && !isCollected) {
+          firstPassword = rep.passwords[0];
+        }
+      } else {
+        for (let k = 0; k < items.length; k++) {
+          const x = items[k];
+          if (x.passwords.length > 0 && !this.collectedSet.has(x.id)) {
+            firstPassword = x.passwords[0];
+            break;
+          }
+        }
+      }
       const priority =
         rep.itemId === 'chest_safe'
           ? 400
@@ -1544,7 +1575,7 @@ export class MapCanvas {
                 ? 120
                 : 20;
 
-      stacks.push({
+      stacks[ci] = {
         key: cluster.key,
         latLng: repEntry.latLng,
         items,
@@ -1556,8 +1587,9 @@ export class MapCanvas {
         deferredReason,
         firstPassword,
         priority,
+        baseSize: vis.baseSize,
         forceShowElevationBadge,
-      });
+      };
     }
 
     this.lastRenderedStacks = stacks;
@@ -1652,14 +1684,12 @@ export class MapCanvas {
     ctx.clearRect(0, 0, size.x, size.y);
     this.trackCanvasDirty = true;
 
-    // Inline CRS.Simple affine projection computed once per frame (0 L.Point allocations)
+    // Match the marker canvas at fractional zoom without rounding the scale.
     const pOrigin = this.map.latLngToContainerPoint([0, 0]);
-    const pLng = this.map.latLngToContainerPoint([0, 1000]);
-    const pLat = this.map.latLngToContainerPoint([1000, 0]);
     const ox = pOrigin.x;
     const oy = pOrigin.y;
-    const sx = (pLng.x - ox) * 0.001;
-    const sy = (pLat.y - oy) * 0.001;
+    const sx = L.CRS.Simple.scale(this.map.getZoom());
+    const sy = -sx;
 
     // 0. Active tracking dashed guide line & target halo ring
     if (navTargetOnActiveView) {
@@ -1743,18 +1773,12 @@ export class MapCanvas {
         (ay >= -cullMargin || by >= -cullMargin) &&
         (ay <= maxYBound || by <= maxYBound);
 
-      // 16 age buckets (0 = oldest, 15 = newest) reused across frames to eliminate GC churn
+      // Build each visible curve once. Reuse the same paths for the outline and the age bands.
       const BUCKETS = 16;
-      const bucketCurveIndices = this.trackBuckets;
-      for (let b = 0; b < BUCKETS; b++) {
-        bucketCurveIndices[b].length = 0;
-      }
-
-      // Pass 1: Single batched dark grounding outline for all visible segments
-      ctx.strokeStyle = 'rgba(10, 14, 22, 0.72)';
-      ctx.lineWidth = 5.6;
-      ctx.beginPath();
-      let hasOutline = false;
+      const paths = new Array<Path2D | undefined>(BUCKETS);
+      const flatX = this.trackSegX;
+      const flatY = this.trackSegY;
+      const invWindowMs = 1 / windowMs;
 
       for (let si = 0; si < pose.segments.length; si++) {
         const seg = pose.segments[si];
@@ -1772,8 +1796,8 @@ export class MapCanvas {
         }
         if (lo >= rawPts.length) continue;
 
-        // Project + screen-space decimate micro-segments (< 1.8px) while preserving endpoints
-        const decPts: Array<{ x: number; y: number; ageFrac: number }> = [];
+        flatX.length = 0;
+        flatY.length = 0;
         let minX = Infinity;
         let maxX = -Infinity;
         let minY = Infinity;
@@ -1784,25 +1808,22 @@ export class MapCanvas {
           const rp = rawPts[k];
           const px = ox + rp.lng * sx;
           const py = oy + rp.lat * sy;
-          if (decPts.length > 0 && k < lastRawIdx) {
-            const prev = decPts[decPts.length - 1];
-            const dx = px - prev.x;
-            const dy = py - prev.y;
+          const curLen = flatX.length;
+          if (curLen > 0 && k < lastRawIdx) {
+            const dx = px - flatX[curLen - 1];
+            const dy = py - flatY[curLen - 1];
             if (dx * dx + dy * dy < 3.24) continue; // < 1.8px screen distance
           }
           if (px < minX) minX = px;
           if (px > maxX) maxX = px;
           if (py < minY) minY = py;
           if (py > maxY) maxY = py;
-          decPts.push({
-            x: px,
-            y: py,
-            ageFrac: Math.max(0, Math.min(1, (rp.timestampMs - cutoff) / windowMs)),
-          });
+          flatX.push(px);
+          flatY.push(py);
         }
 
         // Seamlessly bridge active segment tail to live player position
-        if (si === lastActiveSegIdx && poseOnActiveView && pose.latLng && decPts.length >= 1) {
+        if (si === lastActiveSegIdx && poseOnActiveView && pose.latLng && flatX.length > 0) {
           const tailRaw = rawPts[lastRawIdx];
           const gap = Math.hypot(pose.latLng[0] - tailRaw.lat, pose.latLng[1] - tailRaw.lng);
           if (gap > 0.15 && gap <= 14.0) {
@@ -1812,45 +1833,58 @@ export class MapCanvas {
             if (px > maxX) maxX = px;
             if (py < minY) minY = py;
             if (py > maxY) maxY = py;
-            decPts.push({ x: px, y: py, ageFrac: 1 });
+            flatX.push(px);
+            flatY.push(py);
           }
         }
 
-        const n = decPts.length;
-        if (n < 2) continue;
-        if (maxX < -cullMargin || minX > maxXBound || maxY < -cullMargin || minY > maxYBound) {
+        const n = flatX.length;
+        if (n < 2 || maxX < -cullMargin || minX > maxXBound || maxY < -cullMargin || minY > maxYBound) {
           continue;
         }
 
-        let inRun = false;
+        // Linear age interpolation across decimated points (avoids allocating per-point age objects)
+        const tStart = Math.max(0, Math.min(1, (rawPts[lo].timestampMs - cutoff) * invWindowMs));
+        const tEnd = Math.max(0, Math.min(1, (rawPts[lastRawIdx].timestampMs - cutoff) * invWindowMs));
+        const tSpan = tEnd - tStart;
+        const invNm1 = 1 / (n - 1);
+
+        let previousBand = -1;
         for (let i = 1; i < n; i++) {
-          const p1 = decPts[i - 1];
-          const p2 = decPts[i];
-          if (!isSegVisible(p1.x, p1.y, p2.x, p2.y)) {
-            inRun = false;
+          const g1 = i - 1;
+          const g2 = i;
+          const p1x = flatX[g1];
+          const p1y = flatY[g1];
+          const p2x = flatX[g2];
+          const p2y = flatY[g2];
+          if (!isSegVisible(p1x, p1y, p2x, p2y)) {
+            previousBand = -1;
             continue;
           }
-          const p0 = decPts[i >= 2 ? i - 2 : 0];
-          const p3 = decPts[i + 1 < n ? i + 1 : n - 1];
-          if (!inRun) {
-            ctx.moveTo(p1.x, p1.y);
-            inRun = true;
-          }
-          appendCentripetalCatmullRomCurve(ctx, p0, p1, p2, p3);
-          hasOutline = true;
-
-          const bIdx = Math.min(BUCKETS - 1, Math.floor(p2.ageFrac * BUCKETS));
-          bucketCurveIndices[bIdx].push({ pts: decPts, idx: i });
+          const g0 = Math.max(0, g1 - 1);
+          const g3 = Math.min(g2 + 1, n - 1);
+          const ageFrac = tStart + tSpan * (i * invNm1);
+          const band = Math.min(BUCKETS - 1, Math.max(0, Math.floor(ageFrac * BUCKETS)));
+          const path = (paths[band] ??= new Path2D());
+          if (previousBand !== band) path.moveTo(p1x, p1y);
+          appendCentripetalCatmullRomCoords(
+            path, flatX[g0], flatY[g0], p1x, p1y, p2x, p2y, flatX[g3], flatY[g3],
+          );
+          previousBand = band;
         }
       }
-      if (hasOutline) {
-        ctx.stroke();
-      }
 
-      // Pass 2: Draw at most 16 batched strokes from oldest (subtle cool slate-blue) to newest (vivid teal)
+      const outline = new Path2D();
+      for (const path of paths) {
+        if (path) outline.addPath(path);
+      }
+      ctx.strokeStyle = 'rgba(10, 14, 22, 0.72)';
+      ctx.lineWidth = 5.6;
+      ctx.stroke(outline);
+
       for (let b = 0; b < BUCKETS; b++) {
-        const list = bucketCurveIndices[b];
-        if (list.length === 0) continue;
+        const path = paths[b];
+        if (!path) continue;
         const t = (b + 0.5) / BUCKETS;
         const alpha = 0.28 + t * 0.68;
         const r = Math.round(96 - t * 51);
@@ -1858,26 +1892,7 @@ export class MapCanvas {
         const bl = Math.round(250 - t * 59);
         ctx.strokeStyle = `rgba(${r}, ${g}, ${bl}, ${alpha.toFixed(2)})`;
         ctx.lineWidth = 2.4 + t * 1.1;
-        ctx.beginPath();
-        let lastPtsRef: Array<{ x: number; y: number }> | null = null;
-        let lastIdx = -1;
-        for (let k = 0; k < list.length; k++) {
-          const item = list[k];
-          const pts = item.pts;
-          const i = item.idx;
-          const n = pts.length;
-          const p0 = pts[i >= 2 ? i - 2 : 0];
-          const p1 = pts[i - 1];
-          const p2 = pts[i];
-          const p3 = pts[i + 1 < n ? i + 1 : n - 1];
-          if (pts !== lastPtsRef || i !== lastIdx + 1) {
-            ctx.moveTo(p1.x, p1.y);
-          }
-          appendCentripetalCatmullRomCurve(ctx, p0, p1, p2, p3);
-          lastPtsRef = pts;
-          lastIdx = i;
-        }
-        ctx.stroke();
+        ctx.stroke(path);
       }
       ctx.restore();
     }
@@ -2343,20 +2358,30 @@ export class MapCanvas {
  * converted to an exact cubic Bezier curve, with tangent-length clamping to prevent cusps
  * or overshoot on tight in-game circular loops and sharp U-turns.
  */
-function appendCentripetalCatmullRomCurve(
-  ctx: CanvasRenderingContext2D,
-  p0: { x: number; y: number },
-  p1: { x: number; y: number },
-  p2: { x: number; y: number },
-  p3: { x: number; y: number },
+function appendCentripetalCatmullRomCoords(
+  ctx: Path2D,
+  p0x: number,
+  p0y: number,
+  p1x: number,
+  p1y: number,
+  p2x: number,
+  p2y: number,
+  p3x: number,
+  p3y: number,
 ): void {
-  const d12 = Math.hypot(p2.x - p1.x, p2.y - p1.y);
+  const dx12 = p2x - p1x;
+  const dy12 = p2y - p1y;
+  const d12 = Math.sqrt(dx12 * dx12 + dy12 * dy12);
   if (d12 < 0.05) {
-    ctx.lineTo(p2.x, p2.y);
+    ctx.lineTo(p2x, p2y);
     return;
   }
-  const d01 = Math.hypot(p1.x - p0.x, p1.y - p0.y);
-  const d23 = Math.hypot(p3.x - p2.x, p3.y - p2.y);
+  const dx01 = p1x - p0x;
+  const dy01 = p1y - p0y;
+  const d01 = Math.sqrt(dx01 * dx01 + dy01 * dy01);
+  const dx23 = p3x - p2x;
+  const dy23 = p3y - p2y;
+  const d23 = Math.sqrt(dx23 * dx23 + dy23 * dy23);
 
   const t1 = Math.max(Math.sqrt(d01), 1e-3);
   const t2 = Math.max(Math.sqrt(d12), 1e-3);
@@ -2365,43 +2390,49 @@ function appendCentripetalCatmullRomCurve(
   let m1x: number;
   let m1y: number;
   if (d01 < 1e-3) {
-    m1x = p2.x - p1.x;
-    m1y = p2.y - p1.y;
+    m1x = dx12;
+    m1y = dy12;
   } else {
-    m1x = t2 * ((p1.x - p0.x) / t1 - (p2.x - p0.x) / (t1 + t2) + (p2.x - p1.x) / t2);
-    m1y = t2 * ((p1.y - p0.y) / t1 - (p2.y - p0.y) / (t1 + t2) + (p2.y - p1.y) / t2);
+    const invT1 = 1 / t1;
+    const invT2 = 1 / t2;
+    const invT12 = 1 / (t1 + t2);
+    m1x = t2 * (dx01 * invT1 - (p2x - p0x) * invT12 + dx12 * invT2);
+    m1y = t2 * (dy01 * invT1 - (p2y - p0y) * invT12 + dy12 * invT2);
   }
 
   let m2x: number;
   let m2y: number;
   if (d23 < 1e-3) {
-    m2x = p2.x - p1.x;
-    m2y = p2.y - p1.y;
+    m2x = dx12;
+    m2y = dy12;
   } else {
-    m2x = t2 * ((p2.x - p1.x) / t2 - (p3.x - p1.x) / (t2 + t3) + (p3.x - p2.x) / t3);
-    m2y = t2 * ((p2.y - p1.y) / t2 - (p3.y - p1.y) / (t2 + t3) + (p3.y - p2.y) / t3);
+    const invT2 = 1 / t2;
+    const invT3 = 1 / t3;
+    const invT23 = 1 / (t2 + t3);
+    m2x = t2 * (dx12 * invT2 - (p3x - p1x) * invT23 + dx23 * invT3);
+    m2y = t2 * (dy12 * invT2 - (p3y - p1y) * invT23 + dy23 * invT3);
   }
 
-  let c1dx = m1x / 3;
-  let c1dy = m1y / 3;
+  let c1dx = m1x * (1 / 3);
+  let c1dy = m1y * (1 / 3);
   const maxCtrl = d12 * 0.65;
-  const len1 = Math.hypot(c1dx, c1dy);
-  if (len1 > maxCtrl) {
-    const s = maxCtrl / len1;
+  const len1Sq = c1dx * c1dx + c1dy * c1dy;
+  if (len1Sq > maxCtrl * maxCtrl) {
+    const s = maxCtrl / Math.sqrt(len1Sq);
     c1dx *= s;
     c1dy *= s;
   }
 
-  let c2dx = m2x / 3;
-  let c2dy = m2y / 3;
-  const len2 = Math.hypot(c2dx, c2dy);
-  if (len2 > maxCtrl) {
-    const s = maxCtrl / len2;
+  let c2dx = m2x * (1 / 3);
+  let c2dy = m2y * (1 / 3);
+  const len2Sq = c2dx * c2dx + c2dy * c2dy;
+  if (len2Sq > maxCtrl * maxCtrl) {
+    const s = maxCtrl / Math.sqrt(len2Sq);
     c2dx *= s;
     c2dy *= s;
   }
 
-  ctx.bezierCurveTo(p1.x + c1dx, p1.y + c1dy, p2.x - c2dx, p2.y - c2dy, p2.x, p2.y);
+  ctx.bezierCurveTo(p1x + c1dx, p1y + c1dy, p2x - c2dx, p2y - c2dy, p2x, p2y);
 }
 
 function boundsContainsWithEps(bounds: L.LatLngBounds, latLng: L.LatLng, eps = 2): boolean {

@@ -37,7 +37,7 @@ export function markerMatchesSearchQuery(
     elevDetail.includes(tok) ||
     (noteLower.length > 0 && noteLower.includes(tok));
 
-  if (!qLower.includes(' ')) {
+  if (!/\s/.test(qLower)) {
     return matchSingleToken(qLower);
   }
   const tokens = qLower.split(/\s+/).filter(Boolean);
@@ -95,40 +95,19 @@ export function queryMarkerSearchIndex(
     return { matches: [], matchIdSet };
   }
 
-  const tokens = qLower.includes(' ') ? qLower.split(/\s+/).filter(Boolean) : [qLower];
+  const tokens = qLower.split(/\s+/);
   const scored: Array<{ marker: MarkerRecord; rank: number; done: number }> = [];
 
-  for (let i = 0; i < index.length; i++) {
+  markers: for (let i = 0; i < index.length; i++) {
     const entry = index[i];
     const m = entry.marker;
-    let allStaticHit = true;
+    let elev: ResolvedElevation | undefined;
     for (let t = 0; t < tokens.length; t++) {
-      if (!entry.staticHaystack.includes(tokens[t])) {
-        allStaticHit = false;
-        break;
-      }
-    }
-
-    if (!allStaticHit) {
-      const elev = resolveElev(m);
-      const elevShort = elev.shortLabel.toLowerCase();
-      const elevDetail = elev.detailTag.toLowerCase();
-      const note = notes[m.id];
-      const noteLower = note ? note.toLowerCase() : '';
-      let ok = true;
-      for (let t = 0; t < tokens.length; t++) {
-        const tok = tokens[t];
-        if (
-          !entry.staticHaystack.includes(tok) &&
-          !elevShort.includes(tok) &&
-          !elevDetail.includes(tok) &&
-          !(noteLower.length > 0 && noteLower.includes(tok))
-        ) {
-          ok = false;
-          break;
-        }
-      }
-      if (!ok) continue;
+      const tok = tokens[t];
+      if (entry.staticHaystack.includes(tok)) continue;
+      elev ??= resolveElev(m);
+      if (elev.shortLabel.toLowerCase().includes(tok) || elev.detailTag.toLowerCase().includes(tok)) continue;
+      if (!notes[m.id]?.toLowerCase().includes(tok)) continue markers;
     }
 
     let rank = 3;

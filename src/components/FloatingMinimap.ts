@@ -13,6 +13,7 @@ import {
 } from '../i18n';
 import { getVisualSpec, ITEM_VISUALS, packAssetUrl, setPackAssetRevision } from '../markerVisuals';
 import { invokeWithRetry } from '../ipcRetry';
+import { mergePlayerTrail } from '../playerTrail';
 import type {
   AccentPreset,
   NavigationStatePayload,
@@ -77,6 +78,8 @@ export class FloatingMinimap {
   private cardEl!: HTMLElement;
   private canvas!: HTMLCanvasElement;
   private ctx!: CanvasRenderingContext2D;
+  private northEl!: HTMLElement;
+  private playerEl!: HTMLCanvasElement;
   private badgeEl!: HTMLElement;
   private compassEl!: HTMLElement;
   private compassNeedleEl!: SVGGElement;
@@ -134,6 +137,9 @@ export class FloatingMinimap {
   private loadedMapImages = new Map<string, HTMLImageElement>();
   private loadedIcons = new Map<string, HTMLImageElement>();
   private medallionSprites = new Map<string, HTMLCanvasElement>();
+  private elevPillSprites = new Map<string, HTMLCanvasElement>();
+  private deferredClockSprite: HTMLCanvasElement | null = null;
+  private sewerEntrySprite: HTMLCanvasElement | null = null;
   private screenHits: ScreenMarkerHit[] = [];
   private hoveredMarker: RadarMarkerBrief | null = null;
   private rafId: number | null = null;
@@ -142,14 +148,15 @@ export class FloatingMinimap {
   private radarVisible = false;
   private cachedCssW = 220;
   private cachedCssH = 220;
+  private cachedCanvasRect: DOMRect | null = null;
   private cardResizeObs: ResizeObserver | null = null;
-  private trailBandBuckets: Array<Array<[number, number, number, number]>> = Array.from(
-    { length: 8 },
-    () => [],
-  );
+  // Flat [x0, y0, x1, y1, ...] buckets (zero per-segment tuple allocations at 60fps)
+  private trailBandBuckets: number[][] = Array.from({ length: 8 }, () => []);
   private smoothedHeadingDeg = 0;
   private targetHeadingDeg = 0;
   private hasHeadingInit = false;
+  private pointerDeg = 0;
+  private compassDeg = NaN;
 
   constructor(container: HTMLElement) {
     this.host = container;
@@ -169,6 +176,8 @@ export class FloatingMinimap {
       <div class="radar-root" id="radarRoot">
         <div class="radar-card is-passthrough" id="radarCard">
           <canvas class="radar-canvas" id="radarCanvas"></canvas>
+          <canvas class="radar-player" id="radarPlayer" width="0" height="0" hidden></canvas>
+          <span class="radar-north" id="radarNorth" aria-hidden="true" hidden>N</span>
 
           <div class="radar-passthrough-badge" id="radarPassthroughBadge">${escapeHtml(t('radar.waitingPose'))}</div>
 
@@ -214,6 +223,12 @@ export class FloatingMinimap {
     const ctx = this.canvas.getContext('2d');
     if (!ctx) throw new Error('Failed to create 2D context for FloatingMinimap');
     this.ctx = ctx;
+    this.northEl = this.host.querySelector('#radarNorth') as HTMLElement;
+    this.playerEl = this.host.querySelector('#radarPlayer') as HTMLCanvasElement;
+    this.playerEl.addEventListener('contextrestored', () => {
+      this.playerEl.width = 0;
+      this.scheduleDraw();
+    });
 
     this.badgeEl = this.host.querySelector('#radarPassthroughBadge') as HTMLElement;
     this.compassEl = this.host.querySelector('#radarCompassDial') as HTMLElement;
@@ -248,6 +263,7 @@ export class FloatingMinimap {
         if (cr && cr.width > 0 && cr.height > 0) {
           this.cachedCssW = Math.max(120, Math.round(cr.width));
           this.cachedCssH = Math.max(120, Math.round(cr.height));
+          this.cachedCanvasRect = null;
           this.scheduleDraw();
         }
       });
@@ -256,6 +272,7 @@ export class FloatingMinimap {
 
     window.addEventListener('resize', () => {
       const rect = this.cardEl.getBoundingClientRect();
+      this.cachedCanvasRect = null;
       if (rect.width > 0 && rect.height > 0) {
         this.cachedCssW = Math.max(120, Math.round(rect.width));
         this.cachedCssH = Math.max(120, Math.round(rect.height));
@@ -375,20 +392,28 @@ export class FloatingMinimap {
     });
 
     await listen<PlayerPosePayload>('player-pose-updated', (ev) => {
+      const previous = this.playerPose;
+      const next = ev.payload;
+      const headingOnly = !this.rotateWithHeading && previous?.matched && next.matched &&
+        next.trailIncremental && !next.segments.length &&
+        (!this.showPlayerTrail || previous.segments.every((s) => s.points.length < 2)) &&
+        previous.targetKind === next.targetKind && previous.sceneId === next.sceneId &&
+        previous.floorId === next.floorId && previous.latLng?.[0] === next.latLng?.[0] &&
+        previous.latLng?.[1] === next.latLng?.[1];
       this.applyPoseUpdate(ev.payload);
-      this.scheduleDraw();
-    });
+      if (!headingOnly) this.scheduleDraw();
+    }, { target: 'radar' });
 
     await listen<TrackingAvailabilityPayload>('tracking-availability-changed', (ev) => {
       this.availability = ev.payload;
       this.updateStatusStrip();
       this.scheduleDraw();
-    });
+    }, { target: 'radar' });
 
     await listen<NavigationStatePayload>('navigation-state-updated', (ev) => {
       this.navigation = ev.payload;
       this.scheduleDraw();
-    });
+    }, { target: 'radar' });
 
     try {
       const boot = await invokeWithRetry<RadarBootstrapPayload>('get_radar_initial_state');
@@ -470,6 +495,11 @@ export class FloatingMinimap {
     }
     this.surfaceMarkers = surface;
     this.indoorMarkersByKey = indoorMap;
+    if (this.hoveredMarker) {
+      const id = this.hoveredMarker.id;
+      this.hoveredMarker = data.markers.find((m) => m.id === id) ?? null;
+      this.renderHoverTip();
+    }
     this.applyInteractiveUi();
   }
 
@@ -507,45 +537,13 @@ export class FloatingMinimap {
   }
 
   private applyPoseUpdate(next: PlayerPosePayload): void {
-    if (next.trailIncremental && this.playerPose) {
-      // Append incrementally in place and prune expired points without deep-cloning 7,200 points/tick
-      const segs = this.playerPose.segments;
-      for (const incSeg of next.segments) {
-        const last = segs[segs.length - 1];
-        if (
-          last &&
-          last.targetKind === incSeg.targetKind &&
-          last.sceneId === incSeg.sceneId &&
-          last.floorId === incSeg.floorId &&
-          !next.teleported
-        ) {
-          for (let i = 0; i < incSeg.points.length; i++) {
-            last.points.push(incSeg.points[i]);
-          }
-        } else {
-          segs.push({ ...incSeg, points: [...incSeg.points] });
-        }
-      }
-      const cutoff = Date.now() - Math.max(60_000, this.trailWindowMinutes * 60_000);
-      while (segs.length > 0) {
-        const firstPts = segs[0].points;
-        let drop = 0;
-        while (drop < firstPts.length && firstPts[drop].timestampMs < cutoff) drop++;
-        if (drop >= firstPts.length) {
-          segs.shift();
-        } else {
-          if (drop > 0) firstPts.splice(0, drop);
-          break;
-        }
-      }
-      this.playerPose = { ...next, segments: segs, trailIncremental: false };
-    } else {
-      this.playerPose = next;
-    }
+    const prev = this.playerPose;
+    this.playerPose = mergePlayerTrail(this.playerPose, next, this.trailWindowMinutes);
 
     if (next.matched) {
+      if (!this.rotateWithHeading) this.pointerDeg += wrapSigned180(next.headingDeg - this.pointerDeg);
       this.targetHeadingDeg = next.headingDeg;
-      if (!this.hasHeadingInit) {
+      if (!this.hasHeadingInit || !this.rotateWithHeading || next.teleported) {
         this.smoothedHeadingDeg = next.headingDeg;
         this.hasHeadingInit = true;
       } else {
@@ -553,9 +551,16 @@ export class FloatingMinimap {
         this.smoothedHeadingDeg = wrapSigned180(this.smoothedHeadingDeg + 0.42 * delta);
       }
     }
-    this.updateBadgeText();
+    if (!prev || prev.matched !== next.matched || prev.targetKind !== next.targetKind ||
+        prev.sceneId !== next.sceneId || prev.floorId !== next.floorId) {
+      this.updateBadgeText();
+    }
+    if (prev?.matched !== next.matched) {
+      this.playerEl.hidden = !next.matched;
+      this.updateStatusStrip();
+    }
+    if (!this.rotateWithHeading) this.playerEl.style.transform = `rotate(${this.pointerDeg}deg)`;
     this.updateCompassDial();
-    this.updateStatusStrip();
   }
 
   private applyLocaleChrome(): void {
@@ -571,6 +576,12 @@ export class FloatingMinimap {
   }
 
   private applyInteractiveUi(): void {
+    this.playerEl.style.transition = this.rotateWithHeading ? 'none' : '';
+    this.pointerDeg = this.rotateWithHeading
+      ? 0
+      : this.pointerDeg + wrapSigned180(this.targetHeadingDeg - this.pointerDeg);
+    this.northEl.hidden = !this.rotateWithHeading;
+    this.playerEl.style.transform = this.rotateWithHeading ? 'none' : `rotate(${this.pointerDeg}deg)`;
     this.cardEl.classList.toggle('is-interactive', this.interactive);
     this.cardEl.classList.toggle('is-passthrough', !this.interactive);
     this.cardEl.style.opacity = String(this.opacity);
@@ -604,6 +615,8 @@ export class FloatingMinimap {
 
   private updateCompassDial(): void {
     const northAngleDeg = this.rotateWithHeading ? -this.smoothedHeadingDeg : 0;
+    if (northAngleDeg === this.compassDeg) return;
+    this.compassDeg = northAngleDeg;
     this.compassNeedleEl.setAttribute('transform', `rotate(${northAngleDeg.toFixed(1)} 18 18)`);
     const nRad = ((northAngleDeg - 90) * Math.PI) / 180;
     const nx = 18 + Math.cos(nRad) * 12.6;
@@ -624,6 +637,15 @@ export class FloatingMinimap {
     const key = `${itemId}:${radius}:${isHovered ? 1 : 0}:${hasIcon ? 1 : 0}`;
     const cached = this.medallionSprites.get(key);
     if (cached) return cached;
+    if (this.medallionSprites.size >= 160) {
+      let evicted = 0;
+      for (const [oldK, oldC] of this.medallionSprites) {
+        oldC.width = 0;
+        oldC.height = 0;
+        this.medallionSprites.delete(oldK);
+        if (++evicted >= 40) break;
+      }
+    }
 
     const pad = 3;
     const logicalSize = Math.ceil((radius + pad) * 2);
@@ -657,6 +679,119 @@ export class FloatingMinimap {
     return off;
   }
 
+  private getElevPillSprite(level: string, isEn: boolean): HTMLCanvasElement {
+    const key = `${level}:${isEn ? 'en' : 'zh'}`;
+    const cached = this.elevPillSprites.get(key);
+    if (cached) return cached;
+    const badgeChar =
+      level === 'air'
+        ? isEn
+          ? 'A'
+          : '空'
+        : level === 'high'
+          ? isEn
+            ? 'H'
+            : '高'
+          : level === 'indoor'
+            ? isEn
+              ? 'I'
+              : '室'
+            : level === 'low'
+              ? isEn
+                ? 'L'
+                : '低'
+              : '?';
+    const badgeBg =
+      level === 'air'
+        ? '#f472b6'
+        : level === 'high'
+          ? '#f59e0b'
+          : level === 'indoor'
+            ? '#3b82f6'
+            : level === 'low'
+              ? '#2dd4bf'
+              : '#fb923c';
+    const scale = 2;
+    const off = document.createElement('canvas');
+    off.width = 14 * scale;
+    off.height = 13 * scale;
+    const octx = off.getContext('2d');
+    if (octx) {
+      octx.scale(scale, scale);
+      octx.fillStyle = badgeBg;
+      octx.beginPath();
+      octx.roundRect(1, 1, 12, 11, 3);
+      octx.fill();
+      octx.fillStyle = '#0e1015';
+      octx.font = 'bold 8px sans-serif';
+      octx.textAlign = 'center';
+      octx.textBaseline = 'middle';
+      octx.fillText(badgeChar, 7, 6.6);
+    }
+    this.elevPillSprites.set(key, off);
+    return off;
+  }
+
+  private getDeferredClockSprite(): HTMLCanvasElement {
+    if (this.deferredClockSprite) return this.deferredClockSprite;
+    const scale = 2;
+    const off = document.createElement('canvas');
+    off.width = 14 * scale;
+    off.height = 14 * scale;
+    const octx = off.getContext('2d');
+    if (octx) {
+      octx.scale(scale, scale);
+      const mid = 7;
+      octx.beginPath();
+      octx.arc(mid, mid, 5.5, 0, Math.PI * 2);
+      octx.fillStyle = '#f59e0b';
+      octx.fill();
+      octx.strokeStyle = '#0e1015';
+      octx.lineWidth = 1.3;
+      octx.stroke();
+      octx.beginPath();
+      octx.moveTo(mid, mid - 2.8);
+      octx.lineTo(mid, mid);
+      octx.lineTo(mid + 2.2, mid + 1.2);
+      octx.strokeStyle = '#0e1015';
+      octx.lineWidth = 1.4;
+      octx.lineCap = 'round';
+      octx.lineJoin = 'round';
+      octx.stroke();
+    }
+    this.deferredClockSprite = off;
+    return off;
+  }
+
+  private getSewerEntrySprite(): HTMLCanvasElement {
+    if (this.sewerEntrySprite) return this.sewerEntrySprite;
+    const scale = 2;
+    const off = document.createElement('canvas');
+    off.width = 16 * scale;
+    off.height = 16 * scale;
+    const octx = off.getContext('2d');
+    if (octx) {
+      octx.scale(scale, scale);
+      const mid = 8;
+      octx.beginPath();
+      octx.arc(mid, mid, 6, 0, Math.PI * 2);
+      octx.fillStyle = 'rgba(19, 28, 38, 0.88)';
+      octx.fill();
+      octx.lineWidth = 1.6;
+      octx.strokeStyle = '#2dd4bf';
+      octx.stroke();
+      octx.beginPath();
+      octx.moveTo(mid, mid + 2.8);
+      octx.lineTo(mid - 2.6, mid - 1.5);
+      octx.lineTo(mid + 2.6, mid - 1.5);
+      octx.closePath();
+      octx.fillStyle = '#ccfbf1';
+      octx.fill();
+    }
+    this.sewerEntrySprite = off;
+    return off;
+  }
+
   private updateStatusStrip(): void {
     if (this.availability.status === 'unavailable') {
       this.statusStripEl.textContent = t('radar.trackingPaused');
@@ -678,9 +813,11 @@ export class FloatingMinimap {
     }
     this.noticeEl.textContent = msg;
     this.noticeEl.hidden = false;
+    this.scheduleDraw();
     this.noticeTimer = window.setTimeout(() => {
       this.noticeEl.hidden = true;
       this.noticeTimer = null;
+      this.scheduleDraw();
     }, 2200);
   }
 
@@ -692,6 +829,26 @@ export class FloatingMinimap {
       if (!this.radarVisible || document.hidden) return;
       this.drawNow();
     });
+  }
+
+  // Keep the indicator on its true bearing, inside the usable area below the toolbar
+  // or map label. Shorten the ray where it intersects the circular compass.
+  private edgePoint(dx: number, dy: number, pad: number): [number, number] {
+    const cx = this.cachedCssW / 2;
+    const cy = this.cachedCssH / 2;
+    const bottom = !this.hoverTipEl.hidden ? 56 : !this.noticeEl.hidden || !this.statusStripEl.hidden ? 34 : 0;
+    const xLimit = (cx - pad) / Math.abs(dx);
+    const yLimit = Math.max(1, cy - pad - (dy < 0 ? 30 : bottom)) / Math.abs(dy);
+    let distance = Math.min(xLimit, yLimit);
+    const compassX = cx - 22;
+    const compassY = (this.interactive ? 51 : 22) - cy;
+    const along = dx * compassX + dy * compassY;
+    const cross = dx * compassY - dy * compassX;
+    const radius = 16 + pad;
+    if (along > 0 && Math.abs(cross) < radius) {
+      distance = Math.min(distance, along - Math.sqrt(radius * radius - cross * cross));
+    }
+    return [cx + dx * distance, cy + dy * distance];
   }
 
   private drawNow(): void {
@@ -758,7 +915,7 @@ export class FloatingMinimap {
 
     if (mapImg) {
       ctx.imageSmoothingEnabled = true;
-      ctx.imageSmoothingQuality = 'high';
+      ctx.imageSmoothingQuality = 'medium';
       // Source-rect crop to visible world region (accounts for rotation diagonal)
       // Avoids sampling/compositing the entire 6144x4096 (25MP) texture on every frame!
       const halfDiagWorld = Math.hypot(cssW, cssH) * 0.5 / basePxScale + 8;
@@ -847,7 +1004,7 @@ export class FloatingMinimap {
           }
           const frac = 1 - age / windowMs;
           const bandIdx = Math.min(BANDS - 1, Math.max(0, Math.floor(frac * BANDS)));
-          bandBuckets[bandIdx].push([x0, y0, x1, y1]);
+          bandBuckets[bandIdx].push(x0, y0, x1, y1);
         }
       }
 
@@ -859,10 +1016,9 @@ export class FloatingMinimap {
         const alpha = Math.max(0.12, (b + 0.5) / BANDS) * 0.85;
         ctx.strokeStyle = `rgba(56, 189, 248, ${alpha.toFixed(2)})`;
         ctx.beginPath();
-        for (let i = 0; i < lines.length; i++) {
-          const [x0, y0, x1, y1] = lines[i];
-          ctx.moveTo(x0, y0);
-          ctx.lineTo(x1, y1);
+        for (let i = 0; i < lines.length; i += 4) {
+          ctx.moveTo(lines[i], lines[i + 1]);
+          ctx.lineTo(lines[i + 2], lines[i + 3]);
         }
         ctx.stroke();
       }
@@ -902,63 +1058,34 @@ export class FloatingMinimap {
     };
 
     // 4. Orbiting perimeter North 'N' indicator when rotating with heading
+    let north: [number, number] | undefined;
     if (this.rotateWithHeading) {
       const northRad = mapRotRad - Math.PI / 2;
-      const dx = Math.cos(northRad);
-      const dy = Math.sin(northRad);
-      const halfW = cssW / 2 - 11;
-      const halfH = cssH / 2 - 11;
-      const tx = Math.abs(dx) > 1e-4 ? halfW / Math.abs(dx) : 1e9;
-      const ty = Math.abs(dy) > 1e-4 ? halfH / Math.abs(dy) : 1e9;
-      const t = Math.min(tx, ty);
-      const ex = cx + dx * t;
-      const ey = cy + dy * t;
-      ctx.save();
-      ctx.beginPath();
-      ctx.arc(ex, ey, 8, 0, Math.PI * 2);
-      ctx.fillStyle = 'rgba(239, 68, 68, 0.90)';
-      ctx.fill();
-      ctx.strokeStyle = '#ffffff';
-      ctx.lineWidth = 1.4;
-      ctx.stroke();
-      ctx.fillStyle = '#ffffff';
-      ctx.font = 'bold 9.5px sans-serif';
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'middle';
-      ctx.fillText('N', ex, ey + 0.5);
-      ctx.restore();
+      north = this.edgePoint(Math.cos(northRad), Math.sin(northRad), 11);
+      const [nx, ny] = north;
+      this.northEl.style.transform = `translate(${nx - 9}px, ${ny - 9}px)`;
     }
 
-    // 4.5. Render surface sewer entrance markers so underground access points stay visible on the minimap
+    // 4.5. Render surface sewer entrance markers using pre-baked sprite
     if (!activeFloor && this.sewerEntries.length > 0) {
+      const sewerSp = this.getSewerEntrySprite();
       for (const entry of this.sewerEntries) {
         const [ex, ey] = worldToScreen(entry.lat, entry.lng);
         if (ex < -14 || ex > cssW + 14 || ey < -14 || ey > cssH + 14) continue;
-        ctx.beginPath();
-        ctx.arc(ex, ey, 6, 0, Math.PI * 2);
-        ctx.fillStyle = 'rgba(19, 28, 38, 0.88)';
-        ctx.fill();
-        ctx.lineWidth = 1.6;
-        ctx.strokeStyle = '#2dd4bf';
-        ctx.stroke();
-        ctx.beginPath();
-        ctx.moveTo(ex, ey + 2.8);
-        ctx.lineTo(ex - 2.6, ey - 1.5);
-        ctx.lineTo(ex + 2.6, ey - 1.5);
-        ctx.closePath();
-        ctx.fillStyle = '#ccfbf1';
-        ctx.fill();
+        ctx.drawImage(sewerSp, ex - 8, ey - 8, 16, 16);
       }
     }
 
-    // 5. Render visible uncollected markers upright & collect screen hits
-    this.screenHits = [];
+    // 5. Render visible uncollected markers upright & collect screen hits (zero per-marker text/path churn!)
+    this.screenHits.length = 0;
+    const isEn = getResolvedLocale() === 'en-US';
     const cullPad = 16;
     const pinnedId = nav?.active ? nav.markerId : null;
     const layerMarkers = activeFloor
       ? (this.indoorMarkersByKey.get(`${activeFloor.sceneId}::${activeFloor.floorId}`) ?? [])
       : this.surfaceMarkers;
     const halfDiagCullWorld = (Math.hypot(cssW, cssH) * 0.5 + cullPad) / basePxScale;
+    let clockSp: HTMLCanvasElement | null = null;
 
     for (let i = 0; i < layerMarkers.length; i++) {
       const m = layerMarkers[i];
@@ -992,68 +1119,16 @@ export class FloatingMinimap {
       const drawSize = sprite.width / 2;
       ctx.drawImage(sprite, sx - drawSize / 2, sy - drawSize / 2, drawSize, drawSize);
 
-      // Elevation mini corner pill (top-right, when non-ground; localized for en-US vs CJK)
+      // Pre-baked elevation mini corner pill (top-right, when non-ground)
       if (this.showElevationBadges && m.elevationLevel !== 'ground') {
-        const isEn = getResolvedLocale() === 'en-US';
-        const badgeChar =
-          m.elevationLevel === 'air'
-            ? isEn
-              ? 'A'
-              : '空'
-            : m.elevationLevel === 'high'
-              ? isEn
-                ? 'H'
-                : '高'
-              : m.elevationLevel === 'indoor'
-                ? isEn
-                  ? 'I'
-                  : '室'
-                : m.elevationLevel === 'low'
-                  ? isEn
-                    ? 'L'
-                    : '低'
-                  : '?';
-        const badgeBg =
-          m.elevationLevel === 'air'
-            ? '#f472b6'
-            : m.elevationLevel === 'high'
-              ? '#f59e0b'
-              : m.elevationLevel === 'indoor'
-                ? '#3b82f6'
-                : m.elevationLevel === 'low'
-                  ? '#2dd4bf'
-                  : '#fb923c';
-        ctx.fillStyle = badgeBg;
-        ctx.beginPath();
-        ctx.roundRect(sx + 3, sy - r - 3, 12, 11, 3);
-        ctx.fill();
-        ctx.fillStyle = '#0e1015';
-        ctx.font = 'bold 8px sans-serif';
-        ctx.textAlign = 'center';
-        ctx.textBaseline = 'middle';
-        ctx.fillText(badgeChar, sx + 9, sy - r + 2.6);
+        const pillSp = this.getElevPillSprite(m.elevationLevel, isEn);
+        ctx.drawImage(pillSp, sx + 2, sy - r - 4, 14, 13);
       }
 
-      // Deferred CLOCK badge (top-left, unmistakably "稍后再拿", never star)
+      // Pre-baked deferred CLOCK badge (top-left)
       if (m.isDeferred) {
-        const bx = sx - r + 1.5;
-        const by = sy - r + 1.5;
-        ctx.beginPath();
-        ctx.arc(bx, by, 5.5, 0, Math.PI * 2);
-        ctx.fillStyle = '#f59e0b';
-        ctx.fill();
-        ctx.strokeStyle = '#0e1015';
-        ctx.lineWidth = 1.3;
-        ctx.stroke();
-        ctx.beginPath();
-        ctx.moveTo(bx, by - 2.8);
-        ctx.lineTo(bx, by);
-        ctx.lineTo(bx + 2.2, by + 1.2);
-        ctx.strokeStyle = '#0e1015';
-        ctx.lineWidth = 1.4;
-        ctx.lineCap = 'round';
-        ctx.lineJoin = 'round';
-        ctx.stroke();
+        if (!clockSp) clockSp = this.getDeferredClockSprite();
+        ctx.drawImage(clockSp, sx - r - 5.5, sy - r - 5.5, 14, 14);
       }
 
       this.screenHits.push({ marker: m, x: sx, y: sy, radius: r + 3 });
@@ -1071,13 +1146,16 @@ export class FloatingMinimap {
         const ang = Math.atan2(ty - cy, tx - cx);
         const dx = Math.cos(ang);
         const dy = Math.sin(ang);
-        const hw = cssW / 2 - edgePad;
-        const hh = cssH / 2 - edgePad;
-        const stepX = Math.abs(dx) > 1e-4 ? hw / Math.abs(dx) : 1e9;
-        const stepY = Math.abs(dy) > 1e-4 ? hh / Math.abs(dy) : 1e9;
-        const t = Math.min(stepX, stepY);
-        const ex = cx + dx * t;
-        const ey = cy + dy * t;
+        let [ex, ey] = this.edgePoint(dx, dy, edgePad);
+        if (north && Math.hypot(ex - north[0], ey - north[1]) < 20) {
+          // Keep the navigation pointer visible when the target is due north.
+          if (Math.hypot(ex - cx, ey - cy) > 37) {
+            ex -= dx * 19;
+            ey -= dy * 19;
+          } else {
+            this.northEl.style.transform = `translate(${north[0] - 9 - dy * 21}px, ${north[1] - 9 + dx * 21}px)`;
+          }
+        }
         ctx.save();
         ctx.translate(ex, ey);
         ctx.rotate(ang + Math.PI / 2);
@@ -1110,54 +1188,59 @@ export class FloatingMinimap {
       }
     }
 
-    // 7. Player heading cone & chevron at center
+    // A turn can be the last pose for several seconds. Let the compositor finish it
+    // even when north is fixed and the map does not need any more frames.
     if (pose?.matched) {
-      const coneRad = this.rotateWithHeading ? 0 : (this.smoothedHeadingDeg * Math.PI) / 180;
-      ctx.save();
-      ctx.translate(cx, cy);
-      ctx.rotate(coneRad);
-
       const coneR = Math.min(cssW, cssH) * 0.24;
-      const grad = ctx.createRadialGradient(0, 0, 3, 0, 0, coneR);
-      grad.addColorStop(0, 'rgba(56, 189, 248, 0.36)');
-      grad.addColorStop(1, 'rgba(56, 189, 248, 0)');
-      ctx.fillStyle = grad;
-      ctx.beginPath();
-      ctx.moveTo(0, 0);
-      ctx.arc(0, 0, coneR, -Math.PI / 2 - 0.52, -Math.PI / 2 + 0.52);
-      ctx.closePath();
-      ctx.fill();
+      const size = Math.round(coneR * 2 * dpr);
+      if (this.playerEl.width !== size) this.bakePlayer(size, coneR);
+    }
+    if (needsHeadingSettle) this.scheduleDraw();
+  }
 
-      ctx.fillStyle = '#38bdf8';
-      ctx.strokeStyle = '#ffffff';
-      ctx.lineWidth = 2;
-      ctx.beginPath();
-      ctx.moveTo(0, -8);
-      ctx.lineTo(6, 6);
-      ctx.lineTo(0, 3);
-      ctx.lineTo(-6, 6);
-      ctx.closePath();
-      ctx.fill();
-      ctx.stroke();
-      ctx.restore();
-    }
-    if (needsHeadingSettle) {
-      this.scheduleDraw();
-    }
+  private bakePlayer(size: number, coneR: number): void {
+    this.playerEl.width = this.playerEl.height = size;
+    const ctx = this.playerEl.getContext('2d')!;
+    ctx.translate(size / 2, size / 2);
+    ctx.scale(size / (2 * coneR), size / (2 * coneR));
+    const grad = ctx.createRadialGradient(0, 0, 3, 0, 0, coneR);
+    grad.addColorStop(0, 'rgba(56, 189, 248, 0.36)');
+    grad.addColorStop(1, 'rgba(56, 189, 248, 0)');
+    ctx.fillStyle = grad;
+    ctx.beginPath();
+    ctx.moveTo(0, 0);
+    ctx.arc(0, 0, coneR, -Math.PI / 2 - 0.52, -Math.PI / 2 + 0.52);
+    ctx.closePath();
+    ctx.fill();
+
+    ctx.fillStyle = '#38bdf8';
+    ctx.strokeStyle = '#ffffff';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(0, -8);
+    ctx.lineTo(6, 6);
+    ctx.lineTo(0, 3);
+    ctx.lineTo(-6, 6);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
   }
 
   private hitTestMarker(clientX: number, clientY: number): RadarMarkerBrief | null {
-    const rect = this.canvas.getBoundingClientRect();
+    const rect = this.cachedCanvasRect ?? (this.cachedCanvasRect = this.canvas.getBoundingClientRect());
     const x = clientX - rect.left;
     const y = clientY - rect.top;
     let best: RadarMarkerBrief | null = null;
-    let bestDist = Infinity;
+    let bestDistSq = Infinity;
     for (let i = this.screenHits.length - 1; i >= 0; i--) {
       const h = this.screenHits[i];
-      const d = Math.hypot(x - h.x, y - h.y);
-      if (d <= h.radius && d < bestDist) {
+      const dx = x - h.x;
+      const dy = y - h.y;
+      const dSq = dx * dx + dy * dy;
+      const rSq = h.radius * h.radius;
+      if (dSq <= rSq && dSq < bestDistSq) {
         best = h.marker;
-        bestDist = d;
+        bestDistSq = dSq;
       }
     }
     return best;
@@ -1171,17 +1254,18 @@ export class FloatingMinimap {
     }
     const loc = getResolvedLocale();
     const displayName = localizeCompactMarkerName(m.name, m.itemId, loc);
-    const pwdPart = m.passwords.length > 0 ? ` · ${m.passwords[0]}` : '';
+    const pwdPart = m.passwords.length > 0 ? `<strong class="radar-tip-code">${escapeHtml(m.passwords[0])}</strong>` : '';
     const elevPart =
       m.elevationLevel !== 'ground' ? getElevationShortLabel(m.elevationLevel) : '';
     const deferHint = m.isDeferred ? t('radar.hoverShiftUndefer') : t('radar.hoverShiftDefer');
     this.hoverTipEl.hidden = false;
     this.hoverTipEl.innerHTML = `
       <div class="radar-tip-row">
-        <span class="radar-tip-name">${escapeHtml(displayName)}${escapeHtml(pwdPart)}</span>
+        <span class="radar-tip-name">${escapeHtml(displayName)}</span>
+        ${pwdPart}
         ${elevPart ? `<span class="radar-tip-elev is-${escapeHtml(m.elevationLevel)}">${escapeHtml(elevPart)}</span>` : ''}
       </div>
-      <div class="radar-tip-hint">${escapeHtml(`${t('radar.hoverLeftTrack')} · ${t('radar.hoverRightCollect')} · ${deferHint}`)}</div>
+      <div class="radar-tip-hint"><span>${escapeHtml(t('radar.hoverLeftTrack'))}</span><span>${escapeHtml(t('radar.hoverRightCollect'))}</span><span>${escapeHtml(deferHint)}</span></div>
     `;
   }
 
@@ -1312,6 +1396,7 @@ export class FloatingMinimap {
     // Drag empty canvas area to reposition window (with 4px threshold so marker clicks stay crisp)
     this.canvas.addEventListener('pointerdown', (e) => {
       if (!this.interactive || e.button !== 0) return;
+      this.suppressNextClick = false;
       const hit = this.hitTestMarker(e.clientX, e.clientY);
       if (hit) return;
       const startX = e.screenX;

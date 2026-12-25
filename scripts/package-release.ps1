@@ -25,10 +25,10 @@ $readmeText = @"
 ============================================================
 
 【$verTag 更新亮点】
-- 攻略大图瞬时快览（Alt+Q）：游戏内不用切出大地图，按住 Alt+Q 即可瞬时查看当前追踪目标或附近未收集品的实景攻略大图、高度标签与 4 位密码，松手即隐、不抢游戏焦点；可在设置中切为按一下开关或自定义按键。
-- 地图快捷筛选条 & 自定义筛选方案：地图左上角新增可折叠快捷筛选条，直接一键按高度（高处 / 室内 / 平层 / 低处 / 存疑）或「仅带密码」过滤，同步生效于大地图、悬浮小地图、靠近提醒 HUD 与 Alt+N 找最近；左侧清单支持保存最多 8 套自定义筛选方案一键切换。
-- 下水道入口实景图预览：地表大地图悬停下水道入口徽章即可查看入口实景缩略图（左键直接进下水道，右键放大看原图）；追踪地下点位时按住 Alt 悬停 HUD 追踪卡或按 Alt+Q 也可查看最近下水道入口实景图。
-- 多语言实时切换与中英混合搜索：在「设置 → 快捷键与外观 → 界面语言」支持跟随系统或实时切换简体中文 / 繁體中文 / English，无需重启，全窗口与系统托盘同步更新；顶部搜索框支持中英文混合搜索。
+- 修复中心环塔下水道相似走廊的楼层误判，减少浏览器和资源管理器被误识别为游戏的情况。
+- 修复窄窗口、HUD 和悬浮小地图的遮挡与截断，调整北向标记、追踪箭头和密码提示。
+- 撤销收集时恢复「稍后再拿」及原因；修复快速切换语言时显示回退的问题。
+- 优化密集点位重绘、搜索和长轨迹同步，减少跑图时重复传输的数据。
 
 【安全防封说明】
 本工具纯看画面识别运行：0 注入、0 读内存、0 反编译，不改游戏文件，不需要管理员权限。
@@ -111,7 +111,7 @@ Remove-Item $stageLite -Recurse -Force
 
 # 4. Sync repo root update.json with exact version, size, and SHA-256 for China-direct auto-updater
 $updateJsonPath = Join-Path $root "update.json"
-$existingNotes = "1. 新增攻略大图瞬时快览（Alt+Q）：游戏内按住 Alt+Q 不切窗即可查看当前追踪目标或附近点位的实景攻略图、密码与提示，松手隐藏且不抢焦点，支持切换按一下开关`n2. 新增地图快捷筛选条与自定义筛选方案：地图左上角一键按高度或「仅带密码」筛选（大地图 / 小地图 / HUD / Alt+N 同步生效），左侧清单可保存最多 8 套自定义方案随时切换`n3. 新增下水道入口实景图预览：地表悬停下水道入口徽章即可看实景位置图（左键进下水道 / 右键看大图）；追踪地下目标时按住 Alt 悬停 HUD 或按 Alt+Q 也能预览最近入口`n4. 新增界面多语言实时切换（简体中文 / 繁體中文 / English）：在设置中无重启同步切换全部界面与托盘，搜索框支持中英文混合搜索"
+$existingNotes = "1. 修复中心环塔下水道相似走廊的楼层误判，减少浏览器和资源管理器被误识别为游戏的情况。`n2. 修复窄窗口、HUD 和悬浮小地图的遮挡与截断，调整北向标记、追踪箭头和密码提示。`n3. 撤销收集时恢复「稍后再拿」及原因；修复快速切换语言时显示回退的问题。`n4. 优化密集点位重绘、搜索和长轨迹同步，减少跑图时重复传输的数据。"
 $existingMirrors = @()
 if (Test-Path $updateJsonPath) {
     try {
@@ -144,8 +144,8 @@ $manifestJson = (($manifestObj | ConvertTo-Json -Depth 4) -replace "`r`n", "`n")
 
 Write-Output "=== Packaged $verTag Release Artifacts ==="
 Write-Output ("{0} : {1:N2} MB | SHA256={2}" -f $updaterAssetName, ($exeSize / 1MB), $exeHash)
-Get-ChildItem $distDir -Filter "*${verTag}*.zip" | ForEach-Object {
-    $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
-    Write-Output ("{0} : {1:N2} MB | SHA256={2}" -f $_.Name, ($_.Length / 1MB), $hash)
+foreach ($zip in $zipFull, $zipLite) {
+    $file = Get-Item -LiteralPath $zip
+    Write-Output ("{0} : {1:N2} MB" -f $file.Name, ($file.Length / 1MB))
 }
 Write-Output "Updated manifest: $updateJsonPath"

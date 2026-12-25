@@ -54,6 +54,31 @@ body.radar-window-mode #app {
   height: 100%;
 }
 
+.radar-player {
+  position: absolute;
+  inset: 26%;
+  width: 48%;
+  height: 48%;
+  pointer-events: none;
+  transition: transform 0.12s var(--ease-standard);
+}
+
+.radar-north {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 18px;
+  height: 18px;
+  border: 1.5px solid #fff;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  background: #dc3535;
+  color: #fff;
+  font: 700 10px/1 var(--font-sans);
+  pointer-events: none;
+}
+
 .radar-passthrough-badge {
   position: absolute;
   top: 7px;
@@ -268,6 +293,7 @@ body.radar-window-mode #app {
 }
 
 .radar-tip-name {
+  flex: 1;
   font-size: 11.5px;
   font-weight: 600;
   color: var(--ink-primary);
@@ -275,6 +301,11 @@ body.radar-window-mode #app {
   overflow: hidden;
   text-overflow: ellipsis;
   min-width: 0;
+}
+
+.radar-tip-code {
+  font: 700 12px var(--font-mono);
+  color: var(--pwd-code);
 }
 
 .radar-tip-elev {
@@ -296,11 +327,30 @@ body.radar-window-mode #app {
 
 .radar-tip-hint {
   margin-top: 2px;
-  font-size: 10px;
-  color: var(--ink-muted);
+  display: flex;
+  flex-wrap: wrap;
+  gap: 1px 8px;
+  font-size: 10.5px;
+  line-height: 1.3;
+  color: var(--ink-secondary);
   white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+}
+
+.radar-card:has(.radar-notice:not([hidden])) .radar-hover-tip,
+.radar-card:has(.radar-notice:not([hidden]), .radar-hover-tip:not([hidden])) .radar-status-strip {
+  display: none;
+}
+
+@media (max-width: 196px) {
+  .radar-hover-tip {
+    left: 4px;
+    right: 16px;
+    padding: 4px 5px;
+  }
+
+  .radar-tip-row {
+    gap: 3px;
+  }
 }
 
 .radar-notice {

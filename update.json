@@ -1,18 +1,16 @@
 {
-    "version":  "1.3.1",
-    "pubDate":  "2026-12-25",
-    "notes":  "1. 新增攻略大图瞬时快览（Alt+Q）：游戏内按住 Alt+Q 不切窗即可查看当前追踪目标或附近点位的实景攻略图、密码与提示，松手隐藏且不抢焦点，支持切换按一下开关\n2. 新增地图快捷筛选条与自定义筛选方案：地图左上角一键按高度或「仅带密码」筛选（大地图 / 小地图 / HUD / Alt+N 同步生效），左侧清单可保存最多 8 套自定义方案随时切换\n3. 新增下水道入口实景图预览：地表悬停下水道入口徽章即可看实景位置图（左键进下水道 / 右键看大图）；追踪地下目标时按住 Alt 悬停 HUD 或按 Alt+Q 也能预览最近入口\n4. 新增界面多语言实时切换（简体中文 / 繁體中文 / English）：在设置中无重启同步切换全部界面与托盘，搜索框支持中英文混合搜索",
-    "assetName":  "SilverPalaceMapCompanion.exe",
-    "sha256":  "f17d7e5475858b9b399e32e9b577e541fd7a658f9a433acba1d6cbdb58f61c19",
-    "size":  18592256,
-    "githubUrl":  "https://github.com/XinLinYu/silver-palace-map-companion/releases/download/v1.3.1/SilverPalaceMapCompanion.exe",
-    "mirrorUrls":  [
-
-                   ],
-    "proxyPrefixes":  [
-                          "https://gh-proxy.com/",
-                          "https://hk.gh-proxy.com/",
-                          "https://v6.gh-proxy.com/",
-                          "https://ghfast.top/"
-                      ]
+  "version": "1.3.2",
+  "pubDate": "2026-12-25",
+  "notes": "1. 修复中心环塔下水道相似走廊的楼层误判，减少浏览器和资源管理器被误识别为游戏的情况。\n2. 修复窄窗口、HUD 和悬浮小地图的遮挡与截断，调整北向标记、追踪箭头和密码提示。\n3. 撤销收集时恢复「稍后再拿」及原因；修复快速切换语言时显示回退的问题。\n4. 优化密集点位重绘、搜索和长轨迹同步，减少跑图时重复传输的数据。",
+  "assetName": "SilverPalaceMapCompanion.exe",
+  "sha256": "e9da3b5b7d188c615dc04ca82c285d97405f6337bd3b20e5f528bf3b0de2bbab",
+  "size": 18735104,
+  "githubUrl": "https://github.com/XinLinYu/silver-palace-map-companion/releases/download/v1.3.2/SilverPalaceMapCompanion.exe",
+  "mirrorUrls": [],
+  "proxyPrefixes": [
+    "https://gh-proxy.com/",
+    "https://hk.gh-proxy.com/",
+    "https://v6.gh-proxy.com/",
+    "https://ghfast.top/"
+  ]
 }

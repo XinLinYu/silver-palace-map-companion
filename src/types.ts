@@ -213,6 +213,7 @@ export interface PlayerPosePayload {
   updatedAtMs: number;
   segments: TrailSegment[];
   trailIncremental?: boolean;
+  trailStartMs?: number;
 }
 
 export interface PillWindowMetrics {
@@ -599,6 +600,7 @@ export interface HudBootstrapPayload {
   themeMode: ThemeMode;
   accentPreset: AccentPreset;
   locale?: LocalePreference;
+  packRevision?: string;
   interactive: boolean;
   geometry: HudGeometry;
   snapshot: ProximityHudPayload;

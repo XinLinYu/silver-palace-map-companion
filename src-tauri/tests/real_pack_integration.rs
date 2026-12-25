@@ -789,6 +789,7 @@ fn real_pack_hud_minimap_locks_all_7_underground_sewer_floors_and_auto_switches_
 
             // Global cold-start lock
             let g_res = index.match_hud_minimap(&patch, None, rot_deg == 0.0);
+            assert_eq!(g_res.floor_id.as_deref(), Some(exp_floor), "Cold start: {marker_id} {tag}");
             assert!(
                 g_res.matched && g_res.target_kind == "indoor",
                 "Global sewer HUD failed on {} ({}) at ({:.1},{:.1}): {:?}",
@@ -831,6 +832,7 @@ fn real_pack_hud_minimap_locks_all_7_underground_sewer_floors_and_auto_switches_
             let t_loc = std::time::Instant::now();
             let l_res = index.match_hud_minimap(&patch, Some(&hint), rot_deg == 0.0);
             let loc_ms = t_loc.elapsed().as_secs_f64() * 1000.0;
+            assert_eq!(l_res.floor_id.as_deref(), Some(exp_floor), "Tracking: {marker_id} {tag}");
             assert!(
                 l_res.matched && l_res.target_kind == "indoor",
                 "Local sewer HUD failed on {} ({}): {:?}",
@@ -876,6 +878,22 @@ fn real_pack_hud_minimap_locks_all_7_underground_sewer_floors_and_auto_switches_
     let b4_rgba = image::open(pack_dir.join("assets/floors/floor_11604.webp"))
         .expect("open floor_11604")
         .to_rgba8();
+
+    // Same coordinates, four different floors. Matching the scene and position
+    // alone would accept a wrong floor in these shared corridors.
+    for marker_id in ["SF1201", "BC1220"] {
+        let marker = pack.marker_by_id(marker_id).unwrap().indoor.as_ref().unwrap();
+        for (i, floor) in [&b1_rgba, &b2_rgba, &b3_rgba, &b4_rgba].into_iter().enumerate() {
+            let crop = simulate_realistic_sewer_hud_rgba(
+                floor, None, marker.x as f32, marker.y as f32,
+                CANONICAL_INDOOR_MAP_PX_PER_HUD_PX, 0.0, 95.0, 77.0,
+            );
+            let half = crop.width() as f32 * 0.5;
+            let patch = extract_hud_minimap_patch(&crop, half, half, 77.0).unwrap();
+            let lock = index.match_hud_minimap(&patch, None, true);
+            assert_eq!(lock.floor_id, Some(format!("floor_1160{}", i + 1)), "shared corridor {marker_id}");
+        }
+    }
 
     let (b4_marker_id, b4_x, b4_y, b4_min_diff) = pack
         .markers

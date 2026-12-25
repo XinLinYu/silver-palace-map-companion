@@ -178,6 +178,9 @@ pub struct PlayerPosePayload {
     pub segments: Vec<TrailSegment>,
     #[serde(default)]
     pub trail_incremental: bool,
+    /// Inclusive lower bound for retained points when applying a live delta.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trail_start_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -1022,27 +1025,31 @@ impl MinimapTrackerCore {
     }
 
     fn enforce_point_cap(&mut self) {
-        let mut total: usize = self.segments.iter().map(|s| s.points.len()).sum();
+        let total: usize = self.segments.iter().map(|s| s.points.len()).sum();
         if total <= MAX_POINTS_TOTAL {
             return;
         }
         let mut to_drop = total - MAX_POINTS_TOTAL;
-        for seg in &mut self.segments {
+        let count = self.segments.len();
+        for (idx, seg) in self.segments.iter_mut().enumerate() {
             if to_drop == 0 {
                 break;
             }
             if seg.points.len() <= to_drop {
                 to_drop -= seg.points.len();
                 seg.points.clear();
+                self.needs_full_sync = true;
             } else {
                 seg.points.drain(0..to_drop);
+                // The live cursor indexes the last segment, not the entire history.
+                if idx + 1 == count {
+                    self.emitted_last_seg_pts = self.emitted_last_seg_pts.saturating_sub(to_drop);
+                }
                 to_drop = 0;
             }
         }
         self.segments.retain(|s| !s.points.is_empty());
-        self.needs_full_sync = true;
-        total = self.segments.iter().map(|s| s.points.len()).sum();
-        debug_assert!(total <= MAX_POINTS_TOTAL);
+        debug_assert_eq!(self.segments.iter().map(|s| s.points.len()).sum::<usize>(), MAX_POINTS_TOTAL);
     }
 
     pub fn prune_old_points(&mut self, now_ms: u64, window_ms: u64) {
@@ -1056,16 +1063,18 @@ impl MinimapTrackerCore {
         if !needs_prune {
             return;
         }
-        let mut dropped_any = false;
-        for seg in &mut self.segments {
+        let count = self.segments.len();
+        for (idx, seg) in self.segments.iter_mut().enumerate() {
             let cut_idx = seg.points.partition_point(|p| p.timestamp_ms < cutoff);
             if cut_idx > 0 {
                 seg.points.drain(0..cut_idx);
-                dropped_any = true;
+                if idx + 1 == count {
+                    self.emitted_last_seg_pts = self.emitted_last_seg_pts.saturating_sub(cut_idx);
+                }
             }
         }
-        if dropped_any {
-            self.segments.retain(|seg| !seg.points.is_empty());
+        self.segments.retain(|seg| !seg.points.is_empty());
+        if self.segments.len() != count {
             self.needs_full_sync = true;
         }
     }
@@ -1076,9 +1085,10 @@ impl MinimapTrackerCore {
         self.emitted_last_seg_pts = self.segments.last().map(|s| s.points.len()).unwrap_or(0);
     }
 
-    /// Builds an incremental delta payload (~150 bytes) during continuous walking on the same
+    /// Builds an incremental delta payload during continuous walking on the same
     /// trail segment, automatically falling back to a full snapshot on segment split, teleport,
-    /// pruning, or explicit `force_full`.
+    /// removal of a segment, or explicit `force_full`. Sliding a segment's start
+    /// only advances the cutoff, even after reaching the 7,200-point cap.
     pub fn build_live_payload(
         &mut self,
         tracking_active: bool,
@@ -1121,6 +1131,7 @@ impl MinimapTrackerCore {
         };
 
         if let Some(f) = &self.filter {
+            let cutoff = now_ms.saturating_sub((window_minutes as u64).clamp(3, 30) * 60_000);
             PlayerPosePayload {
                 matched: true,
                 tracking_active,
@@ -1134,6 +1145,7 @@ impl MinimapTrackerCore {
                 updated_at_ms: f.last_ts_ms,
                 segments: delta_segments,
                 trail_incremental: true,
+                trail_start_ms: Some(cutoff.max(self.segments[0].points[0].timestamp_ms)),
             }
         } else {
             let full = self.build_payload(tracking_active, window_minutes, now_ms);
@@ -1181,6 +1193,7 @@ impl MinimapTrackerCore {
                 updated_at_ms: f.last_ts_ms,
                 segments: filtered_segments,
                 trail_incremental: false,
+                trail_start_ms: None,
             }
         } else {
             PlayerPosePayload {
@@ -1196,6 +1209,7 @@ impl MinimapTrackerCore {
                 updated_at_ms: now_ms,
                 segments: filtered_segments,
                 trail_incremental: false,
+                trail_start_ms: None,
             }
         }
     }
@@ -1418,6 +1432,73 @@ mod tests {
         assert_eq!(p.segments.len(), 2);
         assert!((p.lat_lng.unwrap()[1] - 4420.0).abs() < 1e-6);
         assert!((p.heading_deg - 285.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn saturated_trail_sends_only_new_points_and_preserves_snapshot() {
+        let mut tracker = MinimapTrackerCore::new();
+        let t0 = 1_700_000_000_000u64;
+        tracker.ingest_observation(&mk_obs("surface", None, None, 1000.0, 1000.0), t0);
+        for i in 1..MAX_POINTS_TOTAL {
+            tracker.append_point_if_moved(
+                "surface", None, None, 3096.0, 1000.0 + i as f64 * 2.0, t0 + i as u64 * 125,
+            );
+        }
+        let mut now = t0 + MAX_POINTS_TOTAL as u64 * 125;
+        let full = tracker.build_live_payload(true, 30, now, false);
+        assert!(!full.trail_incremental);
+        let mut points = full.segments[0].points.clone();
+        assert_eq!(points.len(), MAX_POINTS_TOTAL);
+        for step in 0..4 {
+            tracker.append_point_if_moved(
+                "surface", None, None, 3096.0, 1500.0 + step as f64 * 2.0, now,
+            );
+            let delta = tracker.build_live_payload(true, 30, now, false);
+            let snapshot = tracker.build_payload(true, 30, now);
+            if step == 0 {
+                println!(
+                    "Saturated trail: live={} bytes, snapshot={} bytes",
+                    serde_json::to_vec(&delta).unwrap().len(),
+                    serde_json::to_vec(&snapshot).unwrap().len(),
+                );
+            }
+            assert!(delta.trail_incremental);
+            assert_eq!(delta.segments[0].points.len(), 1);
+            points.extend_from_slice(&delta.segments[0].points);
+            let start = delta.trail_start_ms.unwrap();
+            points.retain(|p| p.timestamp_ms >= start);
+            assert_eq!(points.len(), snapshot.segments[0].points.len());
+            assert!(points.iter().zip(&snapshot.segments[0].points)
+                .all(|(a, b)| a.timestamp_ms == b.timestamp_ms && a.lat == b.lat && a.lng == b.lng));
+            now += 125;
+        }
+        tracker.clear_trail();
+        assert!(!tracker.build_live_payload(true, 30, now, false).trail_incremental);
+    }
+
+    #[test]
+    fn pruning_adjusts_live_cursor_but_segment_changes_force_full_sync() {
+        let mut tr = MinimapTrackerCore::new();
+        let t = 1_700_000_000_000;
+        tr.ingest_observation(&mk_obs("surface", None, None, 1000.0, 1000.0), t);
+        tr.append_point_if_moved("surface", None, None, 3096.0, 1002.0, t + 100);
+        tr.mark_full_snapshot_sent();
+        tr.prune_old_points(t + 200, 100);
+        tr.append_point_if_moved("surface", None, None, 3096.0, 1004.0, t + 200);
+        let delta = tr.build_live_payload(true, 10, t + 200, false);
+        assert!(delta.trail_incremental);
+        assert_eq!(delta.trail_start_ms, Some(t + 100));
+        assert_eq!(delta.segments[0].points.len(), 1);
+        assert_eq!(delta.segments[0].points[0].timestamp_ms, t + 200);
+        tr.start_new_segment("surface", None, None, 3000.0, 2000.0, t + 300);
+        let split = tr.build_live_payload(true, 10, t + 300, false);
+        assert!(!split.trail_incremental);
+        assert_eq!(split.segments.len(), 2);
+        tr.prune_old_points(t + 400, 100);
+        let merged = tr.build_live_payload(true, 10, t + 400, false);
+        assert!(!merged.trail_incremental);
+        assert_eq!(merged.segments.len(), 1);
+        assert_eq!(merged.segments[0].points[0].timestamp_ms, t + 300);
     }
 
     #[test]

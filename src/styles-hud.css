@@ -20,6 +20,7 @@ body.hud-window-mode #app {
 
 .hud-root {
   width: 100%;
+  max-height: 100vh;
   padding: 2px 2px 4px;
   display: flex;
   flex-direction: column;
@@ -39,6 +40,7 @@ body.hud-window-mode #app {
 
 .hud-window {
   position: relative;
+  min-height: 0;
   width: 100%;
   display: flex;
   flex-direction: column;
@@ -142,6 +144,20 @@ body.hud-window-mode #app {
   flex-shrink: 0;
 }
 
+.hud-body {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+/* If the pin fills the available height, scroll the whole body, not a zero-height list. */
+.hud-window.is-short .hud-list,
+.hud-window.is-interactive .hud-body:has(.hud-pin-card:hover) .hud-list {
+  flex-shrink: 0;
+  overflow: visible;
+}
+
 /* HUD Top Pinned Tracking Strip (strict single-line, zero wrap, no green dot) */
 .hud-pin-host {
   padding: 5px 5px 0;
@@ -150,6 +166,10 @@ body.hud-window-mode #app {
 
 .hud-pin-host:has(+ .hud-list:empty) {
   padding-bottom: 5px;
+}
+
+.hud-window.is-interactive .hud-pin-host:has(+ .hud-list:empty) {
+  padding-bottom: 12px;
 }
 
 .hud-pin-card {
@@ -283,14 +303,20 @@ body.hud-window-mode #app {
   min-height: 0;
 }
 
+.hud-window.is-interactive .hud-list {
+  padding-bottom: 12px;
+}
+
 .hud-list:empty {
   display: none;
 }
 
+.hud-body::-webkit-scrollbar,
 .hud-list::-webkit-scrollbar {
   width: 4px;
 }
 
+.hud-body::-webkit-scrollbar-thumb,
 .hud-list::-webkit-scrollbar-thumb {
   background: var(--scroll-thumb);
   border-radius: 4px;
@@ -456,7 +482,7 @@ body.hud-window-mode #app {
 }
 
 .hud-tier-sep {
-  color: var(--ink-muted);
+  color: var(--ink-secondary);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -733,6 +759,7 @@ body.hud-window-mode #app {
 
 .hud-undo-host {
   width: 100%;
+  flex-shrink: 0;
 }
 
 .hud-undo-bar {
@@ -810,6 +837,7 @@ body.hud-window-mode #app {
 }
 
 .hud-notice {
+  flex-shrink: 0;
   padding: 5px 9px;
   background: var(--bg-panel);
   border: 1px solid var(--hairline-strong);
@@ -835,7 +863,19 @@ body.hud-window-mode #app {
   }
 }
 
-/* Compact narrow HUD (236px..262px) — keep marker names readable even in interactive mode */
+/* Long English directions and distance labels need a single column of actions. */
+@media (max-width: 275px) {
+  :lang(en).hud-row-act-group {
+    flex-direction: column;
+    gap: 3px;
+  }
+
+  .hud-row-dir,
+  .hud-dir-accent {
+    gap: 3px;
+  }
+}
+
 @media (max-width: 262px) {
   .hud-header {
     padding: 5px 7px;
@@ -869,10 +909,6 @@ body.hud-window-mode #app {
     padding: 1px 4px;
     gap: 2px;
     font-size: 10.5px;
-  }
-
-  .hud-row-act-group {
-    gap: 3px;
   }
 
   .hud-defer-btn,

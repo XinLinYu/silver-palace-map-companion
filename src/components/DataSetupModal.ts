@@ -2,7 +2,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { open, save } from '@tauri-apps/plugin-dialog';
 import { activeBackendLabel, diagnosticStageLabel, roiSourceLabel } from '../diagnosticLabels';
 import { getResolvedLocale, t, type MessageKey } from '../i18n';
-import { githubMarkSvg, iconHtml, type UiIconName } from '../icons';
+import { githubMarkSvg, iconHtml, settingsSolidIconSvg, type SettingsSolidIconName } from '../icons';
 import type {
   AccentPreset,
   AppConfig,
@@ -105,12 +105,12 @@ const ACCENT_PRESETS: Array<{ id: AccentPreset; labelKey: MessageKey; swatch: st
   { id: 'rose', labelKey: 'settings.accentRose', swatch: '#d95872' },
 ];
 
-const SETTINGS_TABS: Array<{ id: SettingsTabId; labelKey: MessageKey; icon: UiIconName; tone: string }> = [
-  { id: 'overlay', labelKey: 'settings.tabOverlay', icon: 'map', tone: 'blue' },
-  { id: 'display', labelKey: 'settings.tabDisplay', icon: 'layers', tone: 'teal' },
-  { id: 'tracking', labelKey: 'settings.tabTracking', icon: 'crosshair', tone: 'emerald' },
-  { id: 'keys', labelKey: 'settings.tabKeys', icon: 'keyboard', tone: 'violet' },
-  { id: 'data', labelKey: 'settings.tabData', icon: 'download', tone: 'amber' },
+const SETTINGS_TABS: Array<{ id: SettingsTabId; labelKey: MessageKey; icon: SettingsSolidIconName; tone: string }> = [
+  { id: 'overlay', labelKey: 'settings.tabOverlay', icon: 'overlay', tone: 'blue' },
+  { id: 'display', labelKey: 'settings.tabDisplay', icon: 'display', tone: 'teal' },
+  { id: 'tracking', labelKey: 'settings.tabTracking', icon: 'tracking', tone: 'emerald' },
+  { id: 'keys', labelKey: 'settings.tabKeys', icon: 'keys', tone: 'violet' },
+  { id: 'data', labelKey: 'settings.tabData', icon: 'data', tone: 'amber' },
 ];
 
 export class DataSetupModal {
@@ -393,7 +393,7 @@ export class DataSetupModal {
     if (!metaEl || !pctEl || !fillEl) return false;
     const ver = status.latestVersion ? `v${status.latestVersion.replace(/^v/i, '')}` : '';
     metaEl.textContent = t('settings.appVersionDownloading', {
-      ver: ver || 'v1.3.1',
+      ver: ver || 'v1.3.2',
       pct: status.progressPct,
     });
     pctEl.textContent = `${status.progressPct}%`;
@@ -472,7 +472,7 @@ export class DataSetupModal {
       const lbl = t(tab.labelKey);
       return `
         <button type="button" class="ios-nav-item ${active ? 'active' : ''}" data-settings-tab="${tab.id}">
-          <span class="ios-nav-icon is-${tab.tone}">${iconHtml(tab.icon, 14)}</span>
+          <span class="ios-nav-icon is-${tab.tone}">${settingsSolidIconSvg(tab.icon, 18)}</span>
           <span class="ios-nav-label">${escapeHtml(lbl)}</span>
         </button>
       `;
@@ -496,8 +496,8 @@ export class DataSetupModal {
                 pack
                   ? `<div class="ios-rail-actions">
                        <button type="button" class="ios-rail-guide-btn" id="btnSettingsRailGuide">
-                         ${iconHtml('helpCircle', 14)}
-                         <span>${escapeHtml(t('toolbar.featureGuide'))}</span>
+                         <span class="ios-rail-guide-icon">${settingsSolidIconSvg('guide', 17)}</span>
+                         <span class="ios-rail-guide-label">${escapeHtml(t('toolbar.featureGuide'))}</span>
                        </button>
                      </div>`
                   : ''
@@ -1124,22 +1124,33 @@ export class DataSetupModal {
         <div class="ios-group-card">${historyRowsHtml}</div>
       </div>
 
-      ${
-        pack
-          ? `<div class="ios-group-block">
-               <div class="ios-group-title">${escapeHtml(t('settings.helpGroup'))}</div>
-               <div class="ios-group-card">
-                 <div class="ios-row">
+      <div class="ios-group-block">
+        <div class="ios-group-title">${escapeHtml(t('settings.helpGroup'))}</div>
+        <div class="ios-group-card">
+          ${
+            pack
+              ? `<div class="ios-row">
                    <div class="ios-row-text">
                      <div class="ios-row-label">${escapeHtml(t('toolbar.featureGuide'))}</div>
                      <div class="ios-row-sub">${escapeHtml(t('settings.helpGuideSub'))}</div>
                    </div>
                    <button type="button" class="tb-btn" id="btnSettingsDataGuide">${escapeHtml(t('settings.helpGuideBtn'))}</button>
-                 </div>
-               </div>
-             </div>`
-          : ''
-      }
+                 </div>`
+              : ''
+          }
+          <div class="ios-row">
+            <div class="ios-row-text">
+              <div class="ios-row-label">${escapeHtml(t('settings.supportLabel'))}</div>
+              <div class="ios-row-sub">${escapeHtml(t('settings.supportSub'))}</div>
+            </div>
+            <button type="button" class="tb-btn ios-support-star-btn" id="btnSettingsSupportGithub">
+              <span class="ios-support-star-icon">${iconHtml('star', 13)}</span>
+              <span>${escapeHtml(t('settings.supportStarBtn'))}</span>
+              ${iconHtml('externalLink', 11)}
+            </button>
+          </div>
+        </div>
+      </div>
 
       <div class="attribution-box">
         ${t('settings.attribution')}
@@ -1241,6 +1252,10 @@ export class DataSetupModal {
     });
 
     this.el.querySelector('#btnOpenGithubRepo')?.addEventListener('click', () => {
+      this.callbacks.onOpenProjectGithub();
+    });
+
+    this.el.querySelector('#btnSettingsSupportGithub')?.addEventListener('click', () => {
       this.callbacks.onOpenProjectGithub();
     });
 

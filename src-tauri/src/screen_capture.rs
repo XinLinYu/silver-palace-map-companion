@@ -513,6 +513,68 @@ mod gdi_surface {
 
 /// Captures a specific physical-pixel rectangle into a caller-owned reusable `RgbaImage` buffer
 /// (zero per-frame heap allocations when ROI dimensions stay constant at 8 Hz).
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[inline]
+fn screen_cpu_has_avx2() -> bool {
+    static FLAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FLAG.get_or_init(|| std::arch::is_x86_feature_detected!("avx2"))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn swizzle_bgra_to_rgba_opaque_avx2(bgra: &[u8], dst: &mut [u8]) {
+    use std::arch::x86_64::*;
+
+    let byte_len = bgra.len().min(dst.len()) & !3;
+    let shuffle = _mm256_setr_epi8(
+        2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15,
+        2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15,
+    );
+    let alpha_mask = _mm256_set1_epi32(0xFF00_0000u32 as i32);
+    let sp = bgra.as_ptr();
+    let dp = dst.as_mut_ptr();
+    let mut i = 0usize;
+    while i + 64 <= byte_len {
+        let v0 = _mm256_loadu_si256(sp.add(i) as *const __m256i);
+        let v1 = _mm256_loadu_si256(sp.add(i + 32) as *const __m256i);
+        let r0 = _mm256_or_si256(_mm256_shuffle_epi8(v0, shuffle), alpha_mask);
+        let r1 = _mm256_or_si256(_mm256_shuffle_epi8(v1, shuffle), alpha_mask);
+        _mm256_storeu_si256(dp.add(i) as *mut __m256i, r0);
+        _mm256_storeu_si256(dp.add(i + 32) as *mut __m256i, r1);
+        i += 64;
+    }
+    while i + 32 <= byte_len {
+        let v0 = _mm256_loadu_si256(sp.add(i) as *const __m256i);
+        let r0 = _mm256_or_si256(_mm256_shuffle_epi8(v0, shuffle), alpha_mask);
+        _mm256_storeu_si256(dp.add(i) as *mut __m256i, r0);
+        i += 32;
+    }
+    while i < byte_len {
+        *dp.add(i) = *sp.add(i + 2);
+        *dp.add(i + 1) = *sp.add(i + 1);
+        *dp.add(i + 2) = *sp.add(i);
+        *dp.add(i + 3) = 255;
+        i += 4;
+    }
+}
+
+#[inline]
+pub(crate) fn swizzle_bgra_to_rgba_opaque(bgra: &[u8], dst: &mut [u8]) {
+    #[cfg(target_arch = "x86_64")]
+    if screen_cpu_has_avx2() {
+        unsafe {
+            swizzle_bgra_to_rgba_opaque_avx2(bgra, dst);
+        }
+        return;
+    }
+    for (src, d) in bgra.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
+        d[0] = src[2];
+        d[1] = src[1];
+        d[2] = src[0];
+        d[3] = 255;
+    }
+}
+
 #[cfg(windows)]
 pub fn capture_rect_rgba_reuse(rect: ScreenRect, reuse: &mut Option<RgbaImage>) -> Result<(), String> {
     let pixel_count = (rect.w as usize) * (rect.h as usize);
@@ -531,12 +593,7 @@ pub fn capture_rect_rgba_reuse(rect: ScreenRect, reuse: &mut Option<RgbaImage>) 
         return Err("复用图像缓冲区尺寸不足".to_string());
     }
     gdi_surface::with_captured_bgra(rect, |bgra| {
-        for (src, dst) in bgra.chunks_exact(4).zip(dst_buf.chunks_exact_mut(4)) {
-            dst[0] = src[2];
-            dst[1] = src[1];
-            dst[2] = src[0];
-            dst[3] = 255;
-        }
+        swizzle_bgra_to_rgba_opaque(bgra, &mut dst_buf[..pixel_count * 4]);
     })
 }
 
@@ -671,11 +728,16 @@ pub fn is_known_game_title(title: &str) -> bool {
 
 #[cfg(windows)]
 fn is_game_title(title: &str) -> bool {
-    if is_self_title(title) {
+    let lower = title.to_ascii_lowercase();
+    if !title.contains("白银之城")
+        && !title.contains("白銀之城")
+        && !lower.contains("silver palace")
+        && !lower.contains("silverpalace")
+    {
         return false;
     }
-    let lower = title.to_ascii_lowercase();
-    if title.contains("启动器")
+    if is_self_title(title)
+        || title.contains("启动器")
         || title.contains("啟動器")
         || title.contains("卸载")
         || title.contains("卸載")
@@ -686,10 +748,19 @@ fn is_game_title(title: &str) -> bool {
     {
         return false;
     }
-    title.contains("白银之城")
-        || title.contains("白銀之城")
-        || lower.contains("silver palace")
-        || lower.contains("silverpalace")
+    !is_desktop_app_title(&lower)
+}
+
+#[cfg(windows)]
+fn is_game_window(hwnd: windows_sys::Win32::Foundation::HWND, title: &str) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetClassNameW;
+    if title.is_empty() || !is_game_title(title) {
+        return false;
+    }
+    // A browser tab or project directory can have the exact same title as the game.
+    let mut buf = [0u16; 128];
+    let len = unsafe { GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+    !is_desktop_app_class(&String::from_utf16_lossy(&buf[..len as usize]))
 }
 
 #[cfg(windows)]
@@ -709,7 +780,12 @@ fn is_ignored_helper_class(class_name: &str) -> bool {
 
 #[cfg(windows)]
 fn is_non_game_fallback_window(class_name: &str, title: &str) -> bool {
-    if matches!(
+    is_desktop_app_class(class_name) || is_desktop_app_title(&title.to_ascii_lowercase())
+}
+
+#[cfg(windows)]
+fn is_desktop_app_class(class_name: &str) -> bool {
+    matches!(
         class_name,
         "Chrome_WidgetWin_0"
             | "Chrome_WidgetWin_1"
@@ -720,10 +796,11 @@ fn is_non_game_fallback_window(class_name: &str, title: &str) -> bool {
             | "CASCADIA_HOSTING_WINDOW_CLASS"
             | "Notepad"
             | "ConsoleWindowClass"
-    ) {
-        return true;
-    }
-    let lower = title.to_ascii_lowercase();
+    )
+}
+
+#[cfg(windows)]
+fn is_desktop_app_title(lower: &str) -> bool {
     lower.contains("google chrome")
         || lower.contains("microsoft edge")
         || lower.contains("firefox")
@@ -731,9 +808,8 @@ fn is_non_game_fallback_window(class_name: &str, title: &str) -> bool {
         || lower.contains("windows powershell")
         || lower.contains("command prompt")
         || lower.contains("task manager")
-        || title.contains("任务管理器")
-        || title.contains("文件资源管理器")
-        || title.contains("资源管理器")
+        || lower.contains("任务管理器")
+        || lower.contains("资源管理器")
 }
 
 #[cfg(windows)]
@@ -831,7 +907,7 @@ pub fn inspect_game_window(
             String::new()
         };
 
-        let is_game = !title.is_empty() && is_game_title(&title);
+        let is_game = is_game_window(hwnd, &title);
 
         if is_game {
             if !iconic && is_window_cloaked(hwnd) {
@@ -1089,7 +1165,7 @@ pub fn detect_unoccluded_game_minimap(
             String::new()
         };
 
-        let is_game = !title.is_empty() && is_game_title(&title);
+        let is_game = is_game_window(hwnd, &title);
 
         if is_game {
             if !iconic && is_window_cloaked(hwnd) {
@@ -1317,7 +1393,7 @@ pub fn find_game_window_hwnd() -> Option<isize> {
             return 1;
         }
         let title = String::from_utf16_lossy(&title_buf[..tlen as usize]);
-        if is_game_title(&title) {
+        if is_game_window(hwnd, &title) {
             if let Some(rc) = get_client_screen_rect(hwnd) {
                 if rc.x > -16000 && rc.y > -16000 {
                     ctx.found = Some(hwnd as isize);
@@ -1378,7 +1454,7 @@ pub fn detect_game_client_or_desktop_rect(
             return 1;
         }
         let title = String::from_utf16_lossy(&title_buf[..tlen as usize]);
-        if is_game_title(&title) {
+        if is_game_window(hwnd, &title) {
             if let Some(rc) = get_client_screen_rect(hwnd) {
                 if rc.x > -16000 && rc.y > -16000 {
                     ctx.found = Some(rc);
@@ -1586,6 +1662,12 @@ mod tests {
         assert!(is_game_title("白银之城"));
         assert!(is_game_title("Silver Palace"));
         assert!(is_game_title("SilverPalace-Win64-Shipping"));
+        assert!(!is_game_title("白银之城全收集地图助手 | Silver Palace - Microsoft Edge"));
+        assert!(!is_game_title("Silver Palace - Google Chrome"));
+        assert!(!is_game_title("SilverPalace - Visual Studio Code"));
+        assert!(is_non_game_fallback_window("Chrome_WidgetWin_1", "白银之城"));
+        assert!(is_non_game_fallback_window("CabinetWClass", "SilverPalace"));
+        assert!(!is_non_game_fallback_window("UnrealWindow", "Silver Palace"));
         assert!(!is_game_title("白银之城启动器"));
         assert!(!is_game_title("SilverPalaceLauncherCN"));
         assert!(!is_game_title("SilverPalaceMonitorCN"));
@@ -1621,6 +1703,26 @@ mod tests {
                 "Self window title must never match is_game_title: {}",
                 self_title
             );
+        }
+    }
+
+    #[test]
+    fn avx2_bgra_to_rgba_swizzle_matches_scalar_bit_exact() {
+        // Test unaligned tail lengths (17 pixels = 68 bytes, 1080p = 1920*1080*4 bytes)
+        for &pix_count in &[1usize, 7, 8, 15, 16, 17, 33, 256 * 256] {
+            let mut bgra = vec![0u8; pix_count * 4];
+            for i in 0..bgra.len() {
+                bgra[i] = ((i.wrapping_mul(37).wrapping_add(13)) & 0xFF) as u8;
+            }
+            let mut dst = vec![0u8; pix_count * 4];
+            swizzle_bgra_to_rgba_opaque(&bgra, &mut dst);
+            for p in 0..pix_count {
+                let o = p * 4;
+                assert_eq!(dst[o], bgra[o + 2]);
+                assert_eq!(dst[o + 1], bgra[o + 1]);
+                assert_eq!(dst[o + 2], bgra[o]);
+                assert_eq!(dst[o + 3], 255);
+            }
         }
     }
 }

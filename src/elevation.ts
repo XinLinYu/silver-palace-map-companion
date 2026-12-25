@@ -18,14 +18,26 @@ interface RawElevationEntry {
 
 const BUILTIN_ELEVATION_META = rawElevationMetaJson as Record<string, RawElevationEntry>;
 
+let cachedElevLocale = '';
+let baseElevCache = new WeakMap<MarkerRecord, ResolvedElevation>();
+
 export function resolveMarkerElevation(
   marker: MarkerRecord,
   overrides?: Record<string, ElevationLevel>,
 ): ResolvedElevation {
-  const isSewerLayer = Boolean(marker.indoor);
-  const builtin = BUILTIN_ELEVATION_META[marker.id];
   const overrideLevel = overrides?.[marker.id];
   const loc = getResolvedLocale();
+  if (cachedElevLocale !== loc) {
+    cachedElevLocale = loc;
+    baseElevCache = new WeakMap();
+  }
+  // A replacement pack may reuse an ID for a different marker or floor.
+  if (overrideLevel === undefined) {
+    const cached = baseElevCache.get(marker);
+    if (cached) return cached;
+  }
+  const isSewerLayer = Boolean(marker.indoor);
+  const builtin = BUILTIN_ELEVATION_META[marker.id];
   const useBuiltinDetail = loc === 'zh-CN';
 
   if (isValidElevationLevel(overrideLevel)) {
@@ -42,8 +54,9 @@ export function resolveMarkerElevation(
     };
   }
 
+  let resolved: ResolvedElevation;
   if (builtin && isValidElevationLevel(builtin.l)) {
-    return {
+    resolved = {
       level: builtin.l,
       shortLabel: getElevationShortLabel(builtin.l),
       detailTag:
@@ -52,30 +65,31 @@ export function resolveMarkerElevation(
       isOverridden: false,
       sortRank: ELEVATION_SORT_RANK[builtin.l],
     };
-  }
-
-  if (marker.itemId === 'chest_sky') {
-    return {
+  } else if (marker.itemId === 'chest_sky') {
+    resolved = {
       level: 'air',
       shortLabel: getElevationShortLabel('air'),
       detailTag: loc === 'en-US' ? 'Mid-air Balloon' : loc === 'zh-TW' ? '半空氣球' : '半空气球',
       isOverridden: false,
       sortRank: ELEVATION_SORT_RANK.air,
     };
+  } else {
+    resolved = {
+      level: 'unknown',
+      shortLabel: getElevationShortLabel('unknown'),
+      detailTag:
+        loc === 'en-US'
+          ? 'Unverified'
+          : loc === 'zh-TW'
+            ? '新增未標·待核實'
+            : '新增未标·待核实',
+      isOverridden: false,
+      sortRank: ELEVATION_SORT_RANK.unknown,
+    };
   }
 
-  return {
-    level: 'unknown',
-    shortLabel: getElevationShortLabel('unknown'),
-    detailTag:
-      loc === 'en-US'
-        ? 'Unverified'
-        : loc === 'zh-TW'
-          ? '新增未標·待核實'
-          : '新增未标·待核实',
-    isOverridden: false,
-    sortRank: ELEVATION_SORT_RANK.unknown,
-  };
+  baseElevCache.set(marker, resolved);
+  return resolved;
 }
 
 export function getBuiltinElevationCount(): number {

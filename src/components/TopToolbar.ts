@@ -28,6 +28,7 @@ export interface TopToolbarCallbacks {
   onSearchChange: (q: string) => void;
   onPickSearchMarker: (marker: MarkerRecord) => void;
   onInstallUpdate: () => void;
+  onOpenProjectGithub: () => void;
   onFindNearest: () => void;
   onToggleFollowPlayer: () => void;
   onSyncNow: () => void;
@@ -449,7 +450,7 @@ export class TopToolbar {
 
   private renderUpdatePopover(st: UpdateStatusPayload): void {
     if (!this.updatePopoverEl) return;
-    const ver = st.latestVersion ? `v${st.latestVersion.replace(/^v/i, '')}` : 'v1.3.1';
+    const ver = st.latestVersion ? `v${st.latestVersion.replace(/^v/i, '')}` : 'v1.3.2';
     const notesText = (st.notes ?? '').trim();
     const notesLines = notesText
       ? notesText
@@ -466,11 +467,23 @@ export class TopToolbar {
         <span class="upd-pop-meta">${escapeHtml(t('toolbar.updatePopCurrent', { ver: st.currentVersion }))}</span>
       </div>
       <div class="upd-pop-notes">${notesLines}</div>
+      <div class="upd-pop-support">
+        <button type="button" class="upd-pop-star-link" id="btnPopoverOpenGithub">
+          <span class="upd-pop-star-icon">${iconHtml('star', 13)}</span>
+          <span>${escapeHtml(t('toolbar.updatePopStar'))}</span>
+          ${iconHtml('externalLink', 11)}
+        </button>
+      </div>
       <div class="upd-pop-foot">
         <span class="upd-pop-hint">${escapeHtml(t('toolbar.updatePopHint'))}</span>
         <button type="button" class="tb-btn primary" id="btnPopoverInstallUpdate">${escapeHtml(t('toolbar.updateInstallNow'))}</button>
       </div>
     `;
+    this.updatePopoverEl
+      .querySelector('#btnPopoverOpenGithub')
+      ?.addEventListener('click', () => {
+        this.callbacks.onOpenProjectGithub();
+      });
     this.updatePopoverEl
       .querySelector('#btnPopoverInstallUpdate')
       ?.addEventListener('click', () => {

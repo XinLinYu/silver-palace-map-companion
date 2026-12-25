@@ -375,45 +375,58 @@ export class SidebarFilter {
     let regionProgressDone = 0;
     let gatherDone = 0;
 
-    const districtStats = new Map<
-      string,
-      { total: number; done: number; gatherTotal: number; uncollectedIds: string[] }
-    >();
+    const needDistrictStats = this.activeTab === 'districts';
+    const districtStats = needDistrictStats
+      ? new Map<
+          string,
+          { total: number; done: number; gatherTotal: number; uncollectedIds: string[] }
+        >()
+      : null;
 
     const deferredList: Array<{ marker: MarkerRecord; reason: string }> = [];
     this.lastDeferredLookup.clear();
 
     const markers = pack.markers;
     const regionFlags = meta.markerCountsForRegion;
+    const hasDeferredEntries = Object.keys(deferredMap).length > 0;
     for (let i = 0; i < markers.length; i++) {
       const m = markers[i];
       const isDone = collectedIds.has(m.id);
       if (isDone) {
         itemCollected.set(m.itemId, (itemCollected.get(m.itemId) ?? 0) + 1);
-      } else if (Object.prototype.hasOwnProperty.call(deferredMap, m.id)) {
+      } else if (hasDeferredEntries && Object.prototype.hasOwnProperty.call(deferredMap, m.id)) {
         deferredList.push({ marker: m, reason: deferredMap[m.id] ?? '' });
         this.lastDeferredLookup.set(m.id, m);
       }
 
-      const d = districtStats.get(m.resolvedRegion) ?? {
-        total: 0,
-        done: 0,
-        gatherTotal: 0,
-        uncollectedIds: [],
-      };
       if (regionFlags[i] === 1) {
-        d.total += 1;
-        if (isDone) {
-          regionProgressDone += 1;
-          d.done += 1;
-        } else {
-          d.uncollectedIds.push(m.id);
-        }
-      } else {
-        d.gatherTotal += 1;
-        if (isDone) gatherDone += 1;
+        if (isDone) regionProgressDone += 1;
+      } else if (isDone) {
+        gatherDone += 1;
       }
-      districtStats.set(m.resolvedRegion, d);
+
+      if (districtStats) {
+        let d = districtStats.get(m.resolvedRegion);
+        if (!d) {
+          d = {
+            total: 0,
+            done: 0,
+            gatherTotal: 0,
+            uncollectedIds: [],
+          };
+          districtStats.set(m.resolvedRegion, d);
+        }
+        if (regionFlags[i] === 1) {
+          d.total += 1;
+          if (isDone) {
+            d.done += 1;
+          } else {
+            d.uncollectedIds.push(m.id);
+          }
+        } else {
+          d.gatherTotal += 1;
+        }
+      }
     }
 
     const overallPct =
@@ -435,9 +448,11 @@ export class SidebarFilter {
           customPresets,
         );
 
-    this.lastDistrictUncollected.clear();
-    for (const [dName, dStat] of districtStats) {
-      this.lastDistrictUncollected.set(dName, dStat.uncollectedIds);
+    if (districtStats) {
+      this.lastDistrictUncollected.clear();
+      for (const [dName, dStat] of districtStats) {
+        this.lastDistrictUncollected.set(dName, dStat.uncollectedIds);
+      }
     }
 
     const loc = getResolvedLocale();
@@ -487,7 +502,7 @@ export class SidebarFilter {
             deferredList,
             onlyDeferred,
           )
-        : this.renderDistrictsTab(districtStats, overallPct, regionProgressDone, regionProgressTotal);
+        : this.renderDistrictsTab(districtStats!, overallPct, regionProgressDone, regionProgressTotal);
 
     this.scrollEl.innerHTML = `<div class="sidebar-pane ${animateTabReveal ? 'is-entering' : ''}">${contentHtml}</div>`;
 

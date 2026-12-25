@@ -625,14 +625,27 @@ fn downsample_gray_half_triangle(gray: &GrayImage) -> GrayImage {
     GrayImage::from_raw(dw as u32, dh as u32, out).unwrap()
 }
 
-fn build_triangle_1d_taps(src_len: usize, dst_len: usize) -> Vec<Vec<(usize, u16)>> {
+struct FlatTriangleTaps {
+    /// For each destination index `d`, `(start, end)` slice bounds inside `indices` / `weights`.
+    ranges: Vec<(usize, usize)>,
+    indices: Vec<usize>,
+    weights: Vec<u16>,
+}
+
+fn build_triangle_1d_taps_flat(src_len: usize, dst_len: usize) -> FlatTriangleTaps {
     let scale = src_len as f32 / dst_len as f32;
-    let mut all_taps = Vec::with_capacity(dst_len);
+    let est_taps = (scale.ceil() as usize * 2 + 2) * dst_len;
+    let mut ranges = Vec::with_capacity(dst_len);
+    let mut indices = Vec::with_capacity(est_taps);
+    let mut weights = Vec::with_capacity(est_taps);
+    let mut raw_taps: Vec<(usize, f32)> = Vec::with_capacity(16);
+
     for out_i in 0..dst_len {
+        let start = indices.len();
         let center = (out_i as f32 + 0.5) * scale;
         let left = (center - scale).floor() as isize;
         let right = (center + scale).ceil() as isize;
-        let mut raw_taps: Vec<(usize, f32)> = Vec::new();
+        raw_taps.clear();
         let mut sum_w = 0.0f32;
         for in_i in left..=right {
             let dist = ((in_i as f32 + 0.5) - center).abs();
@@ -650,12 +663,13 @@ fn build_triangle_1d_taps(src_len: usize, dst_len: usize) -> Vec<Vec<(usize, u16
         }
         if raw_taps.is_empty() || sum_w <= 1e-6 {
             let idx = center.floor().clamp(0.0, (src_len - 1) as f32) as usize;
-            all_taps.push(vec![(idx, 1024u16)]);
+            indices.push(idx);
+            weights.push(1024u16);
+            ranges.push((start, start + 1));
             continue;
         }
-        let mut quant: Vec<(usize, u16)> = Vec::with_capacity(raw_taps.len());
         let mut q_sum = 0i32;
-        let mut max_pos = 0usize;
+        let mut max_pos = start;
         let mut max_w = 0u16;
         for &(idx, w) in &raw_taps {
             let qw = ((w / sum_w) * 1024.0).round() as u16;
@@ -664,23 +678,85 @@ fn build_triangle_1d_taps(src_len: usize, dst_len: usize) -> Vec<Vec<(usize, u16
             }
             if qw >= max_w {
                 max_w = qw;
-                max_pos = quant.len();
+                max_pos = weights.len();
             }
             q_sum += qw as i32;
-            quant.push((idx, qw));
+            indices.push(idx);
+            weights.push(qw);
         }
-        if quant.is_empty() {
-            quant.push((raw_taps[0].0, 1024));
+        if indices.len() == start {
+            indices.push(raw_taps[0].0);
+            weights.push(1024);
         } else if q_sum != 1024 {
-            let adj = (quant[max_pos].1 as i32 + (1024 - q_sum)).max(1) as u16;
-            quant[max_pos].1 = adj;
+            let adj = (weights[max_pos] as i32 + (1024 - q_sum)).max(1) as u16;
+            weights[max_pos] = adj;
         }
-        all_taps.push(quant);
+        ranges.push((start, indices.len()));
     }
-    all_taps
+    FlatTriangleTaps {
+        ranges,
+        indices,
+        weights,
+    }
 }
 
-/// Fast precomputed fixed-point separable Triangle downsampler (`sum(weights) == 1024`).
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[inline]
+fn cpu_has_avx2_fma() -> bool {
+    static FLAG: OnceLock<bool> = OnceLock::new();
+    *FLAG.get_or_init(|| {
+        std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
+    })
+}
+
+#[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+#[inline]
+fn cpu_has_avx2_fma() -> bool {
+    false
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+unsafe fn accumulate_weighted_u16_row_avx2(row_acc: &mut [u32], srow: &[u16], w32: u32) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    let len = row_acc.len().min(srow.len());
+    let w_vec = _mm256_set1_epi32(w32 as i32);
+    let acc_ptr = row_acc.as_mut_ptr();
+    let src_ptr = srow.as_ptr();
+    let mut x = 0usize;
+    while x + 16 <= len {
+        let s0 = _mm_loadu_si128(src_ptr.add(x) as *const __m128i);
+        let s1 = _mm_loadu_si128(src_ptr.add(x + 8) as *const __m128i);
+        let v0 = _mm256_cvtepu16_epi32(s0);
+        let v1 = _mm256_cvtepu16_epi32(s1);
+        let a0 = _mm256_loadu_si256(acc_ptr.add(x) as *const __m256i);
+        let a1 = _mm256_loadu_si256(acc_ptr.add(x + 8) as *const __m256i);
+        let r0 = _mm256_add_epi32(a0, _mm256_mullo_epi32(v0, w_vec));
+        let r1 = _mm256_add_epi32(a1, _mm256_mullo_epi32(v1, w_vec));
+        _mm256_storeu_si256(acc_ptr.add(x) as *mut __m256i, r0);
+        _mm256_storeu_si256(acc_ptr.add(x + 8) as *mut __m256i, r1);
+        x += 16;
+    }
+    while x + 8 <= len {
+        let s0 = _mm_loadu_si128(src_ptr.add(x) as *const __m128i);
+        let v0 = _mm256_cvtepu16_epi32(s0);
+        let a0 = _mm256_loadu_si256(acc_ptr.add(x) as *const __m256i);
+        let r0 = _mm256_add_epi32(a0, _mm256_mullo_epi32(v0, w_vec));
+        _mm256_storeu_si256(acc_ptr.add(x) as *mut __m256i, r0);
+        x += 8;
+    }
+    while x < len {
+        *acc_ptr.add(x) += *src_ptr.add(x) as u32 * w32;
+        x += 1;
+    }
+}
+
+/// Fast precomputed fixed-point separable Triangle downsampler (`sum(weights) == 1024`)
+/// using flattened contiguous tap tables and AVX2 vertical accumulation.
 fn resize_gray_triangle_fast(gray: &GrayImage, dst_w: u32, dst_h: u32) -> GrayImage {
     let src_w = gray.width();
     let src_h = gray.height();
@@ -698,30 +774,41 @@ fn resize_gray_triangle_fast(gray: &GrayImage, dst_w: u32, dst_h: u32) -> GrayIm
     let sh = src_h as usize;
     let dw = dst_w as usize;
     let dh = dst_h as usize;
-    let x_taps = build_triangle_1d_taps(sw, dw);
-    let y_taps = build_triangle_1d_taps(sh, dh);
+    let x_taps = build_triangle_1d_taps_flat(sw, dw);
+    let y_taps = build_triangle_1d_taps_flat(sh, dh);
     let src = gray.as_raw();
+    let x_idx = &x_taps.indices;
+    let x_wt = &x_taps.weights;
 
     let mut tmp = vec![0u16; dw * sh];
     for y in 0..sh {
-        let srow = y * sw;
-        let drow = y * dw;
-        for dx in 0..dw {
+        let srow = &src[y * sw..(y + 1) * sw];
+        let drow = &mut tmp[y * dw..(y + 1) * dw];
+        for (dx, &(start, end)) in x_taps.ranges.iter().enumerate() {
             let mut acc = 0u32;
-            for &(sx, w) in &x_taps[dx] {
-                acc += src[srow + sx] as u32 * w as u32;
+            for t in start..end {
+                acc += srow[x_idx[t]] as u32 * x_wt[t] as u32;
             }
-            tmp[drow + dx] = ((acc + 512) >> 10) as u16;
+            drow[dx] = ((acc + 512) >> 10) as u16;
         }
     }
 
     let mut out = vec![0u8; dw * dh];
     let mut row_acc = vec![0u32; dw];
-    for dy in 0..dh {
+    let use_avx2 = cpu_has_avx2_fma();
+    for (dy, &(start, end)) in y_taps.ranges.iter().enumerate() {
         row_acc.fill(0);
-        for &(sy, w) in &y_taps[dy] {
-            let w32 = w as u32;
+        for t in start..end {
+            let sy = y_taps.indices[t];
+            let w32 = y_taps.weights[t] as u32;
             let srow = &tmp[sy * dw..(sy + 1) * dw];
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            if use_avx2 {
+                unsafe {
+                    accumulate_weighted_u16_row_avx2(&mut row_acc, srow, w32);
+                }
+                continue;
+            }
             for (acc, &v) in row_acc.iter_mut().zip(srow.iter()) {
                 *acc += v as u32 * w32;
             }
@@ -4111,7 +4198,7 @@ impl MapFeatureIndex {
                     let eff = hit.sc * win_fine.scale;
                     let c_tbl = build_dense_sample_table(hud, win_fine.w as usize, eff, hit.rot_deg, 6);
                     let f_tbl = build_dense_sample_table(hud, win_fine.w as usize, eff, hit.rot_deg, 5);
-                    let mut best_sib: Option<(usize, f32, f32, f32, f64, f64)> = None;
+                    let mut candidates = vec![(hit.t_idx, hit.raw_score, hit.zg, hit.zl, hit.mx, hit.my)];
                     for (sib_ti, sib) in self.targets.iter().enumerate() {
                         if sib_ti == hit.t_idx
                             || sib.target_kind != "indoor"
@@ -4137,21 +4224,32 @@ impl MapFeatureIndex {
                             local_dense_search(hud, sib_fine, hit.mx, hit.my, hit.sc, hit.rot_deg, 8)
                         };
                         if let Some((sr, szg, szl, smx, smy)) = probe {
-                            if sr > hit.raw_score + 1e-4
-                                && best_sib.map(|b| sr > b.1).unwrap_or(true)
+                            candidates.push((sib_ti, sr, szg, szl, smx, smy));
+                        }
+                    }
+                    candidates.sort_by(|a, b| b.1.total_cmp(&a.1));
+                    let best = candidates[0];
+                    let mut selected = best;
+                    // Shared corridors can give virtually equal sparse ZNCC peaks.
+                    // Compare the same low-gradient pixels at the same subpixel pose
+                    // only for ambiguous cold starts, never during routine tracking.
+                    if best.1 >= 0.60 && candidates.get(1).is_some_and(|c| best.1 - c.1 < 0.01) {
+                        let mut min_error = 3.0;
+                        for &candidate in &candidates {
+                            if best.1 - candidate.1 >= 0.01 || candidate.2 < 0.35 || candidate.3 < 0.36
+                                || (best.4 - candidate.4).hypot(best.5 - candidate.5) > 3.0
                             {
-                                best_sib = Some((sib_ti, sr, szg, szl, smx, smy));
+                                continue;
+                            }
+                            let fine = self.targets[candidate.0].fine_dense.as_ref().unwrap();
+                            let error = indoor_texture_error(hud, fine, best.4, best.5, hit.sc, hit.rot_deg);
+                            if error < min_error {
+                                min_error = error;
+                                selected = candidate;
                             }
                         }
                     }
-                    if let Some((sib_ti, sr, szg, szl, smx, smy)) = best_sib {
-                        hit.t_idx = sib_ti;
-                        hit.raw_score = sr;
-                        hit.zg = szg;
-                        hit.zl = szl;
-                        hit.mx = smx;
-                        hit.my = smy;
-                    }
+                    (hit.t_idx, hit.raw_score, hit.zg, hit.zl, hit.mx, hit.my) = selected;
                 }
             }
             best_hit = Some(hit);
@@ -4190,6 +4288,43 @@ impl MapFeatureIndex {
 
         empty_minimap_res(false, elapsed_ms)
     }
+}
+
+fn indoor_texture_error(
+    hud: &HudMinimapPatch,
+    fine: &DensePyramidMap,
+    mx: f64,
+    my: f64,
+    scale: f32,
+    rotation: f32,
+) -> f32 {
+    let (sin, cos) = (-rotation).to_radians().sin_cos();
+    let side = CANONICAL_HUD_SIZE as usize;
+    let stride = fine.w as usize;
+    let mut sum = 0.0;
+    let mut count = 0;
+    for i in 0..side * side {
+        if hud.valid_mask[i] == 0 || hud.canonical_grad[i] > 20 {
+            continue;
+        }
+        let dx = (i % side) as f32 + 0.5 - CANONICAL_HUD_R_INNER;
+        let dy = (i / side) as f32 + 0.5 - CANONICAL_HUD_R_INNER;
+        let x = (mx as f32 + scale * (dx * cos - dy * sin)) * fine.scale;
+        let y = (my as f32 + scale * (dx * sin + dy * cos)) * fine.scale;
+        if x < 0.0 || y < 0.0 || x >= (fine.w - 1) as f32 || y >= (fine.h - 1) as f32 {
+            continue;
+        }
+        let idx = y as usize * stride + x as usize;
+        let (fx, fy) = (x.fract(), y.fract());
+        let row = |p: usize| {
+            fine.gl[p][1] as f32 * (1.0 - fx) + fine.gl[p + 1][1] as f32 * fx
+        };
+        let luma = row(idx) * (1.0 - fy) + row(idx + stride) * fy;
+        // Bound the influence of icon remnants and background visible through the map.
+        sum += (luma - hud.canonical_luma[i] as f32).abs().min(10.0);
+        count += 1;
+    }
+    if count < 64 { f32::INFINITY } else { sum / count as f32 }
 }
 
 fn empty_minimap_res(occluded: bool, elapsed_ms: u64) -> MinimapMatchResult {
@@ -4723,34 +4858,72 @@ fn extract_hud_minimap_patch_with_scratch(
     let icon_hit = &mut scratch.icon_hit;
     let white_poi_raw = &mut scratch.white_poi_raw;
 
-    let active_r2 = (half + 3.0) * (half + 3.0);
+    let active_r = half + 3.0;
+    let active_r2 = active_r * active_r;
+    let max_sx_valid = (w - 1) as f32;
+    let max_sy_valid = (h - 1) as f32;
     for y in 0..side {
         let dy = y as f32 + 0.5 - half;
         let dy2 = dy * dy;
         let row = y * side;
-        for x in 0..side {
+        if dy2 > active_r2 {
+            icon_hit[row..row + side].fill(true);
+            continue;
+        }
+        let sy = cy + dy * src_per_can;
+        if sy < 0.0 || sy >= max_sy_valid {
+            icon_hit[row..row + side].fill(true);
+            continue;
+        }
+        let y0 = sy.floor() as usize;
+        let fy = sy - y0 as f32;
+        let row0 = y0 * stride;
+        let row1 = row0 + stride;
+        let max_dx = (active_r2 - dy2).sqrt();
+        let x_start = ((half - max_dx - 0.5).ceil().max(0.0) as usize).min(side);
+        let x_end = (((half + max_dx - 0.5).floor() as isize + 1).clamp(0, side as isize)) as usize;
+        if x_start > 0 {
+            icon_hit[row..row + x_start].fill(true);
+        }
+        if x_end < side {
+            icon_hit[row + x_end..row + side].fill(true);
+        }
+        for x in x_start..x_end {
             let dx = x as f32 + 0.5 - half;
             let idx = row + x;
-            // Skip expensive bilinear RGBA interpolation strictly outside the circular HUD disk (+3px stencil margin)
-            if dx * dx + dy2 > active_r2 {
+            let sx = cx + dx * src_per_can;
+            if sx < 0.0 || sx >= max_sx_valid {
                 icon_hit[idx] = true;
                 continue;
             }
-            let sx = cx + dx * src_per_can;
-            let sy = cy + dy * src_per_can;
-            if let Some(rgb) = sample_rgba_bilinear(crop_rgba, sx, sy) {
-                let l = (0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2]).clamp(0.0, 255.0);
-                luma_raw[idx] = l.round() as u8;
-                let is_white_poi = rgb[0] >= 220.0 && rgb[1] >= 220.0 && rgb[2] >= 216.0;
-                let is_blue_beacon = rgb[2] >= 172.0 && (rgb[2] - rgb[0]) >= 36.0;
-                let is_gold_marker = rgb[0] >= 218.0 && rgb[1] >= 200.0 && (rgb[0] - rgb[2]) >= 32.0;
-                if is_blue_beacon || is_gold_marker {
-                    icon_hit[idx] = true;
-                } else if is_white_poi {
-                    white_poi_raw[idx] = true;
-                }
-            } else {
+            let x0 = sx.floor() as usize;
+            let fx = sx - x0 as f32;
+            let i00 = row0 + x0 * 4;
+            let i10 = i00 + 4;
+            let i01 = row1 + x0 * 4;
+            let i11 = i01 + 4;
+
+            let r_top = raw[i00] as f32 + (raw[i10] as f32 - raw[i00] as f32) * fx;
+            let r_bot = raw[i01] as f32 + (raw[i11] as f32 - raw[i01] as f32) * fx;
+            let r = r_top + (r_bot - r_top) * fy;
+
+            let g_top = raw[i00 + 1] as f32 + (raw[i10 + 1] as f32 - raw[i00 + 1] as f32) * fx;
+            let g_bot = raw[i01 + 1] as f32 + (raw[i11 + 1] as f32 - raw[i01 + 1] as f32) * fx;
+            let g = g_top + (g_bot - g_top) * fy;
+
+            let b_top = raw[i00 + 2] as f32 + (raw[i10 + 2] as f32 - raw[i00 + 2] as f32) * fx;
+            let b_bot = raw[i01 + 2] as f32 + (raw[i11 + 2] as f32 - raw[i01 + 2] as f32) * fx;
+            let b = b_top + (b_bot - b_top) * fy;
+
+            let l = (0.299 * r + 0.587 * g + 0.114 * b).clamp(0.0, 255.0);
+            luma_raw[idx] = l.round() as u8;
+            let is_white_poi = r >= 220.0 && g >= 220.0 && b >= 216.0;
+            let is_blue_beacon = b >= 172.0 && (b - r) >= 36.0;
+            let is_gold_marker = r >= 218.0 && g >= 200.0 && (r - b) >= 32.0;
+            if is_blue_beacon || is_gold_marker {
                 icon_hit[idx] = true;
+            } else if is_white_poi {
+                white_poi_raw[idx] = true;
             }
         }
     }
@@ -5192,6 +5365,8 @@ struct DenseSampleTable {
     inv_sqrt_vl: f32,
     margin_x: i32,
     margin_y: i32,
+    min_offset: isize,
+    max_offset: isize,
 }
 
 fn build_dense_sample_table(
@@ -5214,6 +5389,8 @@ fn build_dense_sample_table(
     let mut ql_raw = Vec::with_capacity(320);
     let mut max_dx = 0i32;
     let mut max_dy = 0i32;
+    let mut min_offset = isize::MAX;
+    let mut max_offset = isize::MIN;
 
     for y in (4..(side - 4)).step_by(sample_step) {
         let dy = y as f32 + 0.5 - half;
@@ -5227,7 +5404,10 @@ fn build_dense_sample_table(
             let mdy = (eff_scale * (dx * sin_t + dy * cos_t)).round() as i32;
             max_dx = max_dx.max(mdx.abs());
             max_dy = max_dy.max(mdy.abs());
-            offsets.push(mdy as isize * map_stride as isize + mdx as isize);
+            let off = mdy as isize * map_stride as isize + mdx as isize;
+            min_offset = min_offset.min(off);
+            max_offset = max_offset.max(off);
+            offsets.push(off);
             dx_vec.push(mdx);
             dy_vec.push(mdy);
             qg_raw.push(hud.canonical_grad[idx] as f32);
@@ -5264,7 +5444,188 @@ fn build_dense_sample_table(
         inv_sqrt_vl: 1.0 / vl.sqrt(),
         margin_x: max_dx + 2,
         margin_y: max_dy + 2,
+        min_offset,
+        max_offset,
     })
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn hsum256_ps(v: std::arch::x86_64::__m256) -> f32 {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    let lo = _mm256_castps256_ps128(v);
+    let hi = _mm256_extractf128_ps(v, 1);
+    let sum128 = _mm_add_ps(lo, hi);
+    let shuf = _mm_movehdup_ps(sum128);
+    let sums = _mm_add_ps(sum128, shuf);
+    let shuf2 = _mm_movehl_ps(sums, sums);
+    _mm_cvtss_f32(_mm_add_ss(sums, shuf2))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn eval_dense_zncc_fast_avx2_fma(
+    gl_base: *const [u8; 2],
+    offsets: &[isize],
+    qg: &[f32],
+    ql: &[f32],
+) -> (f32, f32, f32, f32, f32, f32) {
+    use std::arch::x86_64::*;
+
+    let n = offsets.len();
+    let off_ptr = offsets.as_ptr();
+    let qg_ptr = qg.as_ptr();
+    let ql_ptr = ql.as_ptr();
+
+    let mut v_sg = _mm256_setzero_ps();
+    let mut v_sl = _mm256_setzero_ps();
+    let mut v_sg2 = _mm256_setzero_ps();
+    let mut v_sl2 = _mm256_setzero_ps();
+    let mut v_dg = _mm256_setzero_ps();
+    let mut v_dl = _mm256_setzero_ps();
+
+    let mut k = 0usize;
+    while k + 8 <= n {
+        let p0 = *gl_base.offset(*off_ptr.add(k));
+        let p1 = *gl_base.offset(*off_ptr.add(k + 1));
+        let p2 = *gl_base.offset(*off_ptr.add(k + 2));
+        let p3 = *gl_base.offset(*off_ptr.add(k + 3));
+        let p4 = *gl_base.offset(*off_ptr.add(k + 4));
+        let p5 = *gl_base.offset(*off_ptr.add(k + 5));
+        let p6 = *gl_base.offset(*off_ptr.add(k + 6));
+        let p7 = *gl_base.offset(*off_ptr.add(k + 7));
+
+        let mg_i = _mm256_setr_epi32(
+            p0[0] as i32,
+            p1[0] as i32,
+            p2[0] as i32,
+            p3[0] as i32,
+            p4[0] as i32,
+            p5[0] as i32,
+            p6[0] as i32,
+            p7[0] as i32,
+        );
+        let ml_i = _mm256_setr_epi32(
+            p0[1] as i32,
+            p1[1] as i32,
+            p2[1] as i32,
+            p3[1] as i32,
+            p4[1] as i32,
+            p5[1] as i32,
+            p6[1] as i32,
+            p7[1] as i32,
+        );
+        let mg = _mm256_cvtepi32_ps(mg_i);
+        let ml = _mm256_cvtepi32_ps(ml_i);
+        let vqg = _mm256_loadu_ps(qg_ptr.add(k));
+        let vql = _mm256_loadu_ps(ql_ptr.add(k));
+
+        v_sg = _mm256_add_ps(v_sg, mg);
+        v_sl = _mm256_add_ps(v_sl, ml);
+        v_sg2 = _mm256_fmadd_ps(mg, mg, v_sg2);
+        v_sl2 = _mm256_fmadd_ps(ml, ml, v_sl2);
+        v_dg = _mm256_fmadd_ps(vqg, mg, v_dg);
+        v_dl = _mm256_fmadd_ps(vql, ml, v_dl);
+        k += 8;
+    }
+
+    let mut sum_g = hsum256_ps(v_sg);
+    let mut sum_l = hsum256_ps(v_sl);
+    let mut sum_g2 = hsum256_ps(v_sg2);
+    let mut sum_l2 = hsum256_ps(v_sl2);
+    let mut dot_g = hsum256_ps(v_dg);
+    let mut dot_l = hsum256_ps(v_dl);
+
+    while k < n {
+        let [mg_u8, ml_u8] = *gl_base.offset(*off_ptr.add(k));
+        let mg = mg_u8 as f32;
+        let ml = ml_u8 as f32;
+        sum_g += mg;
+        sum_l += ml;
+        sum_g2 += mg * mg;
+        sum_l2 += ml * ml;
+        dot_g += *qg_ptr.add(k) * mg;
+        dot_l += *ql_ptr.add(k) * ml;
+        k += 1;
+    }
+
+    (sum_g, sum_l, sum_g2, sum_l2, dot_g, dot_l)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot_f32_avx2_fma(a: &[f32], b: &[f32]) -> f32 {
+    use std::arch::x86_64::*;
+
+    let n = a.len().min(b.len());
+    let ap = a.as_ptr();
+    let bp = b.as_ptr();
+    let mut acc0 = _mm256_setzero_ps();
+    let mut acc1 = _mm256_setzero_ps();
+    let mut acc2 = _mm256_setzero_ps();
+    let mut acc3 = _mm256_setzero_ps();
+    let mut k = 0usize;
+    while k + 32 <= n {
+        acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(ap.add(k)), _mm256_loadu_ps(bp.add(k)), acc0);
+        acc1 = _mm256_fmadd_ps(
+            _mm256_loadu_ps(ap.add(k + 8)),
+            _mm256_loadu_ps(bp.add(k + 8)),
+            acc1,
+        );
+        acc2 = _mm256_fmadd_ps(
+            _mm256_loadu_ps(ap.add(k + 16)),
+            _mm256_loadu_ps(bp.add(k + 16)),
+            acc2,
+        );
+        acc3 = _mm256_fmadd_ps(
+            _mm256_loadu_ps(ap.add(k + 24)),
+            _mm256_loadu_ps(bp.add(k + 24)),
+            acc3,
+        );
+        k += 32;
+    }
+    let mut acc = _mm256_add_ps(_mm256_add_ps(acc0, acc1), _mm256_add_ps(acc2, acc3));
+    while k + 8 <= n {
+        acc = _mm256_fmadd_ps(_mm256_loadu_ps(ap.add(k)), _mm256_loadu_ps(bp.add(k)), acc);
+        k += 8;
+    }
+    let mut sum = hsum256_ps(acc);
+    while k < n {
+        sum += *ap.add(k) * *bp.add(k);
+        k += 1;
+    }
+    sum
+}
+
+#[inline]
+fn dot_f32_fast(a: &[f32], b: &[f32]) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    if cpu_has_avx2_fma() {
+        return unsafe { dot_f32_avx2_fma(a, b) };
+    }
+    let n = a.len().min(b.len());
+    let mut d0 = 0.0f32;
+    let mut d1 = 0.0f32;
+    let mut d2 = 0.0f32;
+    let mut d3 = 0.0f32;
+    let mut k = 0usize;
+    while k + 4 <= n {
+        d0 += a[k] * b[k];
+        d1 += a[k + 1] * b[k + 1];
+        d2 += a[k + 2] * b[k + 2];
+        d3 += a[k + 3] * b[k + 3];
+        k += 4;
+    }
+    let mut dot = (d0 + d1) + (d2 + d3);
+    while k < n {
+        dot += a[k] * b[k];
+        k += 1;
+    }
+    dot
 }
 
 #[inline]
@@ -5292,12 +5653,32 @@ fn eval_dense_zncc_core(
             && cy >= table.margin_y
             && cy < mh - table.margin_y)
     {
-        // Branchless 4-way unrolled interleaved fast path (breaks x86 FP dependency chains & enables SIMD)
         let base = (cy as usize * wu + cx as usize) as isize;
         let offsets = &table.offsets[..n];
         let qg = &table.qg[..n];
         let ql = &table.ql[..n];
 
+        // O(1) bounds proof for zero-check AVX2+FMA fast path
+        #[cfg(target_arch = "x86_64")]
+        if cpu_has_avx2_fma()
+            && base + table.min_offset >= 0
+            && (base + table.max_offset) < gl.len() as isize
+        {
+            let (sg, sl, sg2, sl2, dg, dl) = unsafe {
+                eval_dense_zncc_fast_avx2_fma(gl.as_ptr().offset(base), offsets, qg, ql)
+            };
+            let nf = n as f32;
+            let var_g = sg2 - (sg * sg) / nf;
+            let var_l = sl2 - (sl * sl) / nf;
+            if var_g < 120.0 || var_l < 120.0 {
+                return None;
+            }
+            let zg = dg * table.inv_sqrt_vg / var_g.sqrt();
+            let zl = dl * table.inv_sqrt_vl / var_l.sqrt();
+            return Some((0.60 * zg + 0.40 * zl, zg, zl));
+        }
+
+        // Branchless 4-way unrolled interleaved fallback path
         let mut sg0 = 0.0f32;
         let mut sg1 = 0.0f32;
         let mut sg2 = 0.0f32;
@@ -5885,25 +6266,7 @@ fn score_chevron_template_at(
 
         let n_ang = bank.templates.len();
         let eval_tpl = |ti: usize| -> f32 {
-            let tpl = &bank.templates[ti][..n_pix];
-            let mut d0 = 0.0f32;
-            let mut d1 = 0.0f32;
-            let mut d2 = 0.0f32;
-            let mut d3 = 0.0f32;
-            let mut k = 0usize;
-            while k + 4 <= n_pix {
-                d0 += patch[k] * tpl[k];
-                d1 += patch[k + 1] * tpl[k + 1];
-                d2 += patch[k + 2] * tpl[k + 2];
-                d3 += patch[k + 3] * tpl[k + 3];
-                k += 4;
-            }
-            let mut dot = (d0 + d1) + (d2 + d3);
-            while k < n_pix {
-                dot += patch[k] * tpl[k];
-                k += 1;
-            }
-            dot * inv_norm
+            dot_f32_fast(patch, &bank.templates[ti][..n_pix]) * inv_norm
         };
 
         // Two-pass coarse-to-fine angle search: 15° coarse sweep (24 templates) -> ±10° fine refine
@@ -6946,6 +7309,8 @@ mod tests {
         }
         let vg_q: f32 = qg.iter().map(|v| v * v).sum();
         let vl_q: f32 = ql.iter().map(|v| v * v).sum();
+        let min_offset = *offsets.iter().min().unwrap_or(&0);
+        let max_offset = *offsets.iter().max().unwrap_or(&0);
         let tbl = DenseSampleTable {
             offsets,
             dx: dx_vec,
@@ -6956,11 +7321,34 @@ mod tests {
             inv_sqrt_vl: 1.0 / vl_q.sqrt(),
             margin_x: 12,
             margin_y: 7,
+            min_offset,
+            max_offset,
         };
         let cx_t = 160i32;
         let cy_t = 120i32;
         let (_u_comb, ug, ul) =
             eval_dense_zncc_core(&tbl, &dense, cx_t, cy_t).expect("unrolled zncc");
+        // Benchmark 50,000 dense ZNCC evaluations (equivalent to full global search workload)
+        let zncc_iters = 50_000usize;
+        let t_zncc = Instant::now();
+        let mut zncc_sink = 0.0f32;
+        for i in 0..zncc_iters {
+            let ox = 20 + (i as i32 % 280);
+            let oy = 12 + ((i as i32 / 280) % 210);
+            if let Some((c, _, _)) = eval_dense_zncc_core(&tbl, &dense, ox, oy) {
+                zncc_sink += c;
+            }
+        }
+        let zncc_ms = t_zncc.elapsed().as_secs_f64() * 1000.0;
+        std::hint::black_box(zncc_sink);
+        println!(
+            "BENCH eval_dense_zncc_core ({} evals, n={}, avx2_fma={}): total={:.2}ms ({:.3} us/eval)",
+            zncc_iters,
+            n_samples,
+            cpu_has_avx2_fma(),
+            zncc_ms,
+            (zncc_ms * 1000.0) / zncc_iters as f64
+        );
         // Naive scalar reference
         let base_idx = (cy_t as usize * map_w + cx_t as usize) as isize;
         let mut sg = 0.0f32;

@@ -1,4 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
+import { emitTo, listen } from '@tauri-apps/api/event';
 import { LogicalSize } from '@tauri-apps/api/dpi';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import type { DataSetupModal } from './components/DataSetupModal';
@@ -15,6 +16,8 @@ import {
 } from './components/FeatureGuide';
 import type { TopToolbar } from './components/TopToolbar';
 import { getBuiltinElevationCount, isValidElevationLevel, resolveMarkerElevation } from './elevation';
+import { getResolvedLocale, loadLocalePreference } from './i18n';
+import { mergePlayerTrail } from './playerTrail';
 import type { MapCanvas } from './MapCanvas';
 import { DEFAULT_HIDDEN_REFRESHABLE_ITEMS, packAssetUrl } from './markerVisuals';
 import { clusterByRadius } from './searchMatch';
@@ -35,6 +38,7 @@ import type {
   PlayerPosePayload,
   ProgressSummary,
   ProximityHudPayload,
+  QuickPeekPayload,
   ThemeMode,
   TrackingAvailabilityPayload,
   TrackingDiagnosticSnapshot,
@@ -59,6 +63,7 @@ export interface SelfTestAppHost {
   sidebarCollapsed: boolean;
   sidebarDirty: boolean;
   miniPillMode: boolean;
+  selftestMode: boolean;
   modalVisible: boolean;
   modalError: string | null;
   diagnosticSnapshot: TrackingDiagnosticSnapshot | null;
@@ -66,6 +71,11 @@ export interface SelfTestAppHost {
   calibrationSavedInCurrentOpen: boolean;
   updateStatus: UpdateStatusPayload;
   dismissedUnavailableEpisode: number;
+  localSeenGuideIds: Set<string>;
+  sessionMarkedIds: Set<string>;
+  suppressSessionMarkTracking: boolean;
+  starNudgeDeferred: boolean;
+  starNudgeDelayTimer: number | null;
   statusTimer: number | null;
   undoTimer: number | null;
   undoCloseTimer: number | null;
@@ -75,6 +85,7 @@ export interface SelfTestAppHost {
   floorBarEl: HTMLElement;
   boxBarEl: HTMLElement;
   undoToastEl: HTMLElement;
+  starNudgeEl: HTMLElement;
   statusBannerEl: HTMLElement;
   modalToastBannerEl: HTMLElement;
   poseUnavailableToastEl: HTMLElement;
@@ -93,9 +104,10 @@ export interface SelfTestAppHost {
   handleDiagnosticModalClose(): void;
   setSidebarCollapsed(collapsed: boolean): void;
   clearSelectedMarkerFast(): void;
-  applyProgress(summary: ProgressSummary): void;
+  applyProgress(summary: ProgressSummary): boolean;
   patchConfig(patch: ConfigPatch, rerender?: boolean): Promise<void>;
   applyTheme(mode: ThemeMode, preset: AccentPreset): void;
+  applyLocaleChange(rawLocale: string, persist: boolean): void;
   applyTrackingAvailability(av: TrackingAvailabilityPayload): void;
   applyAutoUpdatedPack(payload: PackUpdatedPayload): void;
   recomputeSearchMatches(): void;
@@ -104,6 +116,13 @@ export interface SelfTestAppHost {
   saveMarkerElevation(markerId: string, level: ElevationLevel | null): Promise<void>;
   showStatusBanner(msg: string): void;
   showUndoToast(message: string, onUndo: () => Promise<void>): void;
+  hasSeenStarMilestone(): boolean;
+  markStarMilestoneSeen(): void;
+  maybeScheduleStarMilestoneNudge(delayMs?: number): void;
+  isStarNudgeBlockedByUi(): boolean;
+  resumeDeferredStarNudge(delayMs?: number): void;
+  showStarNudgeToast(): void;
+  hideStarNudgeToast(): void;
   renderToolbar(): void;
   renderSidebar(): void;
   renderActiveNavBar(): void;
@@ -777,9 +796,13 @@ export async function runAutomatedSelfTest(this: SelfTestAppHost): Promise<void>
 
         await this.saveMarkerElevation(objectiveMarker.id, 'low');
         const setOk = this.progress.elevationOverrides[objectiveMarker.id] === 'low';
+        this.searchQuery = `${objectiveMarker.id}　低处`;
+        this.recomputeSearchMatches();
+        const overrideInSearch = this.searchMatches.includes(objectiveMarker);
+        this.searchQuery = '';
         await this.saveMarkerElevation(objectiveMarker.id, null);
         const resetOk = this.progress.elevationOverrides[objectiveMarker.id] === undefined;
-        elevRoundTripOk = setOk && resetOk;
+        elevRoundTripOk = setOk && resetOk && overrideInSearch;
 
         await this.saveCustomNote(objectiveMarker.id, 'QA自定义备忘_9527');
         this.searchQuery = 'QA自定义备忘_9527';
@@ -977,6 +1000,15 @@ export async function runAutomatedSelfTest(this: SelfTestAppHost): Promise<void>
         if (dt > maxMs) maxMs = dt;
       }
       const avgMs = sumMs / 30;
+      const sewerBadges = [...document.querySelectorAll<HTMLElement>('.sp-sewer-entry')];
+      const rects = sewerBadges.map((badge) => badge.getBoundingClientRect());
+      const overlaps = rects.filter((a, i) => rects.some((b, j) =>
+        i !== j && a.right > b.left && a.left < b.right && a.bottom > b.top && a.top < b.bottom,
+      ));
+      checks.sewerEntryLabelsAtOverview = {
+        ok: rects.length > 0 && overlaps.length === 0,
+        detail: `${rects.length} badges, ${overlaps.length} overlapping`,
+      };
       const recHidden = DEFAULT_HIDDEN_REFRESHABLE_ITEMS.filter((id) =>
         this.pack!.markers.some((m) => m.itemId === id),
       );
@@ -1212,16 +1244,34 @@ export async function runAutomatedSelfTest(this: SelfTestAppHost): Promise<void>
       };
     }
 
-    const captureShot = async (name: string, windowLabel?: 'main' | 'hud' | 'radar' | 'pill') => {
+    const layoutIssues: string[] = [];
+    let shotCount = 0;
+    let requestedShots = 0;
+    let checkedOverlays = 0;
+    const captureShot = async (name: string, windowLabel?: 'main' | 'hud' | 'radar' | 'pill' | 'peek') => {
       await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r(undefined))));
       await new Promise((r) => window.setTimeout(r, 220));
+      if (windowLabel && windowLabel !== 'main') {
+        let respond!: (issues: string[]) => void;
+        const result = new Promise<string[]>((resolve) => { respond = resolve; });
+        const unlisten = await listen<string[]>(`selftest-result-${name}`, (ev) => respond(ev.payload), { target: 'main' });
+        const timeout = window.setTimeout(() => respond(['no layout response']), 2000);
+        try {
+          await emitTo(windowLabel, 'selftest-check-overlay', name);
+          for (const issue of await result) layoutIssues.push(`${name}: ${issue}`);
+          checkedOverlays++;
+        } finally {
+          window.clearTimeout(timeout);
+          unlisten();
+        }
+      }
+      requestedShots++;
       try {
-        await invoke<boolean>('capture_selftest_screenshot', {
-          name,
-          windowLabel: windowLabel ?? null,
-        });
-      } catch {
-        // ignore if shot dir not configured
+        if (await invoke<boolean>('capture_selftest_screenshot', { name, windowLabel: windowLabel ?? null })) {
+          shotCount++;
+        }
+      } catch (err) {
+        layoutIssues.push(`${name}: ${String(err)}`);
       }
     };
 
@@ -1231,6 +1281,7 @@ export async function runAutomatedSelfTest(this: SelfTestAppHost): Promise<void>
       const hudIds = [
         'topToolbar',
         'sidebar',
+        'quickFilterBar',
         'floorBar',
         'activeNavBar',
         'poseUnavailableToast',
@@ -1258,6 +1309,11 @@ export async function runAutomatedSelfTest(this: SelfTestAppHost): Promise<void>
         boxes.push({ id, r });
       }
 
+      for (const selector of ['.qf-seg-group', '.floor-buttons']) {
+        const buttons = [...document.querySelectorAll<HTMLElement>(`${selector} button`)];
+        const tops = buttons.map((b) => b.getBoundingClientRect().top);
+        if (Math.max(...tops) - Math.min(...tops) > 1) issues.push(`${selector} split across rows`);
+      }
       for (let i = 0; i < boxes.length; i++) {
         for (let j = i + 1; j < boxes.length; j++) {
           const a = boxes[i];
@@ -1434,6 +1490,19 @@ export async function runAutomatedSelfTest(this: SelfTestAppHost): Promise<void>
         updatedAtMs: nowTs - 100 * 125,
         segments: [{ targetKind: 'surface', sceneId: null, floorId: null, points: basePts }],
         trailIncremental: false,
+      };
+      const last = basePts.at(-1)!;
+      const delta = { ...fullPose, trailIncremental: true, trailStartMs: last.timestampMs, segments: [] };
+      const trimmed = mergePlayerTrail(structuredClone(fullPose), delta, 10);
+      const afterTurn = mergePlayerTrail(trimmed, {
+        ...delta, segments: [{ ...fullPose.segments[0], points: [{ ...last, timestampMs: nowTs }] }],
+      }, 10);
+      const replay = mergePlayerTrail(afterTurn, fullPose, 10);
+      checks.trailWindowAndRestore = {
+        ok: afterTurn.segments[0].points.length === 2 &&
+          afterTurn.segments[0].points[0].timestampMs === last.timestampMs &&
+          replay.segments[0].points.length === 2400,
+        detail: 'trim at inclusive cutoff, append, then replace with full history',
       };
       this.mapCanvas.updatePlayerPose(fullPose, true);
       for (let k = 0; k < 100; k++) {
@@ -2059,16 +2128,23 @@ export async function runAutomatedSelfTest(this: SelfTestAppHost): Promise<void>
 
     // Check 43: Dark Settings Bottom + Narrow 680x460 Pose-Unavailable Toast Zero HUD Overlap
     {
-      // Dark Settings bottom (shortcuts + history flat rows)
+      // Dark Settings bottom (data tab scrolled to Help & Support + GitHub Star footer)
+      this.setupModal.setActiveTab('data');
       this.modalVisible = true;
       this.renderModal();
       await new Promise((r) => window.setTimeout(r, 140));
-      const cardEl = document.querySelector<HTMLElement>('.modal-card');
-      if (cardEl) cardEl.scrollTop = cardEl.scrollHeight;
+      const darkSettingsPane = document.querySelector<HTMLElement>('.ios-settings-pane');
+      if (darkSettingsPane) darkSettingsPane.scrollTop = darkSettingsPane.scrollHeight;
       await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r(undefined))));
       await captureShot('20_dark_settings_bottom');
       this.modalVisible = false;
       this.renderModal();
+
+      // Star milestone one-time gentle toast + solid backgroundless settings rail verification
+      this.showStarNudgeToast();
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r(undefined))));
+      await captureShot('20b_star_nudge_toast_dark');
+      this.hideStarNudgeToast();
 
       // 680x460 narrow window with Pose-Unavailable Toast + FloorBar + Sidebar
       await invoke<boolean>('animate_toggle_maximize');
@@ -2687,8 +2763,33 @@ export async function runAutomatedSelfTest(this: SelfTestAppHost): Promise<void>
         deferredNavPreserved =
           this.navigationState.active && this.navigationState.markerId === mDef.id;
 
-        // Clean up both markers and navigation state
         await invoke('clear_navigation_target');
+
+        // Collecting removes "Later"; undo must restore the reason as well as the checkmark.
+        const waitForUndo = async () => {
+          this.undoToastEl.querySelector<HTMLButtonElement>('#btnUndoAction')?.click();
+          for (let i = 0; i < 50 && this.collectedSet.has(mDef.id); i++) {
+            await new Promise((r) => window.setTimeout(r, 20));
+          }
+          return !this.collectedSet.has(mDef.id) && this.progress.deferred[mDef.id] === '缺前置';
+        };
+        await this.toggleSingleMarkerCollected(mDef, true);
+        const single = await waitForUndo();
+        this.mapCanvas.triggerBoxSelectForTest([mDef.id]);
+        this.boxBarEl.querySelector<HTMLButtonElement>('#btnConfirmBox')?.click();
+        for (let i = 0; i < 50 && !this.collectedSet.has(mDef.id); i++) {
+          await new Promise((r) => window.setTimeout(r, 20));
+        }
+        const batch = this.collectedSet.has(mDef.id) && await waitForUndo();
+        await invoke('hud_quick_mark_marker', { markerId: mDef.id });
+        const undone = await invoke<ProgressSummary | null>('hud_quick_undo');
+        const quick = undone?.deferred[mDef.id] === '缺前置' && !undone.collectedIds.includes(mDef.id);
+        checks.undoRestoresDeferredReason = {
+          ok: single && batch && quick && this.collectedSet.has(mOther.id),
+          detail: `single=${single}, batch=${batch}, HUD/radar=${quick}`,
+        };
+
+        // Clean up both markers and navigation state
         const s3 = await invoke<ProgressSummary>('set_marker_deferred', {
           id: mDef.id,
           deferred: false,
@@ -3197,7 +3298,7 @@ export async function runAutomatedSelfTest(this: SelfTestAppHost): Promise<void>
         interactive: false,
         width: 268,
         maxHeight: 420,
-        visibleHeight: 420,
+        visibleHeight: 470,
         snapshot: sampleHudPayload,
       });
       await new Promise((r) => window.setTimeout(r, 260));
@@ -3208,7 +3309,7 @@ export async function runAutomatedSelfTest(this: SelfTestAppHost): Promise<void>
         interactive: true,
         width: 268,
         maxHeight: 420,
-        visibleHeight: 420,
+        visibleHeight: 470,
         snapshot: sampleHudPayload,
       });
       await new Promise((r) => window.setTimeout(r, 220));
@@ -3219,11 +3320,23 @@ export async function runAutomatedSelfTest(this: SelfTestAppHost): Promise<void>
         interactive: true,
         width: 236,
         maxHeight: 420,
-        visibleHeight: 420,
+        visibleHeight: 470,
         snapshot: sampleHudPayload,
       });
       await new Promise((r) => window.setTimeout(r, 220));
       await captureShot('39_hud_dark_236_narrow', 'hud');
+      await invoke('selftest_preview_hud', {
+        show: true, interactive: true, width: 268, maxHeight: 194, visibleHeight: 200,
+        snapshot: sampleHudPayload,
+      });
+      await captureShot('39_hud_bottom_undo', 'hud');
+      for (const [width, maxHeight] of [[236, 110], [440, 540]]) {
+        await invoke('selftest_preview_hud', {
+          show: true, interactive: true, width, maxHeight, visibleHeight: maxHeight + 50,
+          snapshot: sampleHudPayload,
+        });
+        await captureShot(`39_hud_${width}x${maxHeight}`, 'hud');
+      }
 
       await this.patchConfig({ themeMode: 'light' }, false);
       const s4 = await invoke<boolean>('selftest_preview_hud', {
@@ -3231,7 +3344,7 @@ export async function runAutomatedSelfTest(this: SelfTestAppHost): Promise<void>
         interactive: true,
         width: 268,
         maxHeight: 420,
-        visibleHeight: 420,
+        visibleHeight: 470,
         snapshot: sampleHudPayload,
       });
       await new Promise((r) => window.setTimeout(r, 240));
@@ -3302,6 +3415,7 @@ export async function runAutomatedSelfTest(this: SelfTestAppHost): Promise<void>
       };
       const radarAvail: TrackingAvailabilityPayload = { status: 'tracking', episodeId: 0 };
 
+      const mainTarget = this.navigationState;
       const r1 = await invoke<boolean>('selftest_preview_radar', {
         show: true,
         interactive: false,
@@ -3312,6 +3426,11 @@ export async function runAutomatedSelfTest(this: SelfTestAppHost): Promise<void>
       });
       await new Promise((r) => window.setTimeout(r, 700));
       await captureShot('41_radar_dark_220_passthrough', 'radar');
+      const passMetrics = await invoke<PillWindowMetrics>('get_radar_window_metrics');
+      checks.radarEventsStayInRadar = {
+        ok: this.navigationState === mainTarget,
+        detail: `main navigation unchanged=${this.navigationState === mainTarget}`,
+      };
 
       const r2 = await invoke<boolean>('selftest_preview_radar', {
         show: true,
@@ -3323,11 +3442,25 @@ export async function runAutomatedSelfTest(this: SelfTestAppHost): Promise<void>
       });
       await new Promise((r) => window.setTimeout(r, 280));
       await captureShot('42_radar_dark_220_interactive', 'radar');
+      const interactiveMetrics = await invoke<PillWindowMetrics>('get_radar_window_metrics');
+      checks.radarClickThroughFlags = {
+        ok: passMetrics.hasTransparentFlag && passMetrics.clickThroughState &&
+          !interactiveMetrics.hasTransparentFlag && !interactiveMetrics.clickThroughState &&
+          passMetrics.hasNoactivate && interactiveMetrics.hasNoactivate,
+        detail: `Win32 transparent: ${passMetrics.hasTransparentFlag} -> ${interactiveMetrics.hasTransparentFlag}`,
+      };
 
       const prevRot = this.config.radarRotateWithHeading;
       await this.patchConfig({ radarRotateWithHeading: true }, false);
       await new Promise((r) => window.setTimeout(r, 260));
       await captureShot('42b_radar_dark_220_rotate_heading', 'radar');
+      await invoke('selftest_preview_radar', {
+        show: true, interactive: true, size: 420,
+        pose: { ...radarPose, headingDeg: 0 },
+        nav: { ...radarNav, effectiveLatLng: [baseLat + 500, baseLng - 28] }, availability: radarAvail,
+      });
+      await new Promise((r) => window.setTimeout(r, 360));
+      await captureShot('42c_radar_420_rotate_heading', 'radar');
       await this.patchConfig({ radarRotateWithHeading: prevRot }, false);
 
       const r3 = await invoke<boolean>('selftest_preview_radar', {
@@ -3340,6 +3473,8 @@ export async function runAutomatedSelfTest(this: SelfTestAppHost): Promise<void>
       });
       await new Promise((r) => window.setTimeout(r, 280));
       await captureShot('43_radar_dark_160_narrow_interactive', 'radar');
+      await emitTo('radar', 'player-pose-updated', { ...radarPose, headingDeg: 90 });
+      await captureShot('43b_radar_fixed_turn', 'radar');
 
       await this.patchConfig({ themeMode: 'light' }, false);
       const r4 = await invoke<boolean>('selftest_preview_radar', {
@@ -3439,6 +3574,821 @@ export async function runAutomatedSelfTest(this: SelfTestAppHost): Promise<void>
         detail: `cluster1507=${clusterAvgMs.toFixed(2)}ms, surfRender=${surfRenderAvgMs.toFixed(2)}ms, indoorRender=${indoorRenderAvgMs.toFixed(2)}ms, sidebar=${sidebarAvgMs.toFixed(2)}ms, detailSkip=${detailSkipAvgMs.toFixed(3)}ms`,
       };
     }
+
+    // A cached choice must win over an earlier, still-loading language bundle.
+    {
+      const original = this.config.locale;
+      await Promise.all([loadLocalePreference('en-US'), loadLocalePreference('zh-CN')]);
+      checks.lastLanguageWins = { ok: getResolvedLocale() === 'zh-CN', detail: getResolvedLocale() };
+      await loadLocalePreference(original);
+    }
+
+    // Check 55: Solid Backgroundless Settings Rail Icons, Support & Feedback Row & Multi-Locale Layout Audit
+    {
+      const origLocale = this.config.locale;
+      const origTheme = this.config.themeMode;
+      const origAccent = this.config.accentPreset;
+      const switchLocale = async (loc: 'zh-CN' | 'zh-TW' | 'en-US') => {
+        await this.patchConfig({ locale: loc }, false);
+        await loadLocalePreference(loc);
+        this.applyLocaleChange(loc, false);
+        await new Promise((r) => window.setTimeout(r, 150));
+      };
+
+      const issues: string[] = [];
+      try {
+        const locales: Array<'zh-CN' | 'zh-TW' | 'en-US'> = ['zh-CN', 'zh-TW', 'en-US'];
+        for (const loc of locales) {
+          await switchLocale(loc);
+          this.applyTheme('dark', origAccent);
+          this.setupModal.setActiveTab('data');
+          this.modalVisible = true;
+          this.renderModal();
+          await new Promise((r) => window.setTimeout(r, 120));
+
+          // Verify all 5 rail icons are backgroundless with solid fill="currentColor" SVG
+          const navItems = Array.from(document.querySelectorAll<HTMLElement>('.ios-nav-item'));
+          if (navItems.length !== 5) {
+            issues.push(`${loc}:navCount=${navItems.length}`);
+          }
+          for (const item of navItems) {
+            const iconBox = item.querySelector<HTMLElement>('.ios-nav-icon');
+            const svg = iconBox?.querySelector('svg');
+            const label = item.querySelector<HTMLElement>('.ios-nav-label');
+            const bg = iconBox ? getComputedStyle(iconBox).backgroundColor : 'missing';
+            if (bg !== 'rgba(0, 0, 0, 0)' && bg !== 'transparent') {
+              issues.push(`${loc}:navIconBg(${item.dataset.tab})=${bg}`);
+            }
+            if (!svg || svg.getAttribute('fill') !== 'currentColor') {
+              issues.push(`${loc}:navIconNotSolid(${item.dataset.tab})`);
+            }
+            if (label && label.scrollWidth > label.clientWidth + 1) {
+              issues.push(`${loc}:navLabelTruncated(${item.dataset.tab})=${label.scrollWidth}/${label.clientWidth}`);
+            }
+          }
+
+          // Verify rail guide button icon aligns horizontally with the 5 nav icons above
+          const firstNavIcon = document.querySelector<HTMLElement>('.ios-nav-item .ios-nav-icon');
+          const guideBtn = document.getElementById('btnSettingsRailGuide');
+          const guideIcon = guideBtn?.querySelector<HTMLElement>('.ios-rail-guide-icon');
+          if (!firstNavIcon || !guideBtn || !guideIcon) {
+            issues.push(`${loc}:missingRailGuide`);
+          } else {
+            const rNav = firstNavIcon.getBoundingClientRect();
+            const rGuide = guideIcon.getBoundingClientRect();
+            const cxDiff = Math.abs(rNav.left + rNav.width / 2 - (rGuide.left + rGuide.width / 2));
+            if (cxDiff > 1.5) {
+              issues.push(`${loc}:railGuideIconOffset=${cxDiff.toFixed(1)}px`);
+            }
+            if (guideBtn.getBoundingClientRect().height > 36) {
+              issues.push(`${loc}:railGuideWrapH=${Math.round(guideBtn.getBoundingClientRect().height)}`);
+            }
+          }
+
+          // Verify every settings tab has zero horizontal overflow
+          const tabIds: Array<'overlay' | 'display' | 'tracking' | 'keys' | 'data'> = [
+            'overlay',
+            'display',
+            'tracking',
+            'keys',
+            'data',
+          ];
+          for (const tid of tabIds) {
+            this.setupModal.setActiveTab(tid);
+            this.renderModal();
+            await new Promise((r) => requestAnimationFrame(() => r(undefined)));
+            const pane = document.querySelector<HTMLElement>('.ios-settings-pane');
+            if (pane && pane.scrollWidth > pane.clientWidth + 2) {
+              issues.push(`${loc}:paneOverflow(${tid})=${pane.scrollWidth}/${pane.clientWidth}`);
+            }
+          }
+
+          // Scroll data tab to bottom & verify Support & Feedback button + GitHub Star footer
+          const pane = document.querySelector<HTMLElement>('.ios-settings-pane');
+          if (pane) pane.scrollTop = pane.scrollHeight;
+          await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r(undefined))));
+          const supportBtn = document.getElementById('btnSettingsSupportGithub');
+          const footerBtn = document.getElementById('btnOpenGithubRepo');
+          if (!supportBtn || !footerBtn) {
+            issues.push(`${loc}:missingSupportOrFooterBtn`);
+          } else {
+            const sRect = supportBtn.getBoundingClientRect();
+            const rowRect = supportBtn.closest('.ios-row')?.getBoundingClientRect();
+            if (sRect.height > 36) {
+              issues.push(`${loc}:supportBtnWrappedH=${Math.round(sRect.height)}`);
+            }
+            if (rowRect && sRect.right > rowRect.right + 2) {
+              issues.push(`${loc}:supportBtnOverflowRow`);
+            }
+            if (!footerBtn.textContent?.includes('GitHub')) {
+              issues.push(`${loc}:footerMissingGithub`);
+            }
+            // Click support button under selftest guard (must succeed silently without error banner)
+            supportBtn.click();
+            await new Promise((r) => window.setTimeout(r, 40));
+          }
+
+          if (loc === 'en-US') {
+            await captureShot('55a_settings_en_dark_data');
+            this.applyTheme('light', origAccent);
+            await new Promise((r) => window.setTimeout(r, 120));
+            const pLight = document.querySelector<HTMLElement>('.ios-settings-pane');
+            if (pLight) pLight.scrollTop = pLight.scrollHeight;
+            await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r(undefined))));
+            await captureShot('55b_settings_en_light_data');
+            this.applyTheme('dark', origAccent);
+          } else if (loc === 'zh-TW') {
+            await captureShot('55c_settings_zhtw_dark_data');
+          }
+        }
+
+        // Narrow 680x460 visual & overflow audit for en-US and zh-CN settings data bottom
+        await invoke<boolean>('animate_toggle_maximize');
+        await win.setSize(new LogicalSize(680, 460));
+        await new Promise((r) => window.setTimeout(r, 160));
+        for (const loc of ['en-US', 'zh-CN'] as const) {
+          await switchLocale(loc);
+          this.setupModal.setActiveTab('data');
+          this.modalVisible = true;
+          this.renderModal();
+          await new Promise((r) => window.setTimeout(r, 120));
+          const pane = document.querySelector<HTMLElement>('.ios-settings-pane');
+          if (pane) pane.scrollTop = pane.scrollHeight;
+          await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r(undefined))));
+          const supportBtn = document.getElementById('btnSettingsSupportGithub');
+          if (supportBtn) {
+            const sr = supportBtn.getBoundingClientRect();
+            if (sr.height > 36 || sr.right > window.innerWidth + 1) {
+              issues.push(`${loc}:narrow680SupportBtn(h=${Math.round(sr.height)},r=${Math.round(sr.right)})`);
+            }
+          }
+          await captureShot(loc === 'en-US' ? '55d_settings_en_narrow_680_data' : '55e_settings_zhcn_narrow_680_data');
+        }
+      } finally {
+        this.modalVisible = false;
+        this.renderModal();
+        if (!(await win.isMaximized())) {
+          await invoke<boolean>('animate_toggle_maximize');
+          await new Promise((r) => window.setTimeout(r, 160));
+        }
+        this.applyTheme(origTheme, origAccent);
+        await this.patchConfig({ locale: origLocale }, false);
+        await loadLocalePreference(origLocale);
+        this.applyLocaleChange(origLocale, false);
+        await new Promise((r) => window.setTimeout(r, 140));
+        dismissTransientToastsForCleanShot();
+      }
+
+      checks.solidSettingsRailAndSupportAllLocalesAudit = {
+        ok: issues.length === 0,
+        detail: issues.length === 0 ? '3 locales x dark/light + narrow 680px rail alignment & support row clean' : issues.join('; '),
+      };
+    }
+
+    // Check 56: Update Popover GitHub Star Action & TopToolbar Multi-Locale Overflow Audit
+    {
+      const origLocale = this.config.locale;
+      const origTheme = this.config.themeMode;
+      const origAccent = this.config.accentPreset;
+      const origUpd = { ...this.updateStatus };
+      const issues: string[] = [];
+
+      const switchLocale = async (loc: 'zh-CN' | 'zh-TW' | 'en-US') => {
+        await this.patchConfig({ locale: loc }, false);
+        await loadLocalePreference(loc);
+        this.applyLocaleChange(loc, false);
+        await new Promise((r) => window.setTimeout(r, 150));
+      };
+
+      const verifyUpdatePopover = async (tag: string, testStarClick: boolean) => {
+        const updWrap = document.getElementById('updateMenuWrap');
+        const updBtn = document.getElementById('btnUpdateReady');
+        if (!updWrap || updWrap.hidden || !updBtn) {
+          issues.push(`${tag}:missingUpdateBtn`);
+          return;
+        }
+        const pop = document.getElementById('updatePopover');
+        if (pop && pop.hidden) {
+          updBtn.click();
+          await new Promise((r) => window.setTimeout(r, 120));
+        }
+        const popEl = document.getElementById('updatePopover');
+        const starBtn = document.getElementById('btnPopoverOpenGithub');
+        const installBtn = document.getElementById('btnPopoverInstallUpdate');
+        if (!popEl || popEl.hidden || !starBtn || !installBtn) {
+          issues.push(`${tag}:popoverElementsMissing`);
+          return;
+        }
+        const pRect = popEl.getBoundingClientRect();
+        const sRect = starBtn.getBoundingClientRect();
+        const iRect = installBtn.getBoundingClientRect();
+        const labelSpan = starBtn.querySelector<HTMLElement>('.upd-pop-star-label');
+        if (pRect.left < -1 || pRect.right > window.innerWidth + 1 || pRect.bottom > window.innerHeight + 1) {
+          issues.push(`${tag}:popOutOfViewport(${Math.round(pRect.left)}..${Math.round(pRect.right)}/${window.innerWidth})`);
+        }
+        if (sRect.height > 36 || sRect.right > pRect.right + 1) {
+          issues.push(`${tag}:starBtnClipOrWrap(h=${Math.round(sRect.height)},r=${Math.round(sRect.right)}/${Math.round(pRect.right)})`);
+        }
+        if (labelSpan && labelSpan.scrollWidth > labelSpan.clientWidth + 1) {
+          issues.push(`${tag}:starLabelTruncated(${labelSpan.scrollWidth}/${labelSpan.clientWidth})`);
+        }
+        if (iRect.height > 38 || iRect.right > pRect.right + 1) {
+          issues.push(`${tag}:installBtnClipOrWrap(h=${Math.round(iRect.height)})`);
+        }
+        if (testStarClick) {
+          starBtn.click();
+          await new Promise((r) => window.setTimeout(r, 60));
+          this.toolbar.dismissOpenPopovers();
+          await new Promise((r) => window.setTimeout(r, 60));
+        }
+      };
+
+      try {
+        this.updateStatus = {
+          state: 'ready',
+          currentVersion: '1.3.1',
+          latestVersion: '1.3.2',
+          notes: '1. AVX2+FMA vision sync & zero-alloc rendering upgrade\n2. Multi-locale UI & Star milestone polish',
+          pubDate: '2026-12-25',
+          progressPct: 100,
+          downloadedBytes: 12000000,
+          totalBytes: 12000000,
+          error: null,
+          stagedPath: 'C:/temp/mock_installer.exe',
+          checkedAtMs: Date.now(),
+        };
+
+        await switchLocale('en-US');
+        this.applyTheme('dark', origAccent);
+        this.renderToolbar();
+        await verifyUpdatePopover('en-US-1920-dark', false);
+        await captureShot('56a_update_popover_en_dark_1920');
+        await verifyUpdatePopover('en-US-1920-click', true);
+
+        await switchLocale('zh-TW');
+        this.applyTheme('light', origAccent);
+        this.renderToolbar();
+        await verifyUpdatePopover('zh-TW-1920-light', false);
+        await captureShot('56c_update_popover_zhtw_light_1920');
+        this.toolbar.dismissOpenPopovers();
+
+        await switchLocale('zh-CN');
+        this.applyTheme('dark', origAccent);
+        this.renderToolbar();
+        await verifyUpdatePopover('zh-CN-1920-dark', true);
+
+        // Narrow 680x460 in en-US
+        await invoke<boolean>('animate_toggle_maximize');
+        await win.setSize(new LogicalSize(680, 460));
+        await new Promise((r) => window.setTimeout(r, 160));
+        await switchLocale('en-US');
+        this.renderToolbar();
+        await verifyUpdatePopover('en-US-680-dark', false);
+        await captureShot('56b_update_popover_en_narrow_680');
+        this.toolbar.dismissOpenPopovers();
+      } finally {
+        this.toolbar.dismissOpenPopovers();
+        this.updateStatus = origUpd;
+        this.renderToolbar();
+        if (!(await win.isMaximized())) {
+          await invoke<boolean>('animate_toggle_maximize');
+          await new Promise((r) => window.setTimeout(r, 160));
+        }
+        this.applyTheme(origTheme, origAccent);
+        await this.patchConfig({ locale: origLocale }, false);
+        await loadLocalePreference(origLocale);
+        this.applyLocaleChange(origLocale, false);
+        await new Promise((r) => window.setTimeout(r, 140));
+        dismissTransientToastsForCleanShot();
+      }
+
+      checks.updatePopoverStarAndToolbarAllLocalesAudit = {
+        ok: issues.length === 0,
+        detail: issues.length === 0 ? 'en-US/zh-TW/zh-CN @ 1920 & 680 update popover single-line & zero truncation' : issues.join('; '),
+      };
+    }
+
+    // Check 57: 50-Collectible Star Milestone Lifecycle, Anti-Double-Count, UI Deferral, Esc Persistence & Responsive Layout
+    if (this.pack && this.pack.markers.length >= 60) {
+      const origLocale = this.config.locale;
+      const origTheme = this.config.themeMode;
+      const origAccent = this.config.accentPreset;
+      const origProgress: ProgressSummary = {
+        collectedIds: [...this.progress.collectedIds],
+        notes: { ...this.progress.notes },
+        elevationOverrides: { ...this.progress.elevationOverrides },
+        deferred: { ...this.progress.deferred },
+        history: [...this.progress.history],
+      };
+      const origSeenGuideIds = [...(this.config.seenGuideIds ?? [])];
+      let origStorageSeen: string | null = null;
+      try {
+        origStorageSeen = window.localStorage.getItem('sp_star_milestone_50_seen');
+      } catch {
+        origStorageSeen = null;
+      }
+
+      const issues: string[] = [];
+      const testIds = this.pack.markers.slice(0, 55).map((m) => m.id);
+      const makeSummary = (ids: string[]): ProgressSummary => ({
+        collectedIds: ids,
+        notes: {},
+        elevationOverrides: {},
+        deferred: {},
+        history: [],
+      });
+      const clearMilestoneSeenState = async () => {
+        try {
+          window.localStorage.removeItem('sp_star_milestone_50_seen');
+        } catch {
+          // ignore
+        }
+        const cleaned = (this.config.seenGuideIds ?? []).filter((id) => id !== 'star_milestone_50');
+        this.localSeenGuideIds = new Set(cleaned);
+        await this.patchConfig({ seenGuideIds: cleaned }, false);
+      };
+      const verifyStarToastLayout = (tag: string) => {
+        if (this.starNudgeEl.hidden) {
+          issues.push(`${tag}:toastHidden`);
+          return;
+        }
+        const r = this.starNudgeEl.getBoundingClientRect();
+        const main = this.starNudgeEl.querySelector<HTMLElement>('.star-nudge-main');
+        const icon = this.starNudgeEl.querySelector<HTMLElement>('.star-nudge-icon');
+        const text = this.starNudgeEl.querySelector<HTMLElement>('.star-nudge-text');
+        const openBtn = document.getElementById('btnStarNudgeOpen');
+        const dismissBtn = document.getElementById('btnStarNudgeDismiss');
+        if (r.left < -1 || r.right > window.innerWidth + 1 || r.bottom > window.innerHeight + 1) {
+          issues.push(`${tag}:toastOutOfViewport(${Math.round(r.left)}..${Math.round(r.right)}/${window.innerWidth})`);
+        }
+        if (icon && text && main) {
+          const ri = icon.getBoundingClientRect();
+          const rt = text.getBoundingClientRect();
+          // Icon must stay beside text (never orphaned alone on a line above text)
+          if (ri.bottom <= rt.top - 2) {
+            issues.push(`${tag}:orphanStarIcon(iconBottom=${Math.round(ri.bottom)},textTop=${Math.round(rt.top)})`);
+          }
+        }
+        if (openBtn && dismissBtn) {
+          const ro = openBtn.getBoundingClientRect();
+          const rd = dismissBtn.getBoundingClientRect();
+          if (ro.right > window.innerWidth + 1 || rd.right > window.innerWidth + 1) {
+            issues.push(`${tag}:actionBtnOverflow`);
+          }
+        }
+        if (!this.recenterFabEl.hidden && this.recenterFabEl.classList.contains('is-open')) {
+          const rf = this.recenterFabEl.getBoundingClientRect();
+          const overlapsFab = r.left < rf.right - 2 && r.right > rf.left + 2 && r.top < rf.bottom - 2 && r.bottom > rf.top + 2;
+          if (overlapsFab) {
+            issues.push(`${tag}:overlapsRecenterFab`);
+          }
+        }
+      };
+
+      try {
+        await clearMilestoneSeenState();
+        this.hideStarNudgeToast();
+        this.starNudgeDeferred = false;
+        this.sessionMarkedIds.clear();
+
+        // Seed 47 collected with tracking suppressed (simulating bootstrap/import)
+        this.suppressSessionMarkTracking = true;
+        this.applyProgress(makeSummary(testIds.slice(0, 47)));
+        this.suppressSessionMarkTracking = false;
+
+        // Temporarily enable real trigger scheduling logic
+        this.selftestMode = false;
+
+        // 1) Mark #48 -> count=1; duplicate applyProgress (simulating progress-synced + invoke return) -> STILL 1
+        this.applyProgress(makeSummary(testIds.slice(0, 48)));
+        this.applyProgress(makeSummary(testIds.slice(0, 48)));
+        if (this.sessionMarkedIds.size !== 1) {
+          issues.push(`dupProgressCount=${this.sessionMarkedIds.size}`);
+        }
+
+        // 2) Mark #49 -> 2, unmark #49 -> 1, re-mark #49 -> 2 (anti-spoof)
+        this.applyProgress(makeSummary(testIds.slice(0, 49)));
+        this.applyProgress(makeSummary(testIds.slice(0, 48)));
+        this.applyProgress(makeSummary(testIds.slice(0, 49)));
+        if (this.sessionMarkedIds.size !== 2) {
+          issues.push(`antiSpoofCount=${this.sessionMarkedIds.size}`);
+        }
+
+        // 3) Suppressed import of #50 must NOT increment sessionMarkedIds
+        this.suppressSessionMarkTracking = true;
+        this.applyProgress(makeSummary(testIds.slice(0, 50)));
+        this.suppressSessionMarkTracking = false;
+        if (this.sessionMarkedIds.size !== 2) {
+          issues.push(`suppressedImportCount=${this.sessionMarkedIds.size}`);
+        }
+
+        // 4) Block UI via modalVisible, mark #51 -> sessionMarkedIds=3 & total>=50, defer when scheduled
+        this.modalVisible = true;
+        this.applyProgress(makeSummary(testIds.slice(0, 51)));
+        if (this.sessionMarkedIds.size !== 3) {
+          issues.push(`thirdMarkCount=${this.sessionMarkedIds.size}`);
+        }
+        this.maybeScheduleStarMilestoneNudge(30);
+        await new Promise((r) => window.setTimeout(r, 80));
+        if (!this.starNudgeEl.hidden || !this.starNudgeDeferred) {
+          issues.push(`deferFailed(hidden=${this.starNudgeEl.hidden},deferred=${this.starNudgeDeferred})`);
+        }
+
+        // 5) Unblock UI -> deferred nudge auto-shows
+        this.modalVisible = false;
+        this.resumeDeferredStarNudge(30);
+        await new Promise((r) => window.setTimeout(r, 90));
+        if (this.starNudgeEl.hidden) {
+          issues.push('deferredDidNotAutoShow');
+        }
+
+        // 6) Live locale switch while toast visible -> en-US dark 1920, zh-CN light 1920
+        await this.patchConfig({ locale: 'en-US' }, false);
+        await loadLocalePreference('en-US');
+        this.applyLocaleChange('en-US', false);
+        await new Promise((r) => window.setTimeout(r, 150));
+        if (!this.starNudgeEl.textContent?.includes('Star on GitHub')) {
+          issues.push('liveLocaleEnFailed');
+        }
+        verifyStarToastLayout('en-1920-dark');
+        await captureShot('57a_star_nudge_en_dark_1920');
+
+        await this.patchConfig({ locale: 'zh-CN' }, false);
+        await loadLocalePreference('zh-CN');
+        this.applyLocaleChange('zh-CN', false);
+        this.applyTheme('light', origAccent);
+        await new Promise((r) => window.setTimeout(r, 150));
+        verifyStarToastLayout('zh-1920-light');
+        await captureShot('57b_star_nudge_zhcn_light_1920');
+        this.applyTheme('dark', origAccent);
+
+        // 7) Narrow 680x460 visual check in en-US and zh-CN
+        await invoke<boolean>('animate_toggle_maximize');
+        await win.setSize(new LogicalSize(680, 460));
+        await new Promise((r) => window.setTimeout(r, 160));
+        verifyStarToastLayout('zh-680-dark');
+        await captureShot('57d_star_nudge_zhcn_narrow_680');
+
+        await this.patchConfig({ locale: 'en-US' }, false);
+        await loadLocalePreference('en-US');
+        this.applyLocaleChange('en-US', false);
+        await new Promise((r) => window.setTimeout(r, 150));
+        verifyStarToastLayout('en-680-dark');
+        await captureShot('57c_star_nudge_en_narrow_680');
+
+        // 8) Escape dismissal must hide AND persist seen state (never re-trigger)
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+        await new Promise((r) => window.setTimeout(r, 240));
+        if (!this.starNudgeEl.hidden || !this.hasSeenStarMilestone()) {
+          issues.push(`escDismissFailed(hidden=${this.starNudgeEl.hidden},seen=${this.hasSeenStarMilestone()})`);
+        }
+
+        // 9) Reset seen state, re-show, click #btnStarNudgeOpen -> hides, persists localStorage + seenGuideIds, shows thanks, blocks re-trigger
+        await clearMilestoneSeenState();
+        this.showStarNudgeToast();
+        await new Promise((r) => window.setTimeout(r, 50));
+        document.getElementById('btnStarNudgeOpen')?.click();
+        await new Promise((r) => window.setTimeout(r, 240));
+        const seenAfterClick = this.hasSeenStarMilestone();
+        const lsVal = window.localStorage.getItem('sp_star_milestone_50_seen');
+        const cfgHasSeen = (this.config.seenGuideIds ?? []).includes('star_milestone_50');
+        if (!this.starNudgeEl.hidden || !seenAfterClick || lsVal !== '1' || !cfgHasSeen) {
+          issues.push(`openClickPersistFailed(hidden=${this.starNudgeEl.hidden},seen=${seenAfterClick},ls=${lsVal},cfg=${cfgHasSeen})`);
+        }
+        // Attempt to re-schedule -> must stay hidden permanently
+        this.maybeScheduleStarMilestoneNudge(20);
+        await new Promise((r) => window.setTimeout(r, 60));
+        if (!this.starNudgeEl.hidden) {
+          issues.push('retriggeredAfterSeen');
+        }
+      } finally {
+        this.selftestMode = true;
+        if (this.starNudgeDelayTimer !== null) {
+          window.clearTimeout(this.starNudgeDelayTimer);
+          this.starNudgeDelayTimer = null;
+        }
+        this.starNudgeDeferred = false;
+        this.hideStarNudgeToast();
+        this.modalVisible = false;
+        this.suppressSessionMarkTracking = true;
+        this.applyProgress(origProgress);
+        this.suppressSessionMarkTracking = false;
+        this.sessionMarkedIds.clear();
+        try {
+          if (origStorageSeen === null) {
+            window.localStorage.removeItem('sp_star_milestone_50_seen');
+          } else {
+            window.localStorage.setItem('sp_star_milestone_50_seen', origStorageSeen);
+          }
+        } catch {
+          // ignore
+        }
+        this.localSeenGuideIds = new Set(origSeenGuideIds);
+        await this.patchConfig({ seenGuideIds: origSeenGuideIds, locale: origLocale }, false);
+        if (!(await win.isMaximized())) {
+          await invoke<boolean>('animate_toggle_maximize');
+          await new Promise((r) => window.setTimeout(r, 160));
+        }
+        this.applyTheme(origTheme, origAccent);
+        await loadLocalePreference(origLocale);
+        this.applyLocaleChange(origLocale, false);
+        await new Promise((r) => window.setTimeout(r, 140));
+        dismissTransientToastsForCleanShot();
+      }
+
+      checks.starMilestoneNudgeLifecycleAndLayoutAudit = {
+        ok: issues.length === 0,
+        detail: issues.length === 0 ? 'idempotent counting, anti-spoof, defer/resume, Esc & click persistence, 1920+680 en/zh layout OK' : issues.join('; '),
+      };
+    }
+
+    // Check 58: Multi-Locale Standalone HUD, Floating Minimap (Radar) & Quick Peek Real Window Visual Audit
+    if (this.pack) {
+      const origLocale = this.config.locale;
+      const origTheme = this.config.themeMode;
+      const origAccent = this.config.accentPreset;
+      let okAll = true;
+      const results: string[] = [];
+
+      try {
+        // Switch all windows to en-US
+        await this.patchConfig({ locale: 'en-US', themeMode: 'dark' }, false);
+        await loadLocalePreference('en-US');
+        this.applyLocaleChange('en-US', false);
+        this.applyTheme('dark', origAccent);
+        await new Promise((r) => window.setTimeout(r, 240));
+
+        const enHudPayload: ProximityHudPayload = {
+          visible: true,
+          inRoom: false,
+          regionLabel: '桥前区',
+          hotkeyEnabled: true,
+          hotkeyModifier: 'Alt',
+          hotkeyConflictSlots: [],
+          undoHotkeyConflict: false,
+          pinned: {
+            markerId: 'HUD_EN_PIN',
+            slotIndex: 0,
+            inProximity: true,
+            itemId: 'chest_gold',
+            name: '珍藏宝箱-桥前区',
+            region: '桥前区',
+            elevationLevel: 'high',
+            elevationShortLabel: '高处',
+            stage: 'direct',
+            stageLabel: '直达目标',
+            stageSubtext: null,
+            floorLabel: null,
+            relDeg: 24,
+            sectorIdx: 1,
+            dirLabel: '右前',
+            distanceMeters: 28,
+            distanceText: '28m',
+            showArrow: true,
+            passwords: ['4826'],
+            warningText: 'Requires night quest unlock before entering rooftop gallery',
+            noteExcerpt: null,
+            image: null,
+          },
+          items: [
+            {
+              id: 'HUD_EN_1',
+              slotIndex: 1,
+              itemId: 'chest_sky',
+              name: '节庆宝箱-桥前区',
+              region: '桥前区',
+              elevationLevel: 'air',
+              elevationShortLabel: '空中',
+              elevationDetailTag: '半空气球',
+              relDeg: -38,
+              sectorIdx: 7,
+              dirLabel: '左前',
+              distanceTierKey: 'very_close',
+              distanceTier: '极近',
+              showArrow: true,
+              deadzone: false,
+              inRoom: false,
+              passwords: [],
+              warningText: null,
+              noteExcerpt: 'Look up and grapple onto the floating lantern.',
+              image: null,
+              isDemoted: false,
+              isDeferred: false,
+            },
+            {
+              id: 'HUD_EN_2',
+              slotIndex: 2,
+              itemId: 'chest_safe',
+              name: '保险箱 / 觅闻锁箱-桥前区',
+              region: '桥前区',
+              elevationLevel: 'low',
+              elevationShortLabel: '低处',
+              elevationDetailTag: '低处下沉',
+              relDeg: 95,
+              sectorIdx: 2,
+              dirLabel: '正右',
+              distanceTierKey: 'close',
+              distanceTier: '很近',
+              showArrow: true,
+              deadzone: false,
+              inRoom: false,
+              passwords: ['7391'],
+              warningText: 'Check bottom clearance against resize grip on narrow HUD',
+              noteExcerpt: null,
+              image: null,
+              isDemoted: false,
+              isDeferred: true,
+            },
+          ],
+          undo: null,
+          updatedAtMs: Date.now(),
+        };
+
+        const h1 = await invoke<boolean>('selftest_preview_hud', {
+          show: true,
+          interactive: true,
+          width: 268,
+          maxHeight: 420,
+          visibleHeight: 430,
+          snapshot: enHudPayload,
+        });
+        await new Promise((r) => window.setTimeout(r, 280));
+        await captureShot('58a_hud_en_dark_268_interactive', 'hud');
+
+        const h2 = await invoke<boolean>('selftest_preview_hud', {
+          show: true,
+          interactive: true,
+          width: 236,
+          maxHeight: 420,
+          visibleHeight: 430,
+          snapshot: enHudPayload,
+        });
+        await new Promise((r) => window.setTimeout(r, 240));
+        await captureShot('58b_hud_en_dark_236_narrow', 'hud');
+        await invoke('selftest_preview_hud', {
+          show: true, interactive: true, width: 263, maxHeight: 420, visibleHeight: 430,
+          snapshot: enHudPayload,
+        });
+        await captureShot('58b_hud_en_263_boundary', 'hud');
+        await invoke<boolean>('selftest_preview_hud', { show: false });
+
+        // English Floating Minimap (Radar) 220px & 160px narrow
+        const sampleSurf = this.pack.markers.find((m) => !m.indoor && !this.collectedSet.has(m.id));
+        const baseLat = sampleSurf ? sampleSurf.pos[0] : 2200;
+        const baseLng = sampleSurf ? sampleSurf.pos[1] : 3100;
+        const nowMs = Date.now();
+        const radarPose: PlayerPosePayload = {
+          matched: true,
+          trackingActive: true,
+          targetKind: 'surface',
+          sceneId: null,
+          floorId: null,
+          latLng: [baseLat - 22, baseLng - 28],
+          headingDeg: 42,
+          confidence: 0.92,
+          teleported: false,
+          updatedAtMs: nowMs,
+          segments: [
+            {
+              targetKind: 'surface',
+              sceneId: null,
+              floorId: null,
+              points: [
+                { lat: baseLat - 85, lng: baseLng - 96, timestampMs: nowMs - 20000 },
+                { lat: baseLat - 55, lng: baseLng - 62, timestampMs: nowMs - 10000 },
+                { lat: baseLat - 22, lng: baseLng - 28, timestampMs: nowMs },
+              ],
+            },
+          ],
+        };
+        const radarNav: NavigationStatePayload = {
+          active: Boolean(sampleSurf),
+          markerId: sampleSurf?.id ?? null,
+          itemId: sampleSurf?.itemId ?? null,
+          name: sampleSurf?.name ?? null,
+          region: sampleSurf?.resolvedRegion ?? null,
+          elevationLevel: 'ground',
+          elevationShortLabel: '平层',
+          passwords: sampleSurf?.passwords ?? [],
+          targetKind: 'surface',
+          sceneId: null,
+          floorId: null,
+          floorLabel: null,
+          markerLatLng: sampleSurf ? [sampleSurf.pos[0], sampleSurf.pos[1]] : null,
+          effectiveKind: 'surface',
+          effectiveLatLng: sampleSurf ? [sampleSurf.pos[0], sampleSurf.pos[1]] : null,
+          stage: 'direct',
+          stageLabel: '直达目标',
+          stageSubtext: null,
+          distanceMeters: 28,
+          autoMode: true,
+        };
+        const radarAvail: TrackingAvailabilityPayload = { status: 'tracking', episodeId: 0 };
+
+        const r1 = await invoke<boolean>('selftest_preview_radar', {
+          show: true,
+          interactive: true,
+          size: 220,
+          pose: radarPose,
+          nav: radarNav,
+          availability: radarAvail,
+        });
+        await new Promise((r) => window.setTimeout(r, 420));
+        await captureShot('58c_radar_en_dark_220_interactive', 'radar');
+
+        const r2 = await invoke<boolean>('selftest_preview_radar', {
+          show: true,
+          interactive: true,
+          size: 160,
+          pose: radarPose,
+          nav: radarNav,
+          availability: radarAvail,
+        });
+        await new Promise((r) => window.setTimeout(r, 280));
+        await captureShot('58d_radar_en_dark_160_narrow', 'radar');
+        const safe = this.pack.markers.find((m) => !m.indoor && m.passwords.length && !this.collectedSet.has(m.id));
+        if (!safe) throw new Error('No surface passcode marker to check');
+        await emitTo('radar', 'player-pose-updated', { ...radarPose, latLng: safe.pos });
+        await captureShot('58d_radar_en_160_hover_passcode', 'radar');
+        await this.patchConfig({ locale: 'zh-TW' }, false);
+        await captureShot('58d_radar_zhTW_160_hover_passcode', 'radar');
+        await invoke<boolean>('selftest_preview_radar', { show: false });
+
+        await invoke('selftest_preview_hud', {
+          show: true, interactive: true, width: 236, maxHeight: 420, visibleHeight: 430,
+          snapshot: enHudPayload,
+        });
+        await captureShot('58b_hud_zhTW_236', 'hud');
+        await invoke('selftest_preview_hud', { show: false });
+        await this.patchConfig({ locale: 'en-US' }, false);
+
+        // Real Quick Peek window: en-US Light & zh-CN Dark with a real marker screenshot
+        const imgMarker = this.pack.markers.find((m) => Boolean(m.image) && !m.indoor) ?? sampleSurf;
+        const peekPayload: QuickPeekPayload = {
+          visible: true,
+          sourceKind: 'pinned_marker',
+          markerId: imgMarker?.id ?? 'PEEK_1',
+          itemId: imgMarker?.itemId ?? 'chest_gold',
+          name: imgMarker?.name ?? '钟楼屋顶黄金宝箱',
+          region: imgMarker?.resolvedRegion ?? '钟楼区',
+          elevationLevel: 'high',
+          stage: 'direct',
+          floorLabel: null,
+          distanceMeters: 24,
+          distanceTierKey: null,
+          distanceText: '24m',
+          passwords: imgMarker?.passwords?.length ? imgMarker.passwords : ['4826'],
+          warningText: '需从钟楼西侧屋檐攀爬进入阳台',
+          noteExcerpt: imgMarker?.note ?? '沿铁梯登上顶层钟台后即可发现黄金宝箱。',
+          image: imgMarker?.image ?? null,
+          entryId: null,
+          entrySceneName: null,
+          mode: 'hold',
+          hotkeyLabel: 'Alt+Q',
+        };
+
+        await this.patchConfig({ themeMode: 'light' }, false);
+        await new Promise((r) => window.setTimeout(r, 140));
+        const p1 = await invoke<boolean>('selftest_preview_peek', { show: true, payload: peekPayload });
+        await new Promise((r) => window.setTimeout(r, 480));
+        await captureShot('58e_peek_en_light', 'peek');
+
+        await this.patchConfig({ locale: 'zh-CN', themeMode: 'dark' }, false);
+        await loadLocalePreference('zh-CN');
+        this.applyLocaleChange('zh-CN', false);
+        await new Promise((r) => window.setTimeout(r, 240));
+        const p2 = await invoke<boolean>('selftest_preview_peek', { show: true, payload: peekPayload });
+        await new Promise((r) => window.setTimeout(r, 400));
+        await captureShot('58f_peek_zhcn_dark', 'peek');
+        await invoke<boolean>('selftest_preview_peek', { show: false });
+
+        okAll = h1 && h2 && r1 && r2 && p1 && p2;
+        results.push(`hudEn(268=${h1},236=${h2}), radarEn(220=${r1},160=${r2}), peek(enLight=${p1},zhDark=${p2})`);
+      } finally {
+        await invoke<boolean>('selftest_preview_hud', { show: false }).catch(() => {});
+        await invoke<boolean>('selftest_preview_radar', { show: false }).catch(() => {});
+        await invoke<boolean>('selftest_preview_peek', { show: false }).catch(() => {});
+        await this.patchConfig({ locale: origLocale, themeMode: origTheme }, false);
+        this.applyTheme(origTheme, origAccent);
+        await loadLocalePreference(origLocale);
+        this.applyLocaleChange(origLocale, false);
+        await new Promise((r) => window.setTimeout(r, 150));
+      }
+
+      checks.multiLocaleHudRadarAndQuickPeekVisualAudit = {
+        ok: okAll,
+        detail: results.join('; '),
+      };
+    }
+
+    checks.nativeOverlayLayoutAndScreenshots = {
+      ok: checkedOverlays > 0 && layoutIssues.length === 0 && (shotCount === 0 || shotCount === requestedShots),
+      detail: [
+        `${checkedOverlays} overlay layouts`,
+        shotCount ? `${shotCount}/${requestedShots} screenshots` : 'screenshots disabled',
+        ...layoutIssues,
+      ].join('; '),
+    };
   } catch (err) {
     checks.unexpectedException = { ok: false, detail: String(err) };
   }

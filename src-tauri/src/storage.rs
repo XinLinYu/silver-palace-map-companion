@@ -875,6 +875,16 @@ impl ProgressStore {
         }
     }
 
+    pub(crate) fn undo_collection(&mut self, id: &str, previous_reason: Option<&str>) {
+        let norm = migrate_point_id(id);
+        // Do not overwrite a more recent "Later" edit. An empty reason is still a tag.
+        if self.collected_ids.remove(&norm) {
+            if let Some(reason) = previous_reason {
+                self.deferred.insert(norm, sanitize_deferred_reason(reason));
+            }
+        }
+    }
+
     pub fn set_deferred(&mut self, id: &str, deferred: bool, reason: Option<&str>) {
         let norm = migrate_point_id(id);
         if deferred {
@@ -1615,6 +1625,21 @@ mod tests {
         target.restore_snapshot(0).unwrap();
         assert!(!target.collected_ids.contains("SF0208"));
         assert_eq!(target.deferred.get("SF0208").map(String::as_str), Some("缺前置"));
+    }
+
+    #[test]
+    fn undo_collection_preserves_empty_reasons_aliases_and_later_edits() {
+        let mut store = ProgressStore::default();
+        store.set_collected(&["RR0103".into(), "SF0208".into()], true, None);
+        store.undo_collection("RR0103", Some(""));
+        assert!(store.collected_ids.contains("SF0208"));
+        assert_eq!(store.deferred["RR0102"], "");
+        store.set_deferred("RR0102", true, Some("新原因"));
+        store.undo_collection("RR0103", Some("旧原因"));
+        assert_eq!(store.deferred["RR0102"], "新原因");
+        store.undo_collection("SF0208", Some("缺前置"));
+        assert_eq!(store.deferred["SF0208"], "缺前置");
+        assert!(store.collected_ids.is_empty());
     }
 
     #[test]

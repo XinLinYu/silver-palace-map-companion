@@ -684,6 +684,7 @@ struct MarkerMotionState {
 #[derive(Debug, Clone)]
 struct QuickUndoEntry {
     marker_id: String,
+    deferred_reason: Option<String>,
     item_id: String,
     name: String,
     elevation_level: String,
@@ -830,10 +831,22 @@ impl ProximityEngine {
         elevation_short_label: &str,
         now_ms: u64,
     ) {
+        self.record_quick_mark_with_reason(marker, elevation_level, elevation_short_label, now_ms, None);
+    }
+
+    pub(crate) fn record_quick_mark_with_reason(
+        &mut self,
+        marker: &MarkerRecord,
+        elevation_level: &str,
+        elevation_short_label: &str,
+        now_ms: u64,
+        deferred_reason: Option<String>,
+    ) {
         self.demoted_ids.remove(&marker.id);
         self.last_marked_elevation = Some((elevation_level.to_string(), now_ms));
         self.last_marked = Some(QuickUndoEntry {
             marker_id: marker.id.clone(),
+            deferred_reason,
             item_id: marker.item_id.clone(),
             name: format_hud_marker_name(marker),
             elevation_level: elevation_level.to_string(),
@@ -843,13 +856,17 @@ impl ProximityEngine {
     }
 
     pub fn consume_quick_undo(&mut self, now_ms: u64) -> Option<String> {
+        self.consume_quick_undo_with_reason(now_ms).map(|(id, _)| id)
+    }
+
+    pub(crate) fn consume_quick_undo_with_reason(&mut self, now_ms: u64) -> Option<(String, Option<String>)> {
         let entry = self.last_marked.take()?;
         if now_ms >= entry.expires_at_ms {
             return None;
         }
         self.demoted_ids
             .insert(entry.marker_id.clone(), now_ms.saturating_add(DEMOTE_TTL_MS));
-        Some(entry.marker_id)
+        Some((entry.marker_id, entry.deferred_reason))
     }
 
     fn purge_expired(&mut self, now_ms: u64) {

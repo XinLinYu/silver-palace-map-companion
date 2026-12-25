@@ -30,6 +30,7 @@ import {
   resolveMarkerElevation,
 } from './elevation';
 import {
+  getLocalePreference,
   getResolvedLocale,
   loadLocalePreference,
   localizeDeferredReason,
@@ -37,6 +38,7 @@ import {
   localizeFloor,
   localizeMarkerName,
   localizeSewerScene,
+  normalizeLocalePref,
   t,
 } from './i18n';
 import { iconHtml } from './icons';
@@ -190,7 +192,7 @@ export class SilverPalaceApp {
   private dismissedUnavailableEpisode = -1;
   private updateStatus: UpdateStatusPayload = {
     state: 'idle',
-    currentVersion: '1.3.1',
+    currentVersion: '1.3.2',
     latestVersion: null,
     notes: null,
     pubDate: null,
@@ -227,6 +229,16 @@ export class SilverPalaceApp {
   private poseToastCloseTimer: number | null = null;
   private undoTimer: number | null = null;
   private undoCloseTimer: number | null = null;
+  private static readonly STAR_MILESTONE_COUNT = 50;
+  private static readonly STAR_MILESTONE_SESSION_MIN = 3;
+  private static readonly STAR_MILESTONE_GUIDE_ID = 'star_milestone_50';
+  private static readonly STAR_MILESTONE_STORAGE_KEY = 'sp_star_milestone_50_seen';
+
+  private sessionMarkedIds = new Set<string>();
+  private suppressSessionMarkTracking = false;
+  private starNudgeDeferred = false;
+  private starNudgeDelayTimer: number | null = null;
+  private starNudgeCloseTimer: number | null = null;
   private boxCloseTimer: number | null = null;
   private floorCloseTimer: number | null = null;
   private fabCloseTimer: number | null = null;
@@ -257,6 +269,7 @@ export class SilverPalaceApp {
   private activeNavBarEl!: HTMLElement;
   private recenterFabEl!: HTMLButtonElement;
   private undoToastEl!: HTMLElement;
+  private starNudgeEl!: HTMLElement;
   private boxBarEl!: HTMLElement;
   private lightboxEl!: HTMLElement;
 
@@ -292,7 +305,9 @@ export class SilverPalaceApp {
             <div id="mapCanvas"></div>
             <div class="map-empty-state" id="mapEmptyState" hidden></div>
             <div class="map-dim-scrim" id="mapDimScrim"></div>
-            <div class="quick-filter-bar" id="quickFilterBar" hidden></div>
+            <div class="quick-filter-lane">
+              <div class="quick-filter-bar" id="quickFilterBar" hidden></div>
+            </div>
             <div class="top-hud-stack" id="topHudStack">
               <div class="floor-bar" id="floorBar" hidden></div>
               <div class="active-nav-bar" id="activeNavBar" hidden></div>
@@ -302,6 +317,7 @@ export class SilverPalaceApp {
             <div class="detail-popover" id="detailPopover" hidden></div>
             <div class="bottom-hud-stack" id="bottomHudStack">
               <div class="undo-toast" id="undoToast" hidden></div>
+              <div class="star-nudge-toast" id="starNudgeToast" hidden></div>
               <div class="box-select-bar" id="boxSelectBar" hidden></div>
             </div>
             <button type="button" class="recenter-fab" id="btnRecenterFab" hidden>
@@ -331,6 +347,7 @@ export class SilverPalaceApp {
     this.activeNavBarEl = root.querySelector('#activeNavBar')!;
     this.recenterFabEl = root.querySelector('#btnRecenterFab')!;
     this.undoToastEl = root.querySelector('#undoToast')!;
+    this.starNudgeEl = root.querySelector('#starNudgeToast')!;
     this.boxBarEl = root.querySelector('#boxSelectBar')!;
     this.lightboxEl = root.querySelector('#lightbox')!;
 
@@ -348,6 +365,7 @@ export class SilverPalaceApp {
       if (window.innerWidth > 100 && window.innerHeight > 100) {
         this.miniPillMode = false;
         this.mapCanvas.setPaused(false);
+        this.maybeScheduleStarMilestoneNudge(1400);
       }
     };
     window.addEventListener('focus', wakeVisibleMap);
@@ -395,6 +413,7 @@ export class SilverPalaceApp {
         this.autoOpenedModalForMissingPack = false;
         this.renderModal();
         this.renderEmptyState();
+        this.resumeDeferredStarNudge(1200);
         return;
       }
       if (this.toolbar.dismissOpenPopovers()) {
@@ -410,6 +429,13 @@ export class SilverPalaceApp {
         e.preventDefault();
         this.boxSelectedIds = [];
         this.renderBoxSelectBar();
+        return;
+      }
+      if (this.starNudgeEl && !this.starNudgeEl.hidden) {
+        e.preventDefault();
+        this.starNudgeDeferred = false;
+        this.markStarMilestoneSeen();
+        this.hideStarNudgeToast();
       }
     });
 
@@ -536,6 +562,9 @@ export class SilverPalaceApp {
       },
       onInstallUpdate: () => {
         void this.installStagedAppUpdate();
+      },
+      onOpenProjectGithub: () => {
+        this.openProjectGithub(false);
       },
       onFindNearest: () => {
         void this.findNearestCollectible();
@@ -698,6 +727,7 @@ export class SilverPalaceApp {
         if (!this.startupOnboardingAttempted && this.pack && !this.selftestMode) {
           this.scheduleAutoFeatureGuide();
         }
+        this.resumeDeferredStarNudge(1200);
       },
       onOpenFeatureGuide: () => {
         this.modalVisible = false;
@@ -764,9 +794,7 @@ export class SilverPalaceApp {
         this.applyLocaleChange(locale, true);
       },
       onOpenProjectGithub: () => {
-        void invoke('open_project_github').catch((err) => {
-          this.showStatusBanner(t('toast.openGithubFailed', { err: String(err) }));
-        });
+        this.openProjectGithub(false);
       },
       onToggleAlwaysOnTop: (alwaysOnTop) => {
         void this.patchConfig({ alwaysOnTop });
@@ -915,7 +943,13 @@ export class SilverPalaceApp {
       onImportProgressFromFile: async (filePath) => {
         try {
           const res = await invoke<ImportSummary>('import_progress_from_file', { path: filePath });
-          const changed = this.applyProgress(res.summary);
+          this.suppressSessionMarkTracking = true;
+          let changed = false;
+          try {
+            changed = this.applyProgress(res.summary);
+          } finally {
+            this.suppressSessionMarkTracking = false;
+          }
           this.modalError = null;
           this.showStatusBanner(t('toast.imported', { collected: res.importedCollected }));
           if (changed) this.renderAll();
@@ -927,7 +961,13 @@ export class SilverPalaceApp {
       onRestoreBackup: async (index) => {
         try {
           const summary = await invoke<ProgressSummary>('restore_backup_snapshot', { index });
-          const changed = this.applyProgress(summary);
+          this.suppressSessionMarkTracking = true;
+          let changed = false;
+          try {
+            changed = this.applyProgress(summary);
+          } finally {
+            this.suppressSessionMarkTracking = false;
+          }
           this.modalError = null;
           this.showStatusBanner(t('toast.restored'));
           if (changed) this.renderAll();
@@ -939,7 +979,16 @@ export class SilverPalaceApp {
       onResetProgress: async () => {
         try {
           const summary = await invoke<ProgressSummary>('reset_all_progress');
-          const changed = this.applyProgress(summary);
+          this.suppressSessionMarkTracking = true;
+          let changed = false;
+          try {
+            changed = this.applyProgress(summary);
+          } finally {
+            this.suppressSessionMarkTracking = false;
+          }
+          this.sessionMarkedIds.clear();
+          this.starNudgeDeferred = false;
+          this.hideStarNudgeToast();
           this.boxSelectedIds = [];
           this.renderBoxSelectBar();
           this.modalError = null;
@@ -1103,6 +1152,7 @@ export class SilverPalaceApp {
             }, 190);
           } else {
             this.showStatusBanner(t('toast.guideCompleted'));
+            this.resumeDeferredStarNudge(1200);
           }
         }
       },
@@ -1270,6 +1320,7 @@ export class SilverPalaceApp {
       this.lightboxEl.hidden = true;
       this.lightboxEl.innerHTML = '';
       this.lightboxCloseTimer = null;
+      this.resumeDeferredStarNudge(1000);
     }, 170);
   }
 
@@ -1501,9 +1552,10 @@ export class SilverPalaceApp {
       this.applyLocaleChange(ev.payload, false);
     });
 
+    // Tauri's default listener accepts every target, including updates sent only to the radar.
     await listen<TrackingAvailabilityPayload>('tracking-availability-changed', (ev) => {
       this.applyTrackingAvailability(ev.payload);
-    });
+    }, { target: 'main' });
 
     await listen<ExpandPreparePayload>('expand-prepare', (ev) => {
       this.handleExpandPrepare(ev.payload);
@@ -1533,7 +1585,7 @@ export class SilverPalaceApp {
 
     await listen<PlayerPosePayload>('player-pose-updated', (ev) => {
       this.mapCanvas.updatePlayerPose(ev.payload, false);
-    });
+    }, { target: 'main' });
 
     await listen<PlayerPosePayload>('center-on-player', (ev) => {
       const pose = ev.payload;
@@ -1563,6 +1615,7 @@ export class SilverPalaceApp {
             this.featureGuide.reposition();
           }
         });
+        this.maybeScheduleStarMilestoneNudge(1400);
       }
     });
 
@@ -1573,6 +1626,9 @@ export class SilverPalaceApp {
     await listen<ProgressSummary>('progress-synced', (ev) => {
       if (!this.applyProgress(ev.payload)) {
         return;
+      }
+      if (!this.miniPillMode) {
+        this.maybeScheduleStarMilestoneNudge(5600);
       }
       this.syncMapState();
       this.renderSidebar();
@@ -1611,7 +1667,7 @@ export class SilverPalaceApp {
 
     await listen<NavigationStatePayload>('navigation-state-updated', (ev) => {
       this.applyNavigationState(ev.payload);
-    });
+    }, { target: 'main' });
 
     await listen<AppConfig>('config-updated', (ev) => {
       const sig = JSON.stringify(ev.payload);
@@ -1748,7 +1804,12 @@ export class SilverPalaceApp {
       }
     }
     this.applyTheme(this.config.themeMode ?? 'dark', this.config.accentPreset ?? 'cobalt');
-    this.applyProgress(data.progress);
+    this.suppressSessionMarkTracking = true;
+    try {
+      this.applyProgress(data.progress);
+    } finally {
+      this.suppressSessionMarkTracking = false;
+    }
     document.documentElement.style.setProperty('--app-opacity', String(this.config.windowOpacity));
 
     this.mapCanvas.setTrailDisplayOptions(
@@ -1996,13 +2057,41 @@ export class SilverPalaceApp {
   }
 
   private applyProgress(summary: ProgressSummary): boolean {
-    const sig = JSON.stringify(summary);
+    const sig = computeProgressSignature(summary);
     if (sig === this.lastAppliedProgressSig) {
       return false;
     }
     this.lastAppliedProgressSig = sig;
+    const prevSet = this.collectedSet;
+    const nextSet = new Set(summary.collectedIds);
     this.progress = summary;
-    this.collectedSet = new Set(summary.collectedIds);
+    this.collectedSet = nextSet;
+
+    // Single source of truth for session-marked collectible IDs (eliminates double-count races
+    // between `set_markers_collected` invoke returns and `progress-synced` events, and excludes
+    // unmark/re-mark cycles, imports, backup restores, and undo operations).
+    if (!this.suppressSessionMarkTracking && !this.selftestMode) {
+      let addedCount = 0;
+      for (const id of nextSet) {
+        if (!prevSet.has(id)) addedCount += 1;
+      }
+      if (addedCount > 0 && addedCount <= 50) {
+        for (const id of nextSet) {
+          if (!prevSet.has(id)) this.sessionMarkedIds.add(id);
+        }
+      }
+      for (const id of prevSet) {
+        if (!nextSet.has(id)) this.sessionMarkedIds.delete(id);
+      }
+    }
+    if (
+      this.starNudgeEl &&
+      !this.starNudgeEl.hidden &&
+      nextSet.size < SilverPalaceApp.STAR_MILESTONE_COUNT
+    ) {
+      this.hideStarNudgeToast();
+    }
+
     this.recomputeSearchMatches();
     return true;
   }
@@ -2282,6 +2371,7 @@ export class SilverPalaceApp {
 
   private async toggleSingleMarkerCollected(marker: MarkerRecord, allowUndo: boolean): Promise<void> {
     const nextState = !this.collectedSet.has(marker.id);
+    const previousReason = this.progress.deferred[marker.id];
     const summary = await invoke<ProgressSummary>('set_markers_collected', {
       ids: [marker.id],
       collected: nextState,
@@ -2315,6 +2405,10 @@ export class SilverPalaceApp {
       this.renderDetail();
     }
 
+    if (nextState) {
+      this.maybeScheduleStarMilestoneNudge(allowUndo ? 5600 : 1200);
+    }
+
     if (allowUndo) {
       const displayName = localizeMarkerName(
         marker.name,
@@ -2328,13 +2422,22 @@ export class SilverPalaceApp {
           ? t('toast.markedCollected', { name: displayName })
           : t('toast.markedUncollected', { name: displayName }),
         async () => {
-          const rev = await invoke<ProgressSummary>('set_markers_collected', {
-            ids: [marker.id],
-            collected: !nextState,
-            snapshotReason: null,
-          });
-          if (this.applyProgress(rev)) {
-            this.renderAll();
+          this.suppressSessionMarkTracking = true;
+          try {
+            const rev = await invoke<ProgressSummary>('set_markers_collected', {
+              ids: [marker.id],
+              collected: !nextState,
+              restoreDeferred: previousReason === undefined ? null : { [marker.id]: previousReason },
+              snapshotReason: null,
+            });
+            if (nextState) {
+              this.sessionMarkedIds.delete(marker.id);
+            }
+            if (this.applyProgress(rev)) {
+              this.renderAll();
+            }
+          } finally {
+            this.suppressSessionMarkTracking = false;
           }
         },
       );
@@ -2342,7 +2445,11 @@ export class SilverPalaceApp {
   }
 
   private async batchMarkCollected(ids: string[], msg: string, reason: string): Promise<void> {
+    ids = ids.filter((id) => !this.collectedSet.has(id));
     if (ids.length === 0) return;
+    const restoreDeferred = Object.fromEntries(
+      ids.filter((id) => id in this.progress.deferred).map((id) => [id, this.progress.deferred[id]]),
+    );
     const summary = await invoke<ProgressSummary>('set_markers_collected', {
       ids,
       collected: true,
@@ -2354,15 +2461,25 @@ export class SilverPalaceApp {
     if (progressChanged) {
       this.renderAll();
     }
+    this.maybeScheduleStarMilestoneNudge(5600);
 
     this.showUndoToast(msg, async () => {
-      const rev = await invoke<ProgressSummary>('set_markers_collected', {
-        ids,
-        collected: false,
-        snapshotReason: null,
-      });
-      if (this.applyProgress(rev)) {
-        this.renderAll();
+      this.suppressSessionMarkTracking = true;
+      try {
+        const rev = await invoke<ProgressSummary>('set_markers_collected', {
+          ids,
+          collected: false,
+          restoreDeferred,
+          snapshotReason: null,
+        });
+        for (const id of ids) {
+          this.sessionMarkedIds.delete(id);
+        }
+        if (this.applyProgress(rev)) {
+          this.renderAll();
+        }
+      } finally {
+        this.suppressSessionMarkTracking = false;
       }
     });
   }
@@ -2469,12 +2586,17 @@ export class SilverPalaceApp {
 
   private applyLocaleChange(rawLocale: string, persist: boolean): void {
     void loadLocalePreference(rawLocale).then(() => {
+      if (getLocalePreference() !== normalizeLocalePref(rawLocale)) return;
+      this.recomputeSearchMatches();
       const recenterLbl = this.recenterFabEl?.querySelector('#btnRecenterFabLabel');
       if (recenterLbl) recenterLbl.textContent = t('map.recenterFab');
       this.lastFloorBarKey = '';
       this.lastActiveNavBarKey = '';
       if (this.poseUnavailableToastEl && !this.poseUnavailableToastEl.hidden) {
         this.renderPoseUnavailableToastContent();
+      }
+      if (this.starNudgeEl && !this.starNudgeEl.hidden) {
+        this.renderStarNudgeContent();
       }
       this.mapCanvas?.refreshLocale();
       this.diagnosticModal?.refreshLocale();
@@ -2818,6 +2940,11 @@ export class SilverPalaceApp {
       window.clearTimeout(this.undoCloseTimer);
       this.undoCloseTimer = null;
     }
+    // Yield bottom HUD lane cleanly if star nudge is open so the two toasts never stack
+    if (this.starNudgeEl && !this.starNudgeEl.hidden && !this.selftestMode) {
+      this.starNudgeDeferred = true;
+      this.hideStarNudgeToast();
+    }
     this.undoToastEl.classList.remove('is-closing');
     this.undoToastEl.hidden = false;
     this.appShell.classList.add('has-undo-toast');
@@ -2842,6 +2969,7 @@ export class SilverPalaceApp {
         this.undoToastEl.classList.remove('is-closing');
         this.undoToastEl.hidden = true;
         this.undoCloseTimer = null;
+        this.resumeDeferredStarNudge(600);
       }, 170);
     };
     this.undoToastEl.querySelector('#btnUndoAction')?.addEventListener('click', () => {
@@ -2853,6 +2981,152 @@ export class SilverPalaceApp {
     this.undoTimer = window.setTimeout(() => {
       hideToast();
     }, 5200);
+  }
+
+  private openProjectGithub(showThanks: boolean): void {
+    void invoke('open_project_github')
+      .then(() => {
+        if (showThanks) {
+          this.showStatusBanner(t('toast.thanksForStar'));
+        }
+      })
+      .catch((err) => {
+        this.showStatusBanner(t('toast.openGithubFailed', { err: String(err) }));
+      });
+  }
+
+  private hasSeenStarMilestone(): boolean {
+    if (
+      this.localSeenGuideIds.has(SilverPalaceApp.STAR_MILESTONE_GUIDE_ID) ||
+      (this.config.seenGuideIds ?? []).includes(SilverPalaceApp.STAR_MILESTONE_GUIDE_ID)
+    ) {
+      return true;
+    }
+    try {
+      return window.localStorage.getItem(SilverPalaceApp.STAR_MILESTONE_STORAGE_KEY) === '1';
+    } catch {
+      return false;
+    }
+  }
+
+  private markStarMilestoneSeen(): void {
+    try {
+      window.localStorage.setItem(SilverPalaceApp.STAR_MILESTONE_STORAGE_KEY, '1');
+    } catch {
+      // ignore storage errors in restricted webviews
+    }
+    this.persistSeenGuideIds([SilverPalaceApp.STAR_MILESTONE_GUIDE_ID]);
+  }
+
+  private isStarNudgeBlockedByUi(): boolean {
+    return (
+      this.modalVisible ||
+      this.miniPillMode ||
+      Boolean(this.diagnosticModal?.isVisible()) ||
+      Boolean(this.featureGuide?.isVisible()) ||
+      !this.lightboxEl.hidden ||
+      !this.undoToastEl.hidden ||
+      !this.boxBarEl.hidden
+    );
+  }
+
+  private resumeDeferredStarNudge(delayMs = 1000): void {
+    if (!this.starNudgeDeferred) return;
+    this.maybeScheduleStarMilestoneNudge(delayMs);
+  }
+
+  private maybeScheduleStarMilestoneNudge(delayMs = 5600): void {
+    if (this.selftestMode || this.hasSeenStarMilestone()) {
+      this.starNudgeDeferred = false;
+      return;
+    }
+    if (
+      this.collectedSet.size < SilverPalaceApp.STAR_MILESTONE_COUNT ||
+      this.sessionMarkedIds.size < SilverPalaceApp.STAR_MILESTONE_SESSION_MIN
+    ) {
+      return;
+    }
+    if (!this.starNudgeEl || !this.starNudgeEl.hidden || this.starNudgeDelayTimer !== null) {
+      return;
+    }
+    this.starNudgeDelayTimer = window.setTimeout(() => {
+      this.starNudgeDelayTimer = null;
+      if (
+        this.selftestMode ||
+        this.hasSeenStarMilestone() ||
+        this.collectedSet.size < SilverPalaceApp.STAR_MILESTONE_COUNT ||
+        this.sessionMarkedIds.size < SilverPalaceApp.STAR_MILESTONE_SESSION_MIN
+      ) {
+        this.starNudgeDeferred = false;
+        return;
+      }
+      if (this.isStarNudgeBlockedByUi()) {
+        this.starNudgeDeferred = true;
+        return;
+      }
+      this.starNudgeDeferred = false;
+      this.showStarNudgeToast();
+    }, delayMs);
+  }
+
+  private showStarNudgeToast(): void {
+    if (this.starNudgeCloseTimer !== null) {
+      window.clearTimeout(this.starNudgeCloseTimer);
+      this.starNudgeCloseTimer = null;
+    }
+    this.renderStarNudgeContent();
+    this.starNudgeEl.classList.remove('is-closing', 'is-open');
+    this.starNudgeEl.hidden = false;
+    void this.starNudgeEl.offsetWidth;
+    this.starNudgeEl.classList.add('is-open');
+  }
+
+  private renderStarNudgeContent(): void {
+    const shownCount = Math.max(this.collectedSet.size, SilverPalaceApp.STAR_MILESTONE_COUNT);
+    this.starNudgeEl.innerHTML = `
+      <div class="star-nudge-main">
+        <span class="star-nudge-icon">${iconHtml('star', 15)}</span>
+        <span class="star-nudge-text">${escapeHtml(t('starNudge.message', { count: shownCount }))}</span>
+      </div>
+      <div class="star-nudge-actions">
+        <button type="button" class="tb-btn primary" id="btnStarNudgeOpen">
+          ${iconHtml('star', 13)}
+          <span>${escapeHtml(t('starNudge.action'))}</span>
+        </button>
+        <button type="button" class="tb-btn" id="btnStarNudgeDismiss">${escapeHtml(t('starNudge.dismiss'))}</button>
+      </div>
+    `;
+    this.starNudgeEl.querySelector('#btnStarNudgeOpen')?.addEventListener('click', () => {
+      this.starNudgeDeferred = false;
+      this.markStarMilestoneSeen();
+      this.hideStarNudgeToast();
+      this.openProjectGithub(true);
+    });
+    this.starNudgeEl.querySelector('#btnStarNudgeDismiss')?.addEventListener('click', () => {
+      this.starNudgeDeferred = false;
+      this.markStarMilestoneSeen();
+      this.hideStarNudgeToast();
+    });
+  }
+
+  private hideStarNudgeToast(): void {
+    if (!this.starNudgeEl || this.starNudgeEl.hidden) return;
+    if (this.starNudgeCloseTimer !== null) {
+      window.clearTimeout(this.starNudgeCloseTimer);
+      this.starNudgeCloseTimer = null;
+    }
+    if (this.selftestMode) {
+      this.starNudgeEl.classList.remove('is-open', 'is-closing');
+      this.starNudgeEl.hidden = true;
+      return;
+    }
+    this.starNudgeEl.classList.remove('is-open');
+    this.starNudgeEl.classList.add('is-closing');
+    this.starNudgeCloseTimer = window.setTimeout(() => {
+      this.starNudgeEl.classList.remove('is-closing');
+      this.starNudgeEl.hidden = true;
+      this.starNudgeCloseTimer = null;
+    }, 170);
   }
 
   private renderBoxSelectBar(): void {
@@ -2879,8 +3153,13 @@ export class SilverPalaceApp {
         this.boxBarEl.hidden = true;
         this.boxBarEl.innerHTML = '';
         this.boxCloseTimer = null;
+        this.resumeDeferredStarNudge(800);
       }, 160);
       return;
+    }
+    if (this.starNudgeEl && !this.starNudgeEl.hidden && !this.selftestMode) {
+      this.starNudgeDeferred = true;
+      this.hideStarNudgeToast();
     }
     const count = this.boxSelectedIds.length;
     this.appShell.classList.add('has-box-bar');
@@ -2969,12 +3248,12 @@ export class SilverPalaceApp {
     this.floorBarEl.innerHTML = `
       <button type="button" class="tb-btn" id="btnBackSurface">${escapeHtml(t('map.returnSurface'))}</button>
       <span class="floor-bar-title">${escapeHtml(scLabel)}</span>
-      ${sc.floors
+      <div class="floor-buttons">${sc.floors
         .map(
           (f) =>
             `<button type="button" class="tb-btn ${f.id === curFloorId ? 'primary' : ''}" data-floor-id="${escapeHtml(f.id)}">${escapeHtml(localizeFloor(f.label, loc))}</button>`,
         )
-        .join('')}
+        .join('')}</div>
     `;
     this.floorBarEl.querySelector('#btnBackSurface')?.addEventListener('click', () => {
       this.mapCanvas.setView({ kind: 'surface' }, true, true);
@@ -3151,6 +3430,8 @@ export class SilverPalaceApp {
     this.diagnosticModal?.close(this.selftestMode);
     if (this.modalVisible) {
       void this.refreshDiagnosticSummary();
+    } else {
+      this.resumeDeferredStarNudge(1200);
     }
 
     if (wasOnboarding && !savedInOpen && !this.config.minimapCalibrationCompleted) {
@@ -3380,6 +3661,64 @@ function stripTrailingRegionSuffix(label: string, region: string): string {
     }
   }
   return trimmed;
+}
+
+function computeProgressSignature(summary: ProgressSummary): string {
+  // Fast FNV-1a dual-32-bit structural digest: avoids allocating giant JSON strings on every mark
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  const mixStr = (s: string) => {
+    for (let i = 0; i < s.length; i++) {
+      const ch = s.charCodeAt(i);
+      h1 = Math.imul(h1 ^ ch, 0x01000193);
+      h2 = Math.imul(h2 ^ (ch + i), 0x85ebca6b);
+    }
+    h1 = Math.imul(h1 ^ 0x1f, 0x01000193);
+  };
+  const mixNum = (n: number) => {
+    h1 = Math.imul(h1 ^ n, 0x01000193);
+    h2 = Math.imul(h2 ^ (n >>> 0), 0x85ebca6b);
+  };
+
+  const ids = summary.collectedIds;
+  mixNum(ids.length);
+  for (let i = 0; i < ids.length; i++) mixStr(ids[i]);
+
+  const noteKeys = Object.keys(summary.notes);
+  mixNum(noteKeys.length);
+  for (let i = 0; i < noteKeys.length; i++) {
+    const k = noteKeys[i];
+    mixStr(k);
+    mixStr(summary.notes[k]);
+  }
+
+  const elevKeys = Object.keys(summary.elevationOverrides);
+  mixNum(elevKeys.length);
+  for (let i = 0; i < elevKeys.length; i++) {
+    const k = elevKeys[i];
+    mixStr(k);
+    mixStr(summary.elevationOverrides[k]);
+  }
+
+  const defKeys = Object.keys(summary.deferred);
+  mixNum(defKeys.length);
+  for (let i = 0; i < defKeys.length; i++) {
+    const k = defKeys[i];
+    mixStr(k);
+    mixStr(summary.deferred[k]);
+  }
+
+  const hist = summary.history;
+  mixNum(hist.length);
+  for (let i = 0; i < hist.length; i++) {
+    const h = hist[i];
+    mixNum(h.index);
+    mixNum(h.count);
+    mixNum(h.timestampMs);
+    mixStr(h.reason);
+  }
+
+  return `${ids.length}:${noteKeys.length}:${elevKeys.length}:${defKeys.length}:${hist.length}:${(h1 >>> 0).toString(36)}_${(h2 >>> 0).toString(36)}`;
 }
 
 function escapeHtml(text: string): string {
