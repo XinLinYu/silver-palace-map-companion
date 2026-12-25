@@ -13,10 +13,14 @@ import {
   Copy,
   Crosshair,
   Download,
+  ExternalLink,
   Eye,
   EyeOff,
+  Filter,
   FolderOpen,
   Gem,
+  Globe,
+  Image as ImageIcon,
   KeyRound,
   Keyboard,
   Layers,
@@ -31,6 +35,7 @@ import {
   Moon,
   Navigation,
   PanelLeft,
+  Plus,
   RefreshCw,
   RotateCcw,
   Route,
@@ -65,11 +70,15 @@ export const UI_ICONS = {
   copy: Copy,
   crosshair: Crosshair,
   download: Download,
+  externalLink: ExternalLink,
   eye: Eye,
   eyeOff: EyeOff,
+  filter: Filter,
   folderOpen: FolderOpen,
   gem: Gem,
+  globe: Globe,
   helpCircle: CircleHelp,
+  image: ImageIcon,
   keyRound: KeyRound,
   keyboard: Keyboard,
   layers: Layers,
@@ -84,6 +93,7 @@ export const UI_ICONS = {
   moon: Moon,
   navigation: Navigation,
   panelLeft: PanelLeft,
+  plus: Plus,
   refreshCw: RefreshCw,
   rotateCcw: RotateCcw,
   route: Route,
@@ -104,13 +114,20 @@ export const UI_ICONS = {
 
 export type UiIconName = keyof typeof UI_ICONS;
 
+const ICON_HTML_CACHE = new Map<string, string>();
+
 export function iconHtml(name: UiIconName, size = 15): string {
+  const key = `${name}:${size}`;
+  const cached = ICON_HTML_CACHE.get(key);
+  if (cached !== undefined) return cached;
   const node: IconNode = UI_ICONS[name];
   const el = createElement(node);
   el.setAttribute('width', String(size));
   el.setAttribute('height', String(size));
   el.setAttribute('stroke-width', '1.9');
-  return el.outerHTML;
+  const html = el.outerHTML;
+  ICON_HTML_CACHE.set(key, html);
+  return html;
 }
 
 /** Commercial-grade geometric compass emblem SVG (exact match with app icon.png / icon.ico & floating orb) */
@@ -169,4 +186,8 @@ export function windowRestoreSvg(size = 13): string {
     <rect x="2.5" y="5" width="8.5" height="8.5" rx="1"/>
     <path d="M5.5 5V3.5a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v6a1 1 0 0 1-1 1H11"/>
   </svg>`;
+}
+
+export function githubMarkSvg(size = 14): string {
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="${size}" height="${size}" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 .5A12 12 0 0 0 8.2 23.9c.6.1.8-.3.8-.6v-2.2c-3.3.7-4-1.4-4-1.4-.5-1.4-1.3-1.8-1.3-1.8-1.1-.7.1-.7.1-.7 1.2.1 1.8 1.2 1.8 1.2 1.1 1.8 2.8 1.3 3.5 1 .1-.8.4-1.3.8-1.6-2.7-.3-5.5-1.3-5.5-5.9 0-1.3.5-2.4 1.2-3.2-.1-.3-.5-1.5.1-3.2 0 0 1-.3 3.3 1.2a11.5 11.5 0 0 1 6 0c2.3-1.5 3.3-1.2 3.3-1.2.7 1.7.2 2.9.1 3.2.8.8 1.2 1.9 1.2 3.2 0 4.6-2.8 5.6-5.5 5.9.4.4.8 1.1.8 2.2v3.3c0 .3.2.7.8.6A12 12 0 0 0 12 .5z"/></svg>`;
 }

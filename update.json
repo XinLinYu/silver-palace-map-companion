@@ -1,11 +1,11 @@
 {
-    "version":  "1.3.0",
-    "pubDate":  "2026-12-24",
-    "notes":  "1. 新增悬浮小地图：按 Alt+M 收起默认变成悬浮小地图（可切回小浮球），带实时指北针，跑图穿透、按住 Alt 可缩放追踪或右键标收集\n2. 新增追踪收集 \u0026 找最近（Alt+N）：一键锁定当前城区最近未收集品，三处同步指路，标完自动接下一个，地下目标先引至最近入口\n3. 新增「稍后再拿」标记：暂拿不到的点位可标时钟与原因，不算完成度且默认不刷提醒，左侧清单可集中补清\n4. 靠近提醒 HUD 升级：支持 20%-80% 距离自由调节，默认与悬浮小地图上下错位共存\n5. 全新 5 分类设置页与新手/校准分步引导；新版下好后下次启动自动静默升级",
+    "version":  "1.3.1",
+    "pubDate":  "2026-12-25",
+    "notes":  "1. 新增攻略大图瞬时快览（Alt+Q）：游戏内按住 Alt+Q 不切窗即可查看当前追踪目标或附近点位的实景攻略图、密码与提示，松手隐藏且不抢焦点，支持切换按一下开关\n2. 新增地图快捷筛选条与自定义筛选方案：地图左上角一键按高度或「仅带密码」筛选（大地图 / 小地图 / HUD / Alt+N 同步生效），左侧清单可保存最多 8 套自定义方案随时切换\n3. 新增下水道入口实景图预览：地表悬停下水道入口徽章即可看实景位置图（左键进下水道 / 右键看大图）；追踪地下目标时按住 Alt 悬停 HUD 或按 Alt+Q 也能预览最近入口\n4. 新增界面多语言实时切换（简体中文 / 繁體中文 / English）：在设置中无重启同步切换全部界面与托盘，搜索框支持中英文混合搜索",
     "assetName":  "SilverPalaceMapCompanion.exe",
-    "sha256":  "42b19aac0003f1754fb42303dbbf153e8e14f995f8089dd05ca67f0a7adfa6ed",
-    "size":  18101760,
-    "githubUrl":  "https://github.com/XinLinYu/silver-palace-map-companion/releases/download/v1.3.0/SilverPalaceMapCompanion.exe",
+    "sha256":  "f17d7e5475858b9b399e32e9b577e541fd7a658f9a433acba1d6cbdb58f61c19",
+    "size":  18592256,
+    "githubUrl":  "https://github.com/XinLinYu/silver-palace-map-companion/releases/download/v1.3.1/SilverPalaceMapCompanion.exe",
     "mirrorUrls":  [
 
                    ],

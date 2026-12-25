@@ -16,7 +16,19 @@ export type CollapseMode = 'radar' | 'pill';
 
 export type HudDeferredMode = 'hide' | 'demote';
 
+export type LocalePreference = 'auto' | 'zh-CN' | 'zh-TW' | 'en-US';
+
+export type QuickPeekMode = 'hold' | 'toggle';
+
 export type DeferredReasonPreset = '缺前置' | '等时间' | '找不到' | '打不过';
+
+export interface CustomFilterPreset {
+  id: string;
+  name: string;
+  hiddenItemIds: string[];
+  elevationFilter: ElevationFilter;
+  onlyWithPassword: boolean;
+}
 
 export interface MinimapRoiCalibration {
   cxRatio: number;
@@ -38,6 +50,12 @@ export interface AppConfig {
   hotkeyToggle: string;
   hotkeySync: string;
   hotkeyFindNearest: string;
+  hotkeyQuickPeek: string;
+  quickPeekMode: QuickPeekMode;
+  locale: LocalePreference;
+  onlyWithPassword: boolean;
+  quickFilterCollapsed: boolean;
+  customFilterPresets: CustomFilterPreset[];
   autoSyncViewport: boolean;
   liveTrackPlayer: boolean;
   followPlayerCenter: boolean;
@@ -73,6 +91,7 @@ export interface AppConfig {
   captureBackend: CaptureBackendMode;
   minimapRoiProfiles: Record<string, MinimapRoiCalibration>;
   minimapCalibrationCompleted: boolean;
+  onboardingCalibrationDismissed?: boolean;
   seenGuideIds: string[];
 }
 
@@ -80,6 +99,12 @@ export interface ConfigPatch {
   hotkeyToggle?: string;
   hotkeySync?: string;
   hotkeyFindNearest?: string;
+  hotkeyQuickPeek?: string;
+  quickPeekMode?: QuickPeekMode;
+  locale?: LocalePreference;
+  onlyWithPassword?: boolean;
+  quickFilterCollapsed?: boolean;
+  customFilterPresets?: CustomFilterPreset[];
   autoSyncViewport?: boolean;
   liveTrackPlayer?: boolean;
   followPlayerCenter?: boolean;
@@ -115,6 +140,7 @@ export interface ConfigPatch {
   captureBackend?: CaptureBackendMode;
   minimapRoiProfiles?: Record<string, MinimapRoiCalibration>;
   minimapCalibrationCompleted?: boolean;
+  onboardingCalibrationDismissed?: boolean;
   seenGuideIds?: string[];
 }
 
@@ -438,6 +464,9 @@ export interface NavigationStatePayload {
   stageSubtext: string | null;
   distanceMeters: number | null;
   autoMode: boolean;
+  entryId?: string | null;
+  entryImage?: string | null;
+  entrySceneName?: string | null;
 }
 
 export interface ProximityHudPinnedItem {
@@ -453,10 +482,18 @@ export interface ProximityHudPinnedItem {
   stageLabel: string;
   stageSubtext: string | null;
   relDeg: number;
+  sectorIdx?: number | null;
   dirLabel: string;
+  distanceMeters?: number | null;
   distanceText: string;
   showArrow: boolean;
   passwords: string[];
+  floorLabel?: string | null;
+  entryId?: string | null;
+  entrySceneName?: string | null;
+  image?: string | null;
+  noteExcerpt?: string | null;
+  warningText?: string | null;
 }
 
 export interface ProximityHudItem {
@@ -469,7 +506,9 @@ export interface ProximityHudItem {
   elevationShortLabel: string;
   elevationDetailTag: string;
   relDeg: number;
+  sectorIdx?: number | null;
   dirLabel: string;
+  distanceTierKey?: string;
   distanceTier: string;
   showArrow: boolean;
   deadzone: boolean;
@@ -482,8 +521,50 @@ export interface ProximityHudItem {
   isDeferred: boolean;
 }
 
+export type QuickPeekSourceKind =
+  | 'pinned_sewer_entry'
+  | 'pinned_marker'
+  | 'nearby_marker'
+  | 'empty';
+
+export interface QuickPeekPayload {
+  visible: boolean;
+  sourceKind: QuickPeekSourceKind;
+  markerId: string | null;
+  itemId: string | null;
+  name: string;
+  region: string;
+  elevationLevel: ElevationLevel;
+  stage: NavigationStage;
+  floorLabel: string | null;
+  distanceMeters: number | null;
+  distanceTierKey: string | null;
+  distanceText: string;
+  passwords: string[];
+  warningText: string | null;
+  noteExcerpt: string | null;
+  image: string | null;
+  entryId: string | null;
+  entrySceneName: string | null;
+  mode: QuickPeekMode;
+  hotkeyLabel: string;
+}
+
+export interface QuickPeekBootstrapPayload {
+  themeMode: ThemeMode;
+  accentPreset: AccentPreset;
+  locale: LocalePreference;
+  packRevision: string;
+  payload: QuickPeekPayload;
+}
+
+export interface PillBootstrapPayload {
+  locale: LocalePreference;
+}
+
 export interface ProximityHudUndo {
   markerId: string;
+  itemId?: string;
   name: string;
   elevationLevel: ElevationLevel;
   elevationShortLabel: string;
@@ -517,6 +598,7 @@ export interface HudGeometry {
 export interface HudBootstrapPayload {
   themeMode: ThemeMode;
   accentPreset: AccentPreset;
+  locale?: LocalePreference;
   interactive: boolean;
   geometry: HudGeometry;
   snapshot: ProximityHudPayload;
@@ -562,9 +644,16 @@ export interface RadarFloorInfo {
   h: number;
 }
 
+export interface RadarMarkersDeltaPayload {
+  removeIds: string[];
+  upsert: RadarMarkerBrief[];
+}
+
 export interface RadarBootstrapPayload {
   themeMode: ThemeMode;
   accentPreset: AccentPreset;
+  locale?: LocalePreference;
+  visible?: boolean;
   interactive: boolean;
   geometry: RadarGeometry;
   rotateWithHeading: boolean;

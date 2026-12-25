@@ -33,6 +33,9 @@ pub const VALID_ELEVATION_FILTERS: &[&str] = &[
 pub const VALID_CAPTURE_BACKENDS: &[&str] = &["auto", "gdi", "wgc"];
 pub const VALID_COLLAPSE_MODES: &[&str] = &["radar", "pill"];
 pub const VALID_HUD_DEFERRED_MODES: &[&str] = &["hide", "demote"];
+pub const VALID_LOCALES: &[&str] = &["auto", "zh-CN", "zh-TW", "en-US"];
+pub const VALID_QUICK_PEEK_MODES: &[&str] = &["hold", "toggle"];
+pub const MAX_CUSTOM_FILTER_PRESETS: usize = 8;
 pub const HUD_RADIUS_FRAC_MIN: f32 = 0.20;
 pub const HUD_RADIUS_FRAC_MAX: f32 = 0.80;
 pub const DEFAULT_HUD_RADIUS_FRAC: f32 = 0.36;
@@ -108,6 +111,19 @@ pub struct WindowRect {
     pub height: u32,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomFilterPreset {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub hidden_item_ids: Vec<String>,
+    #[serde(default = "default_elevation_filter")]
+    pub elevation_filter: String,
+    #[serde(default)]
+    pub only_with_password: bool,
+}
+
 fn default_true_bool() -> bool {
     true
 }
@@ -151,6 +167,18 @@ fn default_capture_backend() -> String {
 
 fn default_hotkey_find_nearest() -> String {
     "Alt+N".to_string()
+}
+
+fn default_hotkey_quick_peek() -> String {
+    "Alt+Q".to_string()
+}
+
+fn default_quick_peek_mode() -> String {
+    "hold".to_string()
+}
+
+fn default_locale() -> String {
+    "auto".to_string()
 }
 
 fn default_collapse_mode() -> String {
@@ -310,6 +338,63 @@ pub fn normalize_elevation_filter(raw: &str) -> String {
     }
 }
 
+pub fn normalize_locale(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("auto") {
+        return "auto".to_string();
+    }
+    let lower = trimmed.to_ascii_lowercase().replace('_', "-");
+    if lower == "zh-cn" || lower == "zh-hans" || lower == "zh-sg" {
+        "zh-CN".to_string()
+    } else if lower == "zh-tw" || lower == "zh-hk" || lower == "zh-mo" || lower == "zh-hant" {
+        "zh-TW".to_string()
+    } else if lower == "en" || lower.starts_with("en-") {
+        "en-US".to_string()
+    } else {
+        default_locale()
+    }
+}
+
+pub fn normalize_quick_peek_mode(raw: &str) -> String {
+    let lower = raw.trim().to_ascii_lowercase();
+    if VALID_QUICK_PEEK_MODES.contains(&lower.as_str()) {
+        lower
+    } else {
+        default_quick_peek_mode()
+    }
+}
+
+pub fn normalize_custom_filter_presets(raw: Vec<CustomFilterPreset>) -> Vec<CustomFilterPreset> {
+    let mut seen_ids = BTreeSet::new();
+    let mut out = Vec::new();
+    for preset in raw {
+        let id: String = preset.id.trim().chars().take(48).collect();
+        let name: String = preset.name.trim().chars().take(24).collect();
+        if id.is_empty() || name.is_empty() || !seen_ids.insert(id.clone()) {
+            continue;
+        }
+        let mut hidden_set = BTreeSet::new();
+        let mut hidden_item_ids = Vec::new();
+        for item_id in preset.hidden_item_ids {
+            let clean: String = item_id.trim().chars().take(64).collect();
+            if !clean.is_empty() && hidden_set.insert(clean.clone()) {
+                hidden_item_ids.push(clean);
+            }
+        }
+        out.push(CustomFilterPreset {
+            id,
+            name,
+            hidden_item_ids,
+            elevation_filter: normalize_elevation_filter(&preset.elevation_filter),
+            only_with_password: preset.only_with_password,
+        });
+        if out.len() >= MAX_CUSTOM_FILTER_PRESETS {
+            break;
+        }
+    }
+    out
+}
+
 fn default_hidden_items() -> Vec<String> {
     DEFAULT_HIDDEN_REFRESHABLE_ITEMS
         .iter()
@@ -326,6 +411,18 @@ pub struct AppConfig {
     pub hotkey_sync: String,
     #[serde(default = "default_hotkey_find_nearest")]
     pub hotkey_find_nearest: String,
+    #[serde(default = "default_hotkey_quick_peek")]
+    pub hotkey_quick_peek: String,
+    #[serde(default = "default_quick_peek_mode")]
+    pub quick_peek_mode: String,
+    #[serde(default = "default_locale")]
+    pub locale: String,
+    #[serde(default)]
+    pub only_with_password: bool,
+    #[serde(default)]
+    pub quick_filter_collapsed: bool,
+    #[serde(default)]
+    pub custom_filter_presets: Vec<CustomFilterPreset>,
     pub auto_sync_viewport: bool,
     #[serde(default = "default_true_bool")]
     pub live_track_player: bool,
@@ -392,6 +489,8 @@ pub struct AppConfig {
     #[serde(default)]
     pub minimap_calibration_completed: bool,
     #[serde(default)]
+    pub onboarding_calibration_dismissed: bool,
+    #[serde(default)]
     pub seen_guide_ids: Vec<String>,
 }
 
@@ -402,6 +501,12 @@ impl Default for AppConfig {
             hotkey_toggle: "Alt+M".to_string(),
             hotkey_sync: "Alt+S".to_string(),
             hotkey_find_nearest: default_hotkey_find_nearest(),
+            hotkey_quick_peek: default_hotkey_quick_peek(),
+            quick_peek_mode: default_quick_peek_mode(),
+            locale: default_locale(),
+            only_with_password: false,
+            quick_filter_collapsed: false,
+            custom_filter_presets: Vec::new(),
             auto_sync_viewport: true,
             live_track_player: true,
             follow_player_center: true,
@@ -438,6 +543,7 @@ impl Default for AppConfig {
             capture_backend: default_capture_backend(),
             minimap_roi_profiles: BTreeMap::new(),
             minimap_calibration_completed: false,
+            onboarding_calibration_dismissed: false,
             seen_guide_ids: Vec::new(),
         }
     }
@@ -449,6 +555,12 @@ pub struct ConfigPatch {
     pub hotkey_toggle: Option<String>,
     pub hotkey_sync: Option<String>,
     pub hotkey_find_nearest: Option<String>,
+    pub hotkey_quick_peek: Option<String>,
+    pub quick_peek_mode: Option<String>,
+    pub locale: Option<String>,
+    pub only_with_password: Option<bool>,
+    pub quick_filter_collapsed: Option<bool>,
+    pub custom_filter_presets: Option<Vec<CustomFilterPreset>>,
     pub auto_sync_viewport: Option<bool>,
     pub live_track_player: Option<bool>,
     pub follow_player_center: Option<bool>,
@@ -484,6 +596,7 @@ pub struct ConfigPatch {
     pub capture_backend: Option<String>,
     pub minimap_roi_profiles: Option<BTreeMap<String, MinimapRoiCalibration>>,
     pub minimap_calibration_completed: Option<bool>,
+    pub onboarding_calibration_dismissed: Option<bool>,
     pub seen_guide_ids: Option<Vec<String>>,
 }
 
@@ -497,6 +610,24 @@ impl AppConfig {
         }
         if let Some(v) = patch.hotkey_find_nearest {
             self.hotkey_find_nearest = v;
+        }
+        if let Some(v) = patch.hotkey_quick_peek {
+            self.hotkey_quick_peek = v;
+        }
+        if let Some(v) = patch.quick_peek_mode {
+            self.quick_peek_mode = normalize_quick_peek_mode(&v);
+        }
+        if let Some(v) = patch.locale {
+            self.locale = normalize_locale(&v);
+        }
+        if let Some(v) = patch.only_with_password {
+            self.only_with_password = v;
+        }
+        if let Some(v) = patch.quick_filter_collapsed {
+            self.quick_filter_collapsed = v;
+        }
+        if let Some(v) = patch.custom_filter_presets {
+            self.custom_filter_presets = normalize_custom_filter_presets(v);
         }
         if let Some(v) = patch.auto_sync_viewport {
             self.auto_sync_viewport = v;
@@ -612,6 +743,9 @@ impl AppConfig {
         }
         if let Some(done) = patch.minimap_calibration_completed {
             self.minimap_calibration_completed = done;
+        }
+        if let Some(dismissed) = patch.onboarding_calibration_dismissed {
+            self.onboarding_calibration_dismissed = dismissed;
         }
         if let Some(ids) = patch.seen_guide_ids {
             self.seen_guide_ids = normalize_seen_guide_ids(ids);
@@ -1014,6 +1148,12 @@ pub fn load_config(data_dir: &Path) -> AppConfig {
     if cfg.hotkey_find_nearest.trim().is_empty() {
         cfg.hotkey_find_nearest = default_hotkey_find_nearest();
     }
+    if cfg.hotkey_quick_peek.trim().is_empty() {
+        cfg.hotkey_quick_peek = default_hotkey_quick_peek();
+    }
+    cfg.quick_peek_mode = normalize_quick_peek_mode(&cfg.quick_peek_mode);
+    cfg.locale = normalize_locale(&cfg.locale);
+    cfg.custom_filter_presets = normalize_custom_filter_presets(cfg.custom_filter_presets);
     cfg.collapse_mode = normalize_collapse_mode(&cfg.collapse_mode);
     cfg.radar_zoom = normalize_radar_zoom(cfg.radar_zoom);
     cfg.radar_opacity = normalize_radar_opacity(cfg.radar_opacity);
@@ -1577,6 +1717,69 @@ mod tests {
         save_config(&tmp_dir, &cfg).unwrap();
         let reloaded = load_config(&tmp_dir);
         assert!(reloaded.minimap_calibration_completed);
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn v131_locale_quick_peek_and_custom_presets_sanitize_and_persist() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "sp_test_v131_config_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).unwrap();
+
+        let mut cfg = AppConfig::default();
+        assert_eq!(cfg.locale, "auto");
+        assert_eq!(cfg.hotkey_quick_peek, "Alt+Q");
+        assert_eq!(cfg.quick_peek_mode, "hold");
+        assert!(!cfg.only_with_password);
+        assert!(!cfg.quick_filter_collapsed);
+
+        let mut many_presets = Vec::new();
+        for i in 0..12 {
+            many_presets.push(CustomFilterPreset {
+                id: format!("p_{}", i),
+                name: format!("方案 {}", i),
+                hidden_item_ids: vec!["gather_whitesand".to_string(), "gather_whitesand".to_string()],
+                elevation_filter: if i == 0 { "elevated".to_string() } else { "bogus".to_string() },
+                only_with_password: i % 2 == 0,
+            });
+        }
+        many_presets.push(CustomFilterPreset {
+            id: "   ".to_string(),
+            name: "空ID".to_string(),
+            hidden_item_ids: vec![],
+            elevation_filter: "all".to_string(),
+            only_with_password: false,
+        });
+
+        cfg.apply_patch(ConfigPatch {
+            locale: Some("zh_tw".to_string()),
+            hotkey_quick_peek: Some("Alt+V".to_string()),
+            quick_peek_mode: Some("toggle".to_string()),
+            only_with_password: Some(true),
+            quick_filter_collapsed: Some(true),
+            custom_filter_presets: Some(many_presets),
+            ..Default::default()
+        });
+
+        assert_eq!(cfg.locale, "zh-TW");
+        assert_eq!(cfg.quick_peek_mode, "toggle");
+        assert_eq!(cfg.custom_filter_presets.len(), MAX_CUSTOM_FILTER_PRESETS);
+        assert_eq!(cfg.custom_filter_presets[0].elevation_filter, "elevated");
+        assert_eq!(cfg.custom_filter_presets[0].hidden_item_ids, vec!["gather_whitesand".to_string()]);
+        assert_eq!(cfg.custom_filter_presets[1].elevation_filter, "all");
+
+        save_config(&tmp_dir, &cfg).unwrap();
+        let reloaded = load_config(&tmp_dir);
+        assert_eq!(reloaded.locale, "zh-TW");
+        assert_eq!(reloaded.hotkey_quick_peek, "Alt+V");
+        assert_eq!(reloaded.quick_peek_mode, "toggle");
+        assert!(reloaded.only_with_password);
+        assert!(reloaded.quick_filter_collapsed);
+        assert_eq!(reloaded.custom_filter_presets.len(), MAX_CUSTOM_FILTER_PRESETS);
 
         let _ = fs::remove_dir_all(&tmp_dir);
     }

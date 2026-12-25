@@ -243,6 +243,20 @@ pub fn distance_tier_label(r_frac: f64, in_room: bool, deadzone: bool) -> &'stat
     }
 }
 
+pub fn distance_tier_key(r_frac: f64, in_room: bool, deadzone: bool) -> &'static str {
+    if in_room {
+        "in_room"
+    } else if deadzone || r_frac <= 0.06 {
+        "right_here"
+    } else if r_frac <= 0.16 {
+        "very_close"
+    } else if r_frac <= 0.30 {
+        "close"
+    } else {
+        "nearby"
+    }
+}
+
 pub fn format_hud_marker_name(marker: &MarkerRecord) -> String {
     let raw_name = marker.name.trim();
     let suffix = format!("-{}", marker.resolved_region.trim());
@@ -393,10 +407,26 @@ pub struct ProximityHudPinnedItem {
     pub stage_label: String,
     pub stage_subtext: Option<String>,
     pub rel_deg: f64,
+    #[serde(default)]
+    pub sector_idx: Option<u8>,
     pub dir_label: String,
+    #[serde(default)]
+    pub distance_meters: Option<u32>,
     pub distance_text: String,
     pub show_arrow: bool,
     pub passwords: Vec<String>,
+    #[serde(default)]
+    pub floor_label: Option<String>,
+    #[serde(default)]
+    pub entry_id: Option<String>,
+    #[serde(default)]
+    pub entry_scene_name: Option<String>,
+    #[serde(default)]
+    pub image: Option<String>,
+    #[serde(default)]
+    pub note_excerpt: Option<String>,
+    #[serde(default)]
+    pub warning_text: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -411,7 +441,11 @@ pub struct ProximityHudItem {
     pub elevation_short_label: String,
     pub elevation_detail_tag: String,
     pub rel_deg: f64,
+    #[serde(default)]
+    pub sector_idx: Option<u8>,
     pub dir_label: String,
+    #[serde(default)]
+    pub distance_tier_key: String,
     pub distance_tier: String,
     pub show_arrow: bool,
     pub deadzone: bool,
@@ -425,10 +459,165 @@ pub struct ProximityHudItem {
     pub is_deferred: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuickPeekPayload {
+    pub visible: bool,
+    /// `"pinned_sewer_entry"` | `"pinned_marker"` | `"nearby_marker"` | `"empty"`
+    pub source_kind: String,
+    pub marker_id: Option<String>,
+    pub item_id: Option<String>,
+    pub name: String,
+    pub region: String,
+    pub elevation_level: String,
+    pub stage: String,
+    pub floor_label: Option<String>,
+    pub distance_meters: Option<u32>,
+    pub distance_tier_key: Option<String>,
+    pub distance_text: String,
+    pub passwords: Vec<String>,
+    pub warning_text: Option<String>,
+    pub note_excerpt: Option<String>,
+    pub image: Option<String>,
+    pub entry_id: Option<String>,
+    pub entry_scene_name: Option<String>,
+    /// `"hold"` | `"toggle"`
+    pub mode: String,
+    pub hotkey_label: String,
+}
+
+impl Default for QuickPeekPayload {
+    fn default() -> Self {
+        Self {
+            visible: false,
+            source_kind: "empty".to_string(),
+            marker_id: None,
+            item_id: None,
+            name: String::new(),
+            region: String::new(),
+            elevation_level: "ground".to_string(),
+            stage: "direct".to_string(),
+            floor_label: None,
+            distance_meters: None,
+            distance_tier_key: None,
+            distance_text: String::new(),
+            passwords: Vec::new(),
+            warning_text: None,
+            note_excerpt: None,
+            image: None,
+            entry_id: None,
+            entry_scene_name: None,
+            mode: "hold".to_string(),
+            hotkey_label: "Alt+Q".to_string(),
+        }
+    }
+}
+
+/// Builds the instant guide-photo preview payload from the latest HUD snapshot:
+/// 1. Pinned target in `to_sewer_entry` stage -> nearest sewer entry photo.
+/// 2. Pinned target with its own guide screenshot -> pinned target photo.
+/// 3. First nearby HUD item that has a guide screenshot -> that nearby item photo.
+/// 4. Fallback to pinned target or first nearby item even without photo (passwords/notes card).
+/// 5. Empty hint when no tracked or nearby targets exist.
+pub fn build_quick_peek_payload(
+    snapshot: &ProximityHudPayload,
+    mode: &str,
+    hotkey_label: &str,
+    visible: bool,
+) -> QuickPeekPayload {
+    let clean_mode = if mode.eq_ignore_ascii_case("toggle") {
+        "toggle".to_string()
+    } else {
+        "hold".to_string()
+    };
+    let hk = hotkey_label.to_string();
+
+    let from_pinned = |p: &ProximityHudPinnedItem, source_kind: &str| QuickPeekPayload {
+        visible,
+        source_kind: source_kind.to_string(),
+        marker_id: Some(p.marker_id.clone()),
+        item_id: Some(p.item_id.clone()),
+        name: p.name.clone(),
+        region: p.region.clone(),
+        elevation_level: p.elevation_level.clone(),
+        stage: p.stage.clone(),
+        floor_label: p.floor_label.clone(),
+        distance_meters: p.distance_meters,
+        distance_tier_key: None,
+        distance_text: p.distance_text.clone(),
+        passwords: p.passwords.clone(),
+        warning_text: p.warning_text.clone(),
+        note_excerpt: p.note_excerpt.clone(),
+        image: p.image.clone(),
+        entry_id: p.entry_id.clone(),
+        entry_scene_name: p.entry_scene_name.clone(),
+        mode: clean_mode.clone(),
+        hotkey_label: hk.clone(),
+    };
+
+    let from_nearby = |it: &ProximityHudItem| QuickPeekPayload {
+        visible,
+        source_kind: "nearby_marker".to_string(),
+        marker_id: Some(it.id.clone()),
+        item_id: Some(it.item_id.clone()),
+        name: it.name.clone(),
+        region: it.region.clone(),
+        elevation_level: it.elevation_level.clone(),
+        stage: "direct".to_string(),
+        floor_label: None,
+        distance_meters: None,
+        distance_tier_key: Some(it.distance_tier_key.clone()),
+        distance_text: it.distance_tier.clone(),
+        passwords: it.passwords.clone(),
+        warning_text: it.warning_text.clone(),
+        note_excerpt: it.note_excerpt.clone(),
+        image: it.image.clone(),
+        entry_id: None,
+        entry_scene_name: None,
+        mode: clean_mode.clone(),
+        hotkey_label: hk.clone(),
+    };
+
+    if let Some(p) = &snapshot.pinned {
+        if p.stage == "to_sewer_entry" {
+            return from_pinned(p, "pinned_sewer_entry");
+        }
+        if p.image.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false) {
+            return from_pinned(p, "pinned_marker");
+        }
+    }
+
+    if let Some(it) = snapshot
+        .items
+        .iter()
+        .find(|x| x.image.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false))
+    {
+        return from_nearby(it);
+    }
+
+    if let Some(p) = &snapshot.pinned {
+        return from_pinned(p, "pinned_marker");
+    }
+
+    if let Some(it) = snapshot.items.first() {
+        return from_nearby(it);
+    }
+
+    QuickPeekPayload {
+        visible,
+        source_kind: "empty".to_string(),
+        mode: clean_mode,
+        hotkey_label: hk,
+        ..QuickPeekPayload::default()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProximityHudUndo {
     pub marker_id: String,
+    #[serde(default)]
+    pub item_id: String,
     pub name: String,
     pub elevation_level: String,
     pub elevation_short_label: String,
@@ -495,6 +684,7 @@ struct MarkerMotionState {
 #[derive(Debug, Clone)]
 struct QuickUndoEntry {
     marker_id: String,
+    item_id: String,
     name: String,
     elevation_level: String,
     elevation_short_label: String,
@@ -644,6 +834,7 @@ impl ProximityEngine {
         self.last_marked_elevation = Some((elevation_level.to_string(), now_ms));
         self.last_marked = Some(QuickUndoEntry {
             marker_id: marker.id.clone(),
+            item_id: marker.item_id.clone(),
             name: format_hud_marker_name(marker),
             elevation_level: elevation_level.to_string(),
             elevation_short_label: elevation_short_label.to_string(),
@@ -738,6 +929,7 @@ impl ProximityEngine {
             if now_ms < u.expires_at_ms {
                 Some(ProximityHudUndo {
                     marker_id: u.marker_id.clone(),
+                    item_id: u.item_id.clone(),
                     name: u.name.clone(),
                     elevation_level: u.elevation_level.clone(),
                     elevation_short_label: u.elevation_short_label.clone(),
@@ -826,6 +1018,7 @@ impl ProximityEngine {
                     let mut r_frac_pin = f64::INFINITY;
                     let mut show_arrow = false;
                     let mut rel_deg = 0.0;
+                    let mut pin_sector_idx: Option<u8> = None;
                     let mut dir_label = if pose.in_room {
                         "室内".to_string()
                     } else if nav.stage == "switch_floor" {
@@ -877,6 +1070,7 @@ impl ProximityEngine {
                                 );
                                 show_arrow = !deadzone;
                                 rel_deg = (smooth * 10.0).round() / 10.0;
+                                pin_sector_idx = if deadzone { None } else { Some(sec) };
                                 dir_label = if deadzone {
                                     "就在附近".to_string()
                                 } else {
@@ -891,6 +1085,17 @@ impl ProximityEngine {
                         nav.distance_meters,
                         if pose.in_room { "室内" } else { "查看大地图" },
                     );
+                    let pinned_marker = pack.marker_by_id(pid);
+                    let pinned_warning = pinned_marker.and_then(extract_warning_text);
+                    let pinned_note = pinned_marker.and_then(|m| {
+                        let user_note = progress.notes.get(&m.id).map(String::as_str);
+                        extract_note_excerpt(m, user_note, pinned_warning.as_deref())
+                    });
+                    let pinned_image = if nav.stage == "to_sewer_entry" {
+                        nav.entry_image.clone()
+                    } else {
+                        pinned_marker.and_then(|m| m.image.clone())
+                    };
                     pinned_marker_id_owned = Some(pid.clone());
                     pinned_payload = Some(ProximityHudPinnedItem {
                         marker_id: pid.clone(),
@@ -911,10 +1116,18 @@ impl ProximityEngine {
                         stage_label: nav.stage_label.clone(),
                         stage_subtext: nav.stage_subtext.clone(),
                         rel_deg,
+                        sector_idx: pin_sector_idx,
                         dir_label,
+                        distance_meters: nav.distance_meters,
                         distance_text: dist_text,
                         show_arrow,
                         passwords: nav.passwords.clone(),
+                        floor_label: nav.floor_label.clone(),
+                        entry_id: nav.entry_id.clone(),
+                        entry_scene_name: nav.entry_scene_name.clone(),
+                        image: pinned_image,
+                        note_excerpt: pinned_note,
+                        warning_text: pinned_warning,
                     });
                 }
             }
@@ -1013,6 +1226,9 @@ impl ProximityEngine {
             if is_hidden {
                 continue;
             }
+            if config.only_with_password && marker.passwords.is_empty() {
+                continue;
+            }
             let is_deferred = progress.deferred.contains_key(&marker.id);
             if is_deferred && deferred_mode == "hide" {
                 continue;
@@ -1087,6 +1303,7 @@ impl ProximityEngine {
                 sector_label(sector_idx).to_string()
             };
             let tier = distance_tier_label(r_frac, pose.in_room, deadzone).to_string();
+            let tier_key = distance_tier_key(r_frac, pose.in_room, deadzone).to_string();
 
             let is_demoted = self.demoted_ids.contains_key(&marker.id);
             let demoted_rank = if is_demoted { 1 } else { 0 };
@@ -1136,7 +1353,9 @@ impl ProximityEngine {
                     elevation_short_label: elev.short_label,
                     elevation_detail_tag: elev.detail_tag,
                     rel_deg: (smoothed_rel_deg * 10.0).round() / 10.0,
+                    sector_idx: if show_arrow { Some(sector_idx) } else { None },
                     dir_label,
+                    distance_tier_key: tier_key,
                     distance_tier: tier,
                     show_arrow,
                     deadzone,
@@ -1248,6 +1467,280 @@ impl ProximityEngine {
         }
         changed
     }
+
+    /// Evaluates a snapshot strictly on-demand for Quick Peek (`Alt+Q`) without mutating
+    /// always-on HUD state (`current_snapshot`/`last_emitted`/`last_displayed_ids`).
+    /// Reuses `self.cached_hud_meta`, ignores `config.hud_enabled`, and also resolves
+    /// pinned targets even when live pose tracking is not yet locked (`pose_opt == None`).
+    pub fn evaluate_quick_peek_on_demand(
+        &mut self,
+        pose_opt: Option<&HudPoseInput>,
+        pack: &PackData,
+        progress: &ProgressStore,
+        config: &AppConfig,
+        nav_opt: Option<&NavigationStatePayload>,
+        now_ms: u64,
+    ) -> ProximityHudPayload {
+        self.ensure_meta_cache(pack);
+
+        let mut pinned_payload: Option<ProximityHudPinnedItem> = None;
+        let mut pinned_id_owned: Option<String> = None;
+        if let Some(nav) = nav_opt.filter(|n| n.active) {
+            if let Some(ref pid) = nav.marker_id {
+                if !progress.collected_ids.contains(pid) {
+                    let in_room = pose_opt.map(|p| p.in_room).unwrap_or(false);
+                    let dist_text = format_distance_meters(
+                        nav.distance_meters,
+                        if in_room { "室内" } else { "查看大地图" },
+                    );
+                    let pinned_marker = pack.marker_by_id(pid);
+                    let pinned_warning = pinned_marker.and_then(extract_warning_text);
+                    let pinned_note = pinned_marker.and_then(|m| {
+                        let user_note = progress.notes.get(&m.id).map(String::as_str);
+                        extract_note_excerpt(m, user_note, pinned_warning.as_deref())
+                    });
+                    let pinned_image = if nav.stage == "to_sewer_entry" {
+                        nav.entry_image.clone()
+                    } else {
+                        pinned_marker.and_then(|m| m.image.clone())
+                    };
+                    pinned_id_owned = Some(pid.clone());
+                    pinned_payload = Some(ProximityHudPinnedItem {
+                        marker_id: pid.clone(),
+                        slot_index: None,
+                        in_proximity: false,
+                        item_id: nav.item_id.clone().unwrap_or_default(),
+                        name: nav.name.clone().unwrap_or_default(),
+                        region: nav.region.clone().unwrap_or_default(),
+                        elevation_level: nav
+                            .elevation_level
+                            .clone()
+                            .unwrap_or_else(|| "ground".to_string()),
+                        elevation_short_label: nav
+                            .elevation_short_label
+                            .clone()
+                            .unwrap_or_else(|| "平层".to_string()),
+                        stage: nav.stage.clone(),
+                        stage_label: nav.stage_label.clone(),
+                        stage_subtext: nav.stage_subtext.clone(),
+                        rel_deg: 0.0,
+                        sector_idx: None,
+                        dir_label: if in_room { "室内" } else { "跨层目标" }.to_string(),
+                        distance_meters: nav.distance_meters,
+                        distance_text: dist_text,
+                        show_arrow: false,
+                        passwords: nav.passwords.clone(),
+                        floor_label: nav.floor_label.clone(),
+                        entry_id: nav.entry_id.clone(),
+                        entry_scene_name: nav.entry_scene_name.clone(),
+                        image: pinned_image,
+                        note_excerpt: pinned_note,
+                        warning_text: pinned_warning,
+                    });
+                }
+            }
+        }
+
+        if pinned_payload.is_some() {
+            return ProximityHudPayload {
+                visible: true,
+                in_room: pose_opt.map(|p| p.in_room).unwrap_or(false),
+                region_label: String::new(),
+                hotkey_enabled: config.hud_hotkey_enabled,
+                hotkey_modifier: normalize_hud_hotkey_modifier(&config.hud_hotkey_modifier),
+                hotkey_conflict_slots: Vec::new(),
+                undo_hotkey_conflict: false,
+                pinned: pinned_payload,
+                items: Vec::new(),
+                undo: None,
+                updated_at_ms: now_ms,
+            };
+        }
+
+        let Some(pose) = pose_opt else {
+            return ProximityHudPayload::default();
+        };
+
+        let is_indoor_layer = pose.target_kind == "indoor";
+        let minimap_r = if is_indoor_layer {
+            INDOOR_MINIMAP_R_PX
+        } else {
+            SURFACE_MINIMAP_R_PX
+        };
+        let radius_frac = if config.hud_radius_frac > 0.01 && config.hud_radius_frac.is_finite() {
+            normalize_hud_radius_frac(config.hud_radius_frac) as f64
+        } else {
+            radius_frac_for_preset(&normalize_hud_radius_preset(&config.hud_radius_preset))
+        };
+        let max_dist_px = radius_frac * 1.08 * minimap_r;
+        let elev_filter = normalize_elevation_filter(&config.elevation_filter);
+        let deferred_mode = normalize_hud_deferred_mode(&config.hud_deferred_mode);
+        let hidden_set: Option<HashSet<&str>> = if config.hidden_item_ids.len() > 16 {
+            Some(config.hidden_item_ids.iter().map(String::as_str).collect())
+        } else {
+            None
+        };
+
+        let active_floor_h = if is_indoor_layer {
+            let Some(h) = pose
+                .scene_id
+                .as_deref()
+                .zip(pose.floor_id.as_deref())
+                .and_then(|(sid, fid)| pack.floor_height(sid, fid))
+            else {
+                return ProximityHudPayload::default();
+            };
+            h
+        } else {
+            2048.0
+        };
+
+        let layer_indices: Option<&[usize]> = if is_indoor_layer {
+            pose.scene_id
+                .as_deref()
+                .zip(pose.floor_id.as_deref())
+                .and_then(|(sid, fid)| pack.indoor_marker_indices(sid, fid))
+        } else {
+            pack.surface_marker_indices()
+        };
+        let iter_len = layer_indices.map(|s| s.len()).unwrap_or(pack.markers.len());
+
+        let mut best: Option<(u8, u8, f64, usize, ResolvedElevation, bool)> = None;
+        for pos_idx in 0..iter_len {
+            let m_idx = layer_indices.map(|s| s[pos_idx]).unwrap_or(pos_idx);
+            let marker = &pack.markers[m_idx];
+            let (m_lat, m_lng) = if is_indoor_layer {
+                let Some(ind) = &marker.indoor else {
+                    continue;
+                };
+                if layer_indices.is_none()
+                    && (Some(ind.s.as_str()) != pose.scene_id.as_deref()
+                        || Some(ind.f.as_str()) != pose.floor_id.as_deref())
+                {
+                    continue;
+                }
+                (active_floor_h - ind.y, ind.x)
+            } else {
+                if layer_indices.is_none() && marker.indoor.is_some() {
+                    continue;
+                }
+                (marker.pos[0], marker.pos[1])
+            };
+
+            let d_lat = m_lat - pose.lat;
+            if d_lat.abs() > max_dist_px {
+                continue;
+            }
+            let d_lng = m_lng - pose.lng;
+            if d_lng.abs() > max_dist_px {
+                continue;
+            }
+            let r_frac = d_lat.hypot(d_lng) / minimap_r;
+            if r_frac > radius_frac {
+                continue;
+            }
+            if progress.collected_ids.contains(&marker.id) {
+                continue;
+            }
+            if pinned_id_owned.as_deref() == Some(marker.id.as_str()) {
+                continue;
+            }
+            let is_hidden = match &hidden_set {
+                Some(set) => set.contains(marker.item_id.as_str()),
+                None => config.hidden_item_ids.iter().any(|id| id == &marker.item_id),
+            };
+            if is_hidden {
+                continue;
+            }
+            if config.only_with_password && marker.passwords.is_empty() {
+                continue;
+            }
+            let is_deferred = progress.deferred.contains_key(&marker.id);
+            if is_deferred && deferred_mode == "hide" {
+                continue;
+            }
+
+            let meta = &self.cached_hud_meta[m_idx];
+            let elev = if progress.elevation_overrides.contains_key(&marker.id) {
+                resolve_marker_elevation(marker, &progress.elevation_overrides)
+            } else {
+                meta.builtin_elevation.clone()
+            };
+            if !matches_elevation_filter(&elev.level, &elev_filter) {
+                continue;
+            }
+            let defer_rank: u8 = if is_deferred { 1 } else { 0 };
+            let room_rank: u8 = if pose.in_room && elev.level != "indoor" {
+                1
+            } else {
+                0
+            };
+            let better = match &best {
+                None => true,
+                Some((bd, br, bfrac, bidx, _, _)) => {
+                    (defer_rank, room_rank) < (*bd, *br)
+                        || ((defer_rank, room_rank) == (*bd, *br)
+                            && (r_frac < *bfrac
+                                || (r_frac == *bfrac && marker.id < pack.markers[*bidx].id)))
+                }
+            };
+            if better {
+                best = Some((defer_rank, room_rank, r_frac, m_idx, elev, is_deferred));
+            }
+        }
+
+        let mut items = Vec::new();
+        if let Some((_, _, r_frac, m_idx, elev, is_deferred)) = best {
+            let marker = &pack.markers[m_idx];
+            let meta = &self.cached_hud_meta[m_idx];
+            let deadzone = !pose.in_room && r_frac <= DEADZONE_ENTER_FRAC;
+            let user_note = progress.notes.get(&marker.id).map(String::as_str);
+            let note_excerpt =
+                extract_note_excerpt(marker, user_note, meta.warning_text.as_deref());
+            items.push(ProximityHudItem {
+                id: marker.id.clone(),
+                slot_index: 0,
+                item_id: marker.item_id.clone(),
+                name: meta.display_name.clone(),
+                region: marker.resolved_region.clone(),
+                elevation_level: elev.level,
+                elevation_short_label: elev.short_label,
+                elevation_detail_tag: elev.detail_tag,
+                rel_deg: 0.0,
+                sector_idx: None,
+                dir_label: if pose.in_room {
+                    "室内".to_string()
+                } else {
+                    "就在附近".to_string()
+                },
+                distance_tier_key: distance_tier_key(r_frac, pose.in_room, deadzone).to_string(),
+                distance_tier: distance_tier_label(r_frac, pose.in_room, deadzone).to_string(),
+                show_arrow: false,
+                deadzone,
+                in_room: pose.in_room,
+                passwords: marker.passwords.clone(),
+                warning_text: meta.warning_text.clone(),
+                note_excerpt,
+                image: marker.image.clone(),
+                is_demoted: false,
+                is_deferred,
+            });
+        }
+
+        ProximityHudPayload {
+            visible: !items.is_empty(),
+            in_room: pose.in_room,
+            region_label: String::new(),
+            hotkey_enabled: config.hud_hotkey_enabled,
+            hotkey_modifier: normalize_hud_hotkey_modifier(&config.hud_hotkey_modifier),
+            hotkey_conflict_slots: Vec::new(),
+            undo_hotkey_conflict: false,
+            pinned: None,
+            items,
+            undo: None,
+            updated_at_ms: now_ms,
+        }
+    }
 }
 
 fn payloads_differ(a: &ProximityHudPayload, b: &ProximityHudPayload) -> bool {
@@ -1287,6 +1780,12 @@ fn payloads_differ(a: &ProximityHudPayload, b: &ProximityHudPayload) -> bool {
                 || pa.distance_text != pb.distance_text
                 || pa.show_arrow != pb.show_arrow
                 || pa.passwords != pb.passwords
+                || pa.floor_label != pb.floor_label
+                || pa.entry_id != pb.entry_id
+                || pa.entry_scene_name != pb.entry_scene_name
+                || pa.image != pb.image
+                || pa.note_excerpt != pb.note_excerpt
+                || pa.warning_text != pb.warning_text
                 || (pa.show_arrow
                     && wrap_signed_180(pa.rel_deg - pb.rel_deg).abs() >= DIRECTION_EMIT_DELTA_DEG)
         }
@@ -1305,6 +1804,7 @@ fn payloads_differ(a: &ProximityHudPayload, b: &ProximityHudPayload) -> bool {
             || ia.elevation_short_label != ib.elevation_short_label
             || ia.elevation_detail_tag != ib.elevation_detail_tag
             || ia.dir_label != ib.dir_label
+            || ia.distance_tier_key != ib.distance_tier_key
             || ia.distance_tier != ib.distance_tier
             || ia.show_arrow != ib.show_arrow
             || ia.deadzone != ib.deadzone
@@ -1996,5 +2496,233 @@ mod tests {
         assert!(engine.apply_hotkey_conflicts(vec![0], false));
         assert!(!engine.apply_hotkey_conflicts(vec![0], false));
         assert!(engine.apply_hotkey_conflicts(Vec::new(), false));
+    }
+
+    #[test]
+    fn quick_peek_prioritizes_sewer_entry_then_pinned_then_nearby_with_photo() {
+        let nearby_no_img = ProximityHudItem {
+            id: "N1".into(),
+            slot_index: 0,
+            item_id: "chest_white".into(),
+            name: "白箱".into(),
+            region: "首冠区".into(),
+            elevation_level: "ground".into(),
+            elevation_short_label: "平层".into(),
+            elevation_detail_tag: "街面平层".into(),
+            rel_deg: 0.0,
+            sector_idx: Some(0),
+            dir_label: "正前".into(),
+            distance_tier_key: "very_close".into(),
+            distance_tier: "极近".into(),
+            show_arrow: true,
+            deadzone: false,
+            in_room: false,
+            passwords: vec![],
+            warning_text: None,
+            note_excerpt: Some("角落后面".into()),
+            image: None,
+            is_demoted: false,
+            is_deferred: false,
+        };
+        let nearby_with_img = ProximityHudItem {
+            id: "N2".into(),
+            slot_index: 1,
+            image: Some("./assets/screenshots/n2.webp".into()),
+            ..nearby_no_img.clone()
+        };
+
+        // 1. Pinned sewer entry stage wins even when nearby items have photos
+        let snap_sewer = ProximityHudPayload {
+            visible: true,
+            pinned: Some(ProximityHudPinnedItem {
+                marker_id: "S1".into(),
+                slot_index: None,
+                in_proximity: false,
+                item_id: "chest_safe".into(),
+                name: "地下保险箱".into(),
+                region: "中心环塔".into(),
+                elevation_level: "low".into(),
+                elevation_short_label: "低处".into(),
+                stage: "to_sewer_entry".into(),
+                stage_label: "先去下水道入口".into(),
+                stage_subtext: Some("进下水道后自动切 地下一层".into()),
+                rel_deg: 12.0,
+                sector_idx: Some(0),
+                dir_label: "正前".into(),
+                distance_meters: Some(45),
+                distance_text: "约 45m".into(),
+                show_arrow: true,
+                passwords: vec!["1234".into()],
+                floor_label: Some("地下一层".into()),
+                entry_id: Some("SE1201".into()),
+                entry_scene_name: Some("中心环塔·下水道".into()),
+                image: Some("./assets/screenshots/Central Toroid/SE1201.webp".into()),
+                note_excerpt: None,
+                warning_text: None,
+            }),
+            items: vec![nearby_no_img.clone(), nearby_with_img.clone()],
+            ..ProximityHudPayload::default()
+        };
+        let peek1 = build_quick_peek_payload(&snap_sewer, "hold", "Alt+Q", true);
+        assert_eq!(peek1.source_kind, "pinned_sewer_entry");
+        assert_eq!(peek1.entry_id.as_deref(), Some("SE1201"));
+        assert_eq!(
+            peek1.image.as_deref(),
+            Some("./assets/screenshots/Central Toroid/SE1201.webp")
+        );
+
+        // 2. No pinned target -> skips N1 (no photo) and picks N2 (first nearby with photo)
+        let snap_nearby = ProximityHudPayload {
+            visible: true,
+            items: vec![nearby_no_img.clone(), nearby_with_img.clone()],
+            ..ProximityHudPayload::default()
+        };
+        let peek2 = build_quick_peek_payload(&snap_nearby, "toggle", "Alt+Q", true);
+        assert_eq!(peek2.source_kind, "nearby_marker");
+        assert_eq!(peek2.marker_id.as_deref(), Some("N2"));
+        assert_eq!(peek2.mode, "toggle");
+
+        // 3. Only photo-less nearby item -> falls back cleanly to text/note card
+        let snap_text = ProximityHudPayload {
+            visible: true,
+            items: vec![nearby_no_img],
+            ..ProximityHudPayload::default()
+        };
+        let peek3 = build_quick_peek_payload(&snap_text, "hold", "Alt+Q", true);
+        assert_eq!(peek3.source_kind, "nearby_marker");
+        assert_eq!(peek3.marker_id.as_deref(), Some("N1"));
+        assert!(peek3.image.is_none());
+
+        // 4. Empty HUD -> empty source_kind
+        let peek_empty = build_quick_peek_payload(&ProximityHudPayload::default(), "hold", "Alt+Q", true);
+        assert_eq!(peek_empty.source_kind, "empty");
+    }
+
+    #[test]
+    fn quick_peek_on_demand_works_with_hud_disabled_no_pose_and_password_filter() {
+        use crate::navigation::NavigationEngine;
+
+        let mut m_plain = make_surface_marker(
+            "PLAIN_1",
+            "chest_gold",
+            "普通宝箱-首冠区",
+            2005.0,
+            3000.0,
+            Some("就在路边"),
+            None,
+            vec![],
+        );
+        m_plain.image = Some("./assets/screenshots/plain.webp".into());
+
+        let mut m_safe = make_surface_marker(
+            "SAFE_1",
+            "chest_safe",
+            "保险箱-首冠区",
+            2012.0,
+            3000.0,
+            Some("墙壁提示密码 4321"),
+            None,
+            vec!["4321"],
+        );
+        m_safe.image = Some("./assets/screenshots/safe.webp".into());
+
+        let pack = make_test_pack(vec![m_plain.clone(), m_safe.clone()]);
+        let progress = ProgressStore::default();
+        let mut cfg = AppConfig::default();
+        cfg.only_with_password = true;
+
+        let pose = HudPoseInput {
+            target_kind: "surface".into(),
+            scene_id: None,
+            floor_id: None,
+            lat: 2000.0,
+            lng: 3000.0,
+            heading_deg: 0.0,
+            in_room: false,
+        };
+
+        let mut engine = ProximityEngine::new();
+        // 1. Regular HUD evaluation honors only_with_password
+        let (hud_pwd, _) = engine.evaluate_with_navigation(
+            Some(&pose),
+            &pack,
+            &progress,
+            &cfg,
+            None,
+            true,
+            10_000,
+        );
+        assert_eq!(hud_pwd.items.len(), 1);
+        assert_eq!(hud_pwd.items[0].id, "SAFE_1");
+
+        // 2. HUD disabled -> regular evaluate returns hidden/empty, but evaluate_quick_peek_on_demand still finds SAFE_1
+        cfg.hud_enabled = false;
+        let (hud_off, _) = engine.evaluate_with_navigation(
+            Some(&pose),
+            &pack,
+            &progress,
+            &cfg,
+            None,
+            true,
+            10_100,
+        );
+        assert!(!hud_off.visible);
+        assert!(hud_off.items.is_empty());
+
+        let peek_snap = engine.evaluate_quick_peek_on_demand(
+            Some(&pose),
+            &pack,
+            &progress,
+            &cfg,
+            None,
+            10_200,
+        );
+        assert_eq!(peek_snap.items.len(), 1);
+        assert_eq!(peek_snap.items[0].id, "SAFE_1");
+        let peek_payload = build_quick_peek_payload(&peek_snap, "hold", "Alt+Q", true);
+        assert_eq!(peek_payload.source_kind, "nearby_marker");
+        assert_eq!(peek_payload.marker_id.as_deref(), Some("SAFE_1"));
+
+        // 3. No live pose at all (pose == None) + pinned target -> evaluate_quick_peek_on_demand STILL resolves pinned target!
+        let mut nav = NavigationEngine::new();
+        nav.pin_marker("PLAIN_1".into(), false);
+        let nav_state = nav.resolve(None, &pack, &progress);
+        let peek_no_pose = engine.evaluate_quick_peek_on_demand(
+            None,
+            &pack,
+            &progress,
+            &cfg,
+            Some(&nav_state),
+            10_300,
+        );
+        assert!(peek_no_pose.pinned.is_some());
+        let peek_pinned_payload = build_quick_peek_payload(&peek_no_pose, "hold", "Alt+Q", true);
+        assert_eq!(peek_pinned_payload.source_kind, "pinned_marker");
+        assert_eq!(peek_pinned_payload.marker_id.as_deref(), Some("PLAIN_1"));
+        assert_eq!(
+            peek_pinned_payload.image.as_deref(),
+            Some("./assets/screenshots/plain.webp")
+        );
+
+        // 4. Quick-mark undo carries item_id for localized frontend labels
+        cfg.hud_enabled = true;
+        engine.record_quick_mark(&m_safe, "indoor", "室内", 10_400);
+        let (hud_undo, _) = engine.evaluate(Some(&pose), &pack, &progress, &cfg, true, 10_500);
+        let undo = hud_undo.undo.as_ref().expect("undo entry should exist");
+        assert_eq!(undo.marker_id, "SAFE_1");
+        assert_eq!(undo.item_id, "chest_safe");
+
+        // 5. payloads_differ detects pinned note/warning/floor changes and item distance_tier_key changes
+        let mut a = peek_no_pose.clone();
+        let mut b = peek_no_pose;
+        assert!(!payloads_differ(&a, &b));
+        b.pinned.as_mut().unwrap().note_excerpt = Some("补充攻略".into());
+        assert!(payloads_differ(&a, &b));
+        a.pinned.as_mut().unwrap().note_excerpt = Some("补充攻略".into());
+        b.pinned.as_mut().unwrap().warning_text = Some("夜间限定".into());
+        assert!(payloads_differ(&a, &b));
+        a.pinned.as_mut().unwrap().warning_text = Some("夜间限定".into());
+        b.pinned.as_mut().unwrap().floor_label = Some("B2".into());
+        assert!(payloads_differ(&a, &b));
     }
 }

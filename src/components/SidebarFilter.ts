@@ -1,3 +1,12 @@
+import {
+  getResolvedLocale,
+  localizeCategory,
+  localizeDeferredReason,
+  localizeDistrict,
+  localizeItem,
+  localizeMarkerName,
+  t,
+} from '../i18n';
 import { iconHtml } from '../icons';
 import {
   CATEGORY_DISPLAY_ORDER,
@@ -6,14 +15,25 @@ import {
   getVisualSpec,
   renderNativeMedallionHtml,
 } from '../markerVisuals';
-import type { GameCategoryId, MarkerRecord, PackData } from '../types';
+import type {
+  CustomFilterPreset,
+  ElevationFilter,
+  GameCategoryId,
+  MarkerRecord,
+  PackData,
+} from '../types';
 
 export type FilterPreset = 'recommended' | 'all' | 'chests_puzzles' | 'deferred';
+
+export const MAX_CUSTOM_FILTER_PRESETS = 8;
 
 export interface SidebarFilterCallbacks {
   onToggleItem: (itemId: string) => void;
   onToggleGroup: (itemIds: string[], showAll: boolean) => void;
   onApplyPreset: (preset: FilterPreset) => void;
+  onSaveCustomPreset: (name: string) => void;
+  onApplyCustomPreset: (presetId: string) => void;
+  onDeleteCustomPreset: (presetId: string) => void;
   onJumpDistrict: (districtName: string) => void;
   onBatchMarkDistrict: (districtName: string, ids: string[]) => void;
   onSelectDeferredMarker: (marker: MarkerRecord) => void;
@@ -25,6 +45,7 @@ export class SidebarFilter {
   private callbacks: SidebarFilterCallbacks;
   private activeTab: 'legend' | 'districts' = 'legend';
   private pendingDistrictConfirm: string | null = null;
+  private addingPreset = false;
   // Accordion state: only 'chest' expanded by default to keep initial density clean
   private expandedCategories = new Set<string>(['chest']);
 
@@ -38,9 +59,47 @@ export class SidebarFilter {
     hiddenItemIds: Set<string>;
     deferredMap: Record<string, string>;
     onlyDeferred: boolean;
+    elevationFilter: ElevationFilter;
+    onlyWithPassword: boolean;
+    customPresets: CustomFilterPreset[];
   } | null = null;
   private lastDistrictUncollected = new Map<string, string[]>();
   private lastDeferredLookup = new Map<string, MarkerRecord>();
+  private legendDomCache: {
+    pack: PackData;
+    locale: string;
+    customPresetsKey: string;
+    hasDeferredPill: boolean;
+    summaryPctEl: HTMLElement;
+    summaryFillEl: HTMLElement;
+    summaryExploreEl: HTMLElement;
+    summaryGatherEl: HTMLElement;
+    presetBtns: Map<string, HTMLButtonElement>;
+    deferredCountPillEl: HTMLElement | null;
+    customPresetChips: Map<string, HTMLElement>;
+    groups: Map<
+      string,
+      {
+        blockEl: HTMLElement;
+        subEl: HTMLElement;
+        countEl: HTMLElement;
+        eyeBtn: HTMLButtonElement;
+        lastAllHidden: boolean;
+        ids: string[];
+        catId: string;
+        catName: string;
+      }
+    >;
+    items: Map<
+      string,
+      {
+        btnEl: HTMLButtonElement;
+        numEl: HTMLElement;
+        itemName: string;
+        total: number;
+      }
+    >;
+  } | null = null;
   private cachedPackMeta: {
     pack: PackData;
     orderedCats: PackData['categories'];
@@ -61,11 +120,11 @@ export class SidebarFilter {
       <div class="sidebar-tabs" id="sidebarTabsHost">
         <button type="button" class="sidebar-tab active" data-tab="legend">
           ${iconHtml('layers', 15)}
-          <span>收集清单</span>
+          <span id="sidebarTabLegendLabel">${escapeHtml(t('sidebar.tabLegend'))}</span>
         </button>
         <button type="button" class="sidebar-tab" data-tab="districts">
           ${iconHtml('mapPin', 15)}
-          <span>地区进度</span>
+          <span id="sidebarTabDistrictsLabel">${escapeHtml(t('sidebar.tabDistricts'))}</span>
         </button>
         <span class="sidebar-tab-indicator" id="sidebarTabIndicator" aria-hidden="true"></span>
       </div>
@@ -152,6 +211,42 @@ export class SidebarFilter {
         return;
       }
 
+      if (target.closest('#btnStartSavePreset')) {
+        this.addingPreset = true;
+        if (this.lastOpts) {
+          this.render(this.lastOpts);
+          const inp = this.scrollEl.querySelector<HTMLInputElement>('#inpNewPresetName');
+          inp?.focus();
+        }
+        return;
+      }
+
+      if (target.closest('#btnCancelSavePreset')) {
+        this.addingPreset = false;
+        if (this.lastOpts) this.render(this.lastOpts);
+        return;
+      }
+
+      if (target.closest('#btnConfirmSavePreset')) {
+        this.commitNewPresetInput();
+        return;
+      }
+
+      const delPresetBtn = target.closest<HTMLButtonElement>('[data-delete-custom-preset]');
+      if (delPresetBtn) {
+        e.stopPropagation();
+        const pid = delPresetBtn.dataset.deleteCustomPreset;
+        if (pid) this.callbacks.onDeleteCustomPreset(pid);
+        return;
+      }
+
+      const applyCustomBtn = target.closest<HTMLButtonElement>('[data-apply-custom-preset]');
+      if (applyCustomBtn) {
+        const pid = applyCustomBtn.dataset.applyCustomPreset;
+        if (pid) this.callbacks.onApplyCustomPreset(pid);
+        return;
+      }
+
       const clearDefBtn = target.closest<HTMLButtonElement>('[data-clear-deferred]');
       if (clearDefBtn) {
         e.stopPropagation();
@@ -191,6 +286,30 @@ export class SidebarFilter {
         }
       }
     });
+
+    this.scrollEl.addEventListener('keydown', (e) => {
+      const target = e.target as HTMLElement | null;
+      if (!target || target.id !== 'inpNewPresetName') return;
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        this.commitNewPresetInput();
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        this.addingPreset = false;
+        if (this.lastOpts) this.render(this.lastOpts);
+      }
+    });
+  }
+
+  private commitNewPresetInput(): void {
+    const inp = this.scrollEl.querySelector<HTMLInputElement>('#inpNewPresetName');
+    const name = (inp?.value ?? '').trim();
+    if (!name) {
+      inp?.focus();
+      return;
+    }
+    this.addingPreset = false;
+    this.callbacks.onSaveCustomPreset(name);
   }
 
   public render(
@@ -200,11 +319,28 @@ export class SidebarFilter {
       hiddenItemIds: Set<string>;
       deferredMap: Record<string, string>;
       onlyDeferred: boolean;
+      elevationFilter: ElevationFilter;
+      onlyWithPassword: boolean;
+      customPresets: CustomFilterPreset[];
     },
     animateTabReveal = false,
   ): void {
     this.lastOpts = opts;
-    const { pack, collectedIds, hiddenItemIds, deferredMap, onlyDeferred } = opts;
+    const {
+      pack,
+      collectedIds,
+      hiddenItemIds,
+      deferredMap,
+      onlyDeferred,
+      elevationFilter,
+      onlyWithPassword,
+      customPresets,
+    } = opts;
+
+    const legendLbl = this.tabsEl.querySelector('#sidebarTabLegendLabel');
+    if (legendLbl) legendLbl.textContent = t('sidebar.tabLegend');
+    const distLbl = this.tabsEl.querySelector('#sidebarTabDistrictsLabel');
+    if (distLbl) distLbl.textContent = t('sidebar.tabDistricts');
 
     // Preserve scroll position synchronously across all updates (Bug #8)
     const savedScrollTop = this.scrollEl.scrollTop;
@@ -221,10 +357,11 @@ export class SidebarFilter {
     });
 
     if (!pack) {
+      this.legendDomCache = null;
       this.scrollEl.innerHTML = `
         <div class="summary-card">
-          <div class="modal-section-title">暂未加载地图数据</div>
-          <div class="modal-desc">点击「下载地图数据」即可直连就绪。</div>
+          <div class="modal-section-title">${escapeHtml(t('sidebar.noPackTitle'))}</div>
+          <div class="modal-desc">${escapeHtml(t('sidebar.noPackDesc'))}</div>
         </div>
       `;
       return;
@@ -284,7 +421,53 @@ export class SidebarFilter {
 
     const activePreset = onlyDeferred
       ? 'deferred'
-      : detectActivePresetCached(meta.allItemIds, meta.recHidden, meta.cpHidden, hiddenItemIds);
+      : elevationFilter === 'all' && !onlyWithPassword
+        ? detectActivePresetCached(meta.allItemIds, meta.recHidden, meta.cpHidden, hiddenItemIds)
+        : null;
+
+    const activeCustomPresetId = onlyDeferred
+      ? null
+      : detectActiveCustomPresetId(
+          meta.allItemIds,
+          hiddenItemIds,
+          elevationFilter,
+          onlyWithPassword,
+          customPresets,
+        );
+
+    this.lastDistrictUncollected.clear();
+    for (const [dName, dStat] of districtStats) {
+      this.lastDistrictUncollected.set(dName, dStat.uncollectedIds);
+    }
+
+    const loc = getResolvedLocale();
+    const customPresetsKey = customPresets.map((p) => `${p.id}\u0000${p.name}`).join('\u0001');
+    const hasDeferredPill = deferredList.length > 0;
+    if (
+      this.activeTab === 'legend' &&
+      !animateTabReveal &&
+      !onlyDeferred &&
+      !this.addingPreset &&
+      this.tryPatchLegendInPlace({
+        pack,
+        locale: loc,
+        customPresetsKey,
+        hasDeferredPill,
+        itemTotal,
+        itemCollected,
+        hiddenItemIds,
+        activePreset,
+        activeCustomPresetId,
+        overallPct,
+        regionDone: regionProgressDone,
+        regionTotal: regionProgressTotal,
+        gatherDone,
+        gatherTotal,
+        deferredCount: deferredList.length,
+      })
+    ) {
+      return;
+    }
 
     const contentHtml =
       this.activeTab === 'legend'
@@ -294,6 +477,8 @@ export class SidebarFilter {
             itemCollected,
             hiddenItemIds,
             activePreset,
+            activeCustomPresetId,
+            customPresets,
             overallPct,
             regionProgressDone,
             regionProgressTotal,
@@ -304,15 +489,236 @@ export class SidebarFilter {
           )
         : this.renderDistrictsTab(districtStats, overallPct, regionProgressDone, regionProgressTotal);
 
-    this.lastDistrictUncollected.clear();
-    for (const [dName, dStat] of districtStats) {
-      this.lastDistrictUncollected.set(dName, dStat.uncollectedIds);
-    }
-
     this.scrollEl.innerHTML = `<div class="sidebar-pane ${animateTabReveal ? 'is-entering' : ''}">${contentHtml}</div>`;
+
+    if (this.activeTab === 'legend' && !onlyDeferred && !this.addingPreset) {
+      this.captureLegendDomCache(pack, loc, customPresetsKey, hasDeferredPill, meta.orderedCats, itemTotal);
+    } else {
+      this.legendDomCache = null;
+    }
 
     // Restore scrollTop synchronously after DOM rebuild so scrolling never resets
     this.scrollEl.scrollTop = savedScrollTop;
+  }
+
+  private captureLegendDomCache(
+    pack: PackData,
+    locale: string,
+    customPresetsKey: string,
+    hasDeferredPill: boolean,
+    orderedCats: PackData['categories'],
+    itemTotal: Map<string, number>,
+  ): void {
+    const summaryPctEl = this.scrollEl.querySelector<HTMLElement>('.summary-pct');
+    const summaryFillEl = this.scrollEl.querySelector<HTMLElement>('.summary-card .progress-fill');
+    const summaryMetaSpans = this.scrollEl.querySelectorAll<HTMLElement>('.summary-meta > span');
+    if (!summaryPctEl || !summaryFillEl || summaryMetaSpans.length < 2) {
+      this.legendDomCache = null;
+      return;
+    }
+    const presetBtns = new Map<string, HTMLButtonElement>();
+    this.scrollEl.querySelectorAll<HTMLButtonElement>('.preset-btn[data-preset]').forEach((btn) => {
+      const key = btn.dataset.preset;
+      if (key) presetBtns.set(key, btn);
+    });
+    const customPresetChips = new Map<string, HTMLElement>();
+    this.scrollEl.querySelectorAll<HTMLButtonElement>('[data-apply-custom-preset]').forEach((btn) => {
+      const pid = btn.dataset.applyCustomPreset;
+      const chip = btn.closest<HTMLElement>('.custom-preset-chip');
+      if (pid && chip) customPresetChips.set(pid, chip);
+    });
+    const groups = new Map<
+      string,
+      {
+        blockEl: HTMLElement;
+        subEl: HTMLElement;
+        countEl: HTMLElement;
+        eyeBtn: HTMLButtonElement;
+        lastAllHidden: boolean;
+        ids: string[];
+        catId: string;
+        catName: string;
+      }
+    >();
+    const items = new Map<
+      string,
+      {
+        btnEl: HTMLButtonElement;
+        numEl: HTMLElement;
+        itemName: string;
+        total: number;
+      }
+    >();
+
+    for (const cat of orderedCats) {
+      const activeItems = cat.items.filter((it) => (itemTotal.get(it.id) ?? 0) > 0);
+      if (activeItems.length === 0) continue;
+      const blockEl = this.scrollEl.querySelector<HTMLElement>(
+        `.group-block[data-group-id="${cat.id}"]`,
+      );
+      if (!blockEl) continue;
+      const subEl = blockEl.querySelector<HTMLElement>('.group-sub');
+      const countEl = blockEl.querySelector<HTMLElement>('.group-count');
+      const eyeBtn = blockEl.querySelector<HTMLButtonElement>('[data-group-eye]');
+      if (!subEl || !countEl || !eyeBtn) continue;
+      groups.set(cat.id, {
+        blockEl,
+        subEl,
+        countEl,
+        eyeBtn,
+        lastAllHidden: eyeBtn.dataset.showAll === '1',
+        ids: activeItems.map((it) => it.id),
+        catId: cat.id,
+        catName: localizeCategory(cat.id, cat.name, locale as ReturnType<typeof getResolvedLocale>),
+      });
+      for (const it of activeItems) {
+        const btnEl = blockEl.querySelector<HTMLButtonElement>(
+          `button[data-item-toggle="${it.id}"]`,
+        );
+        const numEl = btnEl?.querySelector<HTMLElement>('.item-chip-num');
+        if (!btnEl || !numEl) continue;
+        items.set(it.id, {
+          btnEl,
+          numEl,
+          itemName: localizeItem(it.id, it.name, locale as ReturnType<typeof getResolvedLocale>),
+          total: itemTotal.get(it.id) ?? 0,
+        });
+      }
+    }
+
+    this.legendDomCache = {
+      pack,
+      locale,
+      customPresetsKey,
+      hasDeferredPill,
+      summaryPctEl,
+      summaryFillEl,
+      summaryExploreEl: summaryMetaSpans[0],
+      summaryGatherEl: summaryMetaSpans[1],
+      presetBtns,
+      deferredCountPillEl: this.scrollEl.querySelector<HTMLElement>('.preset-count-pill'),
+      customPresetChips,
+      groups,
+      items,
+    };
+  }
+
+  private tryPatchLegendInPlace(opts: {
+    pack: PackData;
+    locale: string;
+    customPresetsKey: string;
+    hasDeferredPill: boolean;
+    itemTotal: Map<string, number>;
+    itemCollected: Map<string, number>;
+    hiddenItemIds: Set<string>;
+    activePreset: FilterPreset | null;
+    activeCustomPresetId: string | null;
+    overallPct: number;
+    regionDone: number;
+    regionTotal: number;
+    gatherDone: number;
+    gatherTotal: number;
+    deferredCount: number;
+  }): boolean {
+    const cache = this.legendDomCache;
+    if (
+      !cache ||
+      cache.pack !== opts.pack ||
+      cache.locale !== opts.locale ||
+      cache.customPresetsKey !== opts.customPresetsKey ||
+      cache.hasDeferredPill !== opts.hasDeferredPill ||
+      !cache.summaryPctEl.isConnected
+    ) {
+      return false;
+    }
+
+    const setText = (el: HTMLElement, next: string) => {
+      if (el.textContent !== next) el.textContent = next;
+    };
+
+    setText(cache.summaryPctEl, `${opts.overallPct.toFixed(1)}%`);
+    const nextWidth = `${opts.overallPct}%`;
+    if (cache.summaryFillEl.style.width !== nextWidth) {
+      cache.summaryFillEl.style.width = nextWidth;
+    }
+    setText(
+      cache.summaryExploreEl,
+      t('sidebar.exploreDone', {
+        done: opts.regionDone,
+        total: opts.regionTotal,
+      }),
+    );
+    setText(
+      cache.summaryGatherEl,
+      t('sidebar.gatherDone', {
+        done: opts.gatherDone,
+        total: opts.gatherTotal,
+      }),
+    );
+
+    for (const [presetKey, btn] of cache.presetBtns) {
+      btn.classList.toggle('active', opts.activePreset === presetKey);
+    }
+    if (cache.deferredCountPillEl) {
+      setText(cache.deferredCountPillEl, String(opts.deferredCount));
+    }
+    for (const [pid, chip] of cache.customPresetChips) {
+      chip.classList.toggle('active', opts.activeCustomPresetId === pid);
+    }
+
+    for (const g of cache.groups.values()) {
+      let gTotal = 0;
+      let gDone = 0;
+      let visibleCount = 0;
+      for (let i = 0; i < g.ids.length; i++) {
+        const id = g.ids[i];
+        gTotal += opts.itemTotal.get(id) ?? 0;
+        gDone += opts.itemCollected.get(id) ?? 0;
+        if (!opts.hiddenItemIds.has(id)) visibleCount += 1;
+      }
+      const allHidden = visibleCount === 0;
+      g.blockEl.classList.toggle('is-muted', allHidden);
+      setText(g.countEl, `${gDone}/${gTotal}`);
+      setText(
+        g.subEl,
+        g.catId === 'gather'
+          ? t('sidebar.catGatherSub')
+          : visibleCount === g.ids.length
+            ? t('sidebar.catShowAll', { count: g.ids.length })
+            : visibleCount === 0
+              ? t('sidebar.catHidden', { count: g.ids.length })
+              : t('sidebar.catPartial', { count: g.ids.length, visible: visibleCount }),
+      );
+      if (g.lastAllHidden !== allHidden) {
+        g.lastAllHidden = allHidden;
+        g.eyeBtn.classList.toggle('off', allHidden);
+        g.eyeBtn.dataset.showAll = allHidden ? '1' : '0';
+        g.eyeBtn.title = allHidden
+          ? t('sidebar.groupShowAllTip', { name: g.catName })
+          : t('sidebar.groupHideAllTip', { name: g.catName });
+        g.eyeBtn.innerHTML = iconHtml(allHidden ? 'eyeOff' : 'eye', 16);
+      }
+    }
+
+    for (const [id, itemRef] of cache.items) {
+      const done = opts.itemCollected.get(id) ?? 0;
+      const tot = itemRef.total;
+      const isHidden = opts.hiddenItemIds.has(id);
+      const isComplete = tot > 0 && done >= tot;
+      itemRef.btnEl.classList.toggle('hidden-item', isHidden);
+      itemRef.btnEl.classList.toggle('is-complete', isComplete);
+      const nextNum = `${done} / ${tot}`;
+      if (itemRef.numEl.textContent !== nextNum) {
+        itemRef.numEl.textContent = nextNum;
+        itemRef.btnEl.title = t('sidebar.itemCollectedTip', {
+          name: itemRef.itemName,
+          done,
+          total: tot,
+        });
+      }
+    }
+
+    return true;
   }
 
   private getOrBuildPackMeta(pack: PackData) {
@@ -369,6 +775,8 @@ export class SidebarFilter {
     itemCollected: Map<string, number>,
     hiddenItemIds: Set<string>,
     activePreset: FilterPreset | null,
+    activeCustomPresetId: string | null,
+    customPresets: CustomFilterPreset[],
     overallPct: number,
     regionDone: number,
     regionTotal: number,
@@ -377,6 +785,7 @@ export class SidebarFilter {
     deferredList: Array<{ marker: MarkerRecord; reason: string }>,
     onlyDeferred: boolean,
   ): string {
+    const loc = getResolvedLocale();
     const groupsHtml = orderedCats
       .map((cat) => {
         const activeItems = cat.items.filter((it) => (itemTotal.get(it.id) ?? 0) > 0);
@@ -395,10 +804,15 @@ export class SidebarFilter {
         const allHidden = visibleCount === 0;
         const isExpanded = this.expandedCategories.has(cat.id);
         const catIconName = CATEGORY_ICON_NAMES[cat.id as GameCategoryId] ?? 'layers';
+        const catName = localizeCategory(cat.id, cat.name, loc);
         const catSubText =
           cat.id === 'gather'
-            ? '可刷新 · 默认收起'
-            : `${activeItems.length} 类 · ${visibleCount === ids.length ? '全显' : visibleCount === 0 ? '隐藏' : `显 ${visibleCount} 类`}`;
+            ? t('sidebar.catGatherSub')
+            : visibleCount === ids.length
+              ? t('sidebar.catShowAll', { count: activeItems.length })
+              : visibleCount === 0
+                ? t('sidebar.catHidden', { count: activeItems.length })
+                : t('sidebar.catPartial', { count: activeItems.length, visible: visibleCount });
 
         const chipsHtml = activeItems
           .map((it) => {
@@ -406,11 +820,12 @@ export class SidebarFilter {
             const done = itemCollected.get(it.id) ?? 0;
             const isHidden = hiddenItemIds.has(it.id);
             const isComplete = tot > 0 && done >= tot;
+            const itemName = localizeItem(it.id, it.name, loc);
             return `
-              <button type="button" class="item-chip ${isHidden ? 'hidden-item' : ''} ${isComplete ? 'is-complete' : ''}" data-item-toggle="${escapeHtml(it.id)}" title="${escapeHtml(it.name)} · 已收集 ${done}/${tot}">
+              <button type="button" class="item-chip ${isHidden ? 'hidden-item' : ''} ${isComplete ? 'is-complete' : ''}" data-item-toggle="${escapeHtml(it.id)}" title="${escapeHtml(t('sidebar.itemCollectedTip', { name: itemName, done, total: tot }))}">
                 ${renderNativeMedallionHtml(it.id, 30, false)}
                 <span class="item-chip-body">
-                  <span class="item-chip-name">${escapeHtml(it.name)}</span>
+                  <span class="item-chip-name">${escapeHtml(itemName)}</span>
                   <span class="item-chip-num">${done} / ${tot}</span>
                 </span>
               </button>
@@ -424,11 +839,11 @@ export class SidebarFilter {
               <span class="group-chevron">${iconHtml('chevronRight', 15)}</span>
               <span class="cat-icon-badge is-${escapeHtml(cat.id)}" aria-hidden="true">${iconHtml(catIconName, 15)}</span>
               <div class="group-title">
-                <div class="group-name">${escapeHtml(cat.name)}</div>
+                <div class="group-name">${escapeHtml(catName)}</div>
                 <div class="group-sub">${escapeHtml(catSubText)}</div>
               </div>
               <span class="group-count">${gDone}/${gTotal}</span>
-              <button type="button" class="group-eye ${allHidden ? 'off' : ''}" data-group-eye="1" data-group-ids="${escapeHtml(ids.join(','))}" data-show-all="${allHidden ? '1' : '0'}" title="${allHidden ? `显示全部${cat.name}` : `隐藏全部${cat.name}`}">
+              <button type="button" class="group-eye ${allHidden ? 'off' : ''}" data-group-eye="1" data-group-ids="${escapeHtml(ids.join(','))}" data-show-all="${allHidden ? '1' : '0'}" title="${escapeHtml(allHidden ? t('sidebar.groupShowAllTip', { name: catName }) : t('sidebar.groupHideAllTip', { name: catName }))}">
                 ${iconHtml(allHidden ? 'eyeOff' : 'eye', 16)}
               </button>
             </div>
@@ -442,23 +857,71 @@ export class SidebarFilter {
       })
       .join('');
 
+    const customPresetChipsHtml = customPresets
+      .map((p) => {
+        const isAct = activeCustomPresetId === p.id;
+        return `
+          <div class="custom-preset-chip ${isAct ? 'active' : ''}">
+            <button type="button" class="custom-preset-apply" data-apply-custom-preset="${escapeHtml(p.id)}" title="${escapeHtml(p.name)}">
+              <span>${escapeHtml(p.name)}</span>
+            </button>
+            <button type="button" class="custom-preset-del" data-delete-custom-preset="${escapeHtml(p.id)}" title="${escapeHtml(t('sidebar.presetDeleteTip', { name: p.name }))}">
+              ${iconHtml('x', 11)}
+            </button>
+          </div>
+        `;
+      })
+      .join('');
+
+    const canAddMore = customPresets.length < MAX_CUSTOM_FILTER_PRESETS;
+    const addPresetRowHtml = this.addingPreset
+      ? `
+        <div class="custom-preset-editor">
+          <input type="text" class="custom-preset-input" id="inpNewPresetName" maxlength="24" placeholder="${escapeHtml(t('sidebar.presetNamePlaceholder'))}" autocomplete="off" />
+          <button type="button" class="custom-preset-act primary" id="btnConfirmSavePreset">${escapeHtml(t('sidebar.presetSave'))}</button>
+          <button type="button" class="custom-preset-act" id="btnCancelSavePreset">${escapeHtml(t('sidebar.presetCancel'))}</button>
+        </div>
+      `
+      : canAddMore
+        ? `<button type="button" class="custom-preset-add-btn" id="btnStartSavePreset">${iconHtml('plus', 12)}<span>${escapeHtml(t('sidebar.saveCurrentPreset'))}</span></button>`
+        : '';
+
+    const customPresetsSectionHtml = `
+      <div class="custom-presets-box">
+        ${
+          customPresets.length > 0
+            ? `<div class="custom-presets-list">${customPresetChipsHtml}</div>`
+            : ''
+        }
+        ${addPresetRowHtml}
+      </div>
+    `;
+
     const bodyHtml = onlyDeferred
       ? deferredList.length > 0
         ? `
-          <div class="deferred-list-head">已标记「稍后再拿」（共 ${deferredList.length} 处 · 不计入完成度）</div>
+          <div class="deferred-list-head">${escapeHtml(t('sidebar.deferredListHead', { count: deferredList.length }))}</div>
           <div class="deferred-list">
             ${deferredList
               .map(({ marker, reason }) => {
-                const titleText = marker.title ? `${marker.name} · ${marker.title}` : marker.name;
+                const titleText = localizeMarkerName(
+                  marker.title ? `${marker.name} · ${marker.title}` : marker.name,
+                  marker.itemId,
+                  marker.resolvedRegion,
+                  loc,
+                  marker.title,
+                );
+                const locRegion = localizeDistrict(marker.resolvedRegion, loc);
+                const locReason = localizeDeferredReason(reason, loc);
                 return `
                   <div class="deferred-row" data-deferred-jump="${escapeHtml(marker.id)}" role="button">
                     ${renderNativeMedallionHtml(marker.itemId, 28, false)}
                     <div class="deferred-row-body">
                       <div class="deferred-row-title">${escapeHtml(titleText)}</div>
-                      <div class="deferred-row-sub">${escapeHtml(marker.resolvedRegion)} · #${escapeHtml(marker.id)}</div>
+                      <div class="deferred-row-sub">${escapeHtml(locRegion)} · #${escapeHtml(marker.id)}</div>
                     </div>
-                    ${reason ? `<span class="deferred-reason-chip">${escapeHtml(reason)}</span>` : ''}
-                    <button type="button" class="deferred-clear-btn" data-clear-deferred="${escapeHtml(marker.id)}" title="取消稍后再拿">
+                    ${locReason ? `<span class="deferred-reason-chip">${escapeHtml(locReason)}</span>` : ''}
+                    <button type="button" class="deferred-clear-btn" data-clear-deferred="${escapeHtml(marker.id)}" title="${escapeHtml(t('sidebar.clearDeferredTip'))}">
                       ${iconHtml('x', 13)}
                     </button>
                   </div>
@@ -467,31 +930,32 @@ export class SidebarFilter {
               .join('')}
           </div>
         `
-        : `<div class="deferred-empty">暂无标记「稍后再拿」的点位。<br/>可在点位详情、HUD 时钟按钮或按住 Alt+右键标记。</div>`
+        : `<div class="deferred-empty">${t('sidebar.deferredEmpty')}</div>`
       : groupsHtml;
 
     return `
       <div class="summary-card">
         <div class="summary-row">
-          <span class="summary-label">白银城总收集度</span>
+          <span class="summary-label">${escapeHtml(t('sidebar.totalProgress'))}</span>
           <span class="summary-pct">${overallPct.toFixed(1)}%</span>
         </div>
         <div class="progress-track"><div class="progress-fill" style="width:${overallPct}%"></div></div>
         <div class="summary-meta">
-          <span>探索收集 ${regionDone} / ${regionTotal}</span>
-          <span>采集材料 ${gatherDone} / ${gatherTotal}</span>
+          <span>${escapeHtml(t('sidebar.exploreDone', { done: regionDone, total: regionTotal }))}</span>
+          <span>${escapeHtml(t('sidebar.gatherDone', { done: gatherDone, total: gatherTotal }))}</span>
         </div>
       </div>
       <div class="preset-grid-2">
-        <button type="button" class="preset-btn ${activePreset === 'recommended' ? 'active' : ''}" data-preset="recommended">推荐视图</button>
-        <button type="button" class="preset-btn ${activePreset === 'chests_puzzles' ? 'active' : ''}" data-preset="chests_puzzles">宝箱与解谜</button>
-        <button type="button" class="preset-btn ${activePreset === 'all' ? 'active' : ''}" data-preset="all">显示全部</button>
+        <button type="button" class="preset-btn ${activePreset === 'recommended' ? 'active' : ''}" data-preset="recommended">${escapeHtml(t('sidebar.presetRecommended'))}</button>
+        <button type="button" class="preset-btn ${activePreset === 'chests_puzzles' ? 'active' : ''}" data-preset="chests_puzzles">${escapeHtml(t('sidebar.presetChestsPuzzles'))}</button>
+        <button type="button" class="preset-btn ${activePreset === 'all' ? 'active' : ''}" data-preset="all">${escapeHtml(t('sidebar.presetAll'))}</button>
         <button type="button" class="preset-btn is-deferred-preset ${activePreset === 'deferred' ? 'active' : ''}" data-preset="deferred">
           ${iconHtml('clock', 13)}
-          <span>稍后再拿</span>
+          <span>${escapeHtml(t('sidebar.presetDeferred'))}</span>
           ${deferredList.length > 0 ? `<span class="preset-count-pill">${deferredList.length}</span>` : ''}
         </button>
       </div>
+      ${customPresetsSectionHtml}
       ${bodyHtml}
     `;
   }
@@ -502,23 +966,31 @@ export class SidebarFilter {
     regionDone: number,
     regionTotal: number,
   ): string {
+    const loc = getResolvedLocale();
     const entries = Array.from(districtStats.entries()).sort((a, b) => b[1].total - a[1].total);
     const cards = entries
       .map(([name, st]) => {
         const pct = st.total > 0 ? Math.round((st.done / st.total) * 1000) / 10 : 100;
         const rem = st.uncollectedIds.length;
         const confirming = this.pendingDistrictConfirm === name;
+        const displayName = localizeDistrict(name, loc);
         return `
           <div class="district-card">
             <div class="district-top">
-              <span class="district-name">${escapeHtml(name)}</span>
+              <span class="district-name">${escapeHtml(displayName)}</span>
               <span class="district-meta">${st.done}/${st.total} (${pct.toFixed(1)}%)</span>
             </div>
             <div class="progress-track"><div class="progress-fill" style="width:${pct}%"></div></div>
             <div class="district-actions">
-              <button type="button" class="mini-action" data-jump-district="${escapeHtml(name)}">前往该区</button>
+              <button type="button" class="mini-action" data-jump-district="${escapeHtml(name)}">${escapeHtml(t('sidebar.jumpToDistrict'))}</button>
               <button type="button" class="mini-action ${confirming ? 'warn' : ''}" data-mark-district="${escapeHtml(name)}" ${rem === 0 ? 'disabled' : ''}>
-                ${rem === 0 ? '已全部收集' : confirming ? `再点确认标完 (${rem})` : `一键标完 (${rem})`}
+                ${
+                  rem === 0
+                    ? escapeHtml(t('sidebar.allCollected'))
+                    : confirming
+                      ? escapeHtml(t('sidebar.confirmBatchMark', { count: rem }))
+                      : escapeHtml(t('sidebar.batchMark', { count: rem }))
+                }
               </button>
             </div>
           </div>
@@ -529,18 +1001,47 @@ export class SidebarFilter {
     return `
       <div class="summary-card">
         <div class="summary-row">
-          <span class="summary-label">全城探索收集度</span>
+          <span class="summary-label">${escapeHtml(t('sidebar.cityExploreProgress'))}</span>
           <span class="summary-pct">${overallPct.toFixed(1)}%</span>
         </div>
         <div class="progress-track"><div class="progress-fill" style="width:${overallPct}%"></div></div>
         <div class="summary-meta">
-          <span>已完成 ${regionDone} / ${regionTotal} 项</span>
-          <span>Shift + 左键可框选标完</span>
+          <span>${escapeHtml(t('sidebar.completedItems', { done: regionDone, total: regionTotal }))}</span>
+          <span>${escapeHtml(t('sidebar.boxSelectHint'))}</span>
         </div>
       </div>
       ${cards}
     `;
   }
+}
+
+function detectActiveCustomPresetId(
+  allItemIds: Set<string>,
+  hiddenItemIds: Set<string>,
+  elevationFilter: ElevationFilter,
+  onlyWithPassword: boolean,
+  customPresets: CustomFilterPreset[],
+): string | null {
+  const curHidden = new Set<string>();
+  for (const id of hiddenItemIds) {
+    if (allItemIds.has(id)) curHidden.add(id);
+  }
+  for (const preset of customPresets) {
+    if (
+      preset.elevationFilter !== elevationFilter ||
+      Boolean(preset.onlyWithPassword) !== Boolean(onlyWithPassword)
+    ) {
+      continue;
+    }
+    const pHidden = new Set<string>();
+    for (const id of preset.hiddenItemIds) {
+      if (allItemIds.has(id)) pHidden.add(id);
+    }
+    if (setsEqual(curHidden, pHidden)) {
+      return preset.id;
+    }
+  }
+  return null;
 }
 
 function detectActivePresetCached(

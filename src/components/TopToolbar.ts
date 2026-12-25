@@ -1,5 +1,14 @@
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { formatElevationShortTag, resolveMarkerElevation } from '../elevation';
+import {
+  getResolvedLocale,
+  localizeDistrict,
+  localizeFloor,
+  localizeMarkerName,
+  localizeSewerScene,
+  localizeSewerShortName,
+  t,
+} from '../i18n';
 import { brandEmblemSvg, iconHtml, windowRestoreSvg } from '../icons';
 import { renderNativeMedallionHtml } from '../markerVisuals';
 import type {
@@ -80,6 +89,7 @@ export class TopToolbar {
   private lastDropdownRenderKey = '';
   private renderedDropdownItems: MarkerRecord[] = [];
   private memoPackRef: PackData | null | undefined = undefined;
+  private memoLocale = '';
   private memoLayerGroups: CustomSelectGroup[] = [];
   private memoLayerKey = 'none';
   private memoDistrictGroups: CustomSelectGroup[] = [];
@@ -143,49 +153,49 @@ export class TopToolbar {
   private mountSkeleton(): void {
     this.el.innerHTML = `
       <div class="toolbar-left" id="tbDragLeft">
-        <button type="button" class="tb-btn icon-only" id="btnToggleSidebar" title="展开或收起左侧清单">${iconHtml('panelLeft', 17)}</button>
-        <div class="brand-lockup" id="brandDragArea" title="拖动移动窗口 · 双击切换全屏">
+        <button type="button" class="tb-btn icon-only" id="btnToggleSidebar" title="${escapeHtml(t('toolbar.expandSidebar'))}">${iconHtml('panelLeft', 17)}</button>
+        <div class="brand-lockup" id="brandDragArea" title="${escapeHtml(t('app.windowDragTitle'))}">
           ${brandEmblemSvg(26)}
-          <span class="brand-title">白银之城 · 寻迹图鉴</span>
+          <span class="brand-title" id="tbBrandTitle">${escapeHtml(t('app.title'))}</span>
         </div>
         <div class="sp-select" id="selMapLayer"></div>
         <div class="sp-select" id="selDistrictJump"></div>
         <div class="search-combo">
           <span class="search-lead-ic">${iconHtml('search', 15)}</span>
-          <input class="tb-input search-input" id="tbSearchInput" type="text" placeholder="搜宝箱 / 密码 / 区域..." autocomplete="off" />
+          <input class="tb-input search-input" id="tbSearchInput" type="text" placeholder="${escapeHtml(t('toolbar.searchPlaceholder'))}" autocomplete="off" />
           <div class="search-nav-group" id="searchNavGroup" hidden>
             <span class="search-count" id="searchCountText">0/0</span>
-            <button type="button" class="search-mini-btn" id="btnSearchPrev" title="上一处">${iconHtml('chevronLeft', 14)}</button>
-            <button type="button" class="search-mini-btn" id="btnSearchNext" title="下一处">${iconHtml('chevronRight', 14)}</button>
-            <button type="button" class="search-mini-btn" id="btnSearchClear" title="清除搜索">${iconHtml('x', 13)}</button>
+            <button type="button" class="search-mini-btn" id="btnSearchPrev" title="${escapeHtml(t('toolbar.searchPrev'))}">${iconHtml('chevronLeft', 14)}</button>
+            <button type="button" class="search-mini-btn" id="btnSearchNext" title="${escapeHtml(t('toolbar.searchNext'))}">${iconHtml('chevronRight', 14)}</button>
+            <button type="button" class="search-mini-btn" id="btnSearchClear" title="${escapeHtml(t('toolbar.searchClear'))}">${iconHtml('x', 13)}</button>
           </div>
           <div class="search-dropdown" id="searchDropdown" hidden></div>
         </div>
       </div>
       <div class="toolbar-actions" id="tbDragRight">
         <div class="update-menu-wrap" id="updateMenuWrap" hidden>
-          <button type="button" class="tb-btn icon-only update-ready-btn" id="btnUpdateReady" title="新版本已下载就绪，点击更新">
+          <button type="button" class="tb-btn icon-only update-ready-btn" id="btnUpdateReady" title="${escapeHtml(t('toolbar.updateReadyTitle', { ver: '' }))}">
             ${iconHtml('arrowDownToLine', 16)}
           </button>
           <div class="update-popover" id="updatePopover" hidden></div>
         </div>
-        <button type="button" class="tb-btn" id="btnFindNearest" title="寻找最近收集品"></button>
-        <button type="button" class="tb-btn" id="btnFollowPlayer" title="自动居中并跟随人物位置"></button>
-        <button type="button" class="tb-btn" id="btnSyncNow" title="对齐游戏内已打开的大地图"></button>
-        <button type="button" class="tb-btn" id="btnHideCollected" title="显示或隐藏已收集点位"></button>
-        <button type="button" class="tb-btn icon-only" id="btnThemeMode" title="切换暗色 / 亮色模式"></button>
-        <button type="button" class="tb-btn icon-only" id="btnFeatureGuide" title="新功能引导">${iconHtml('helpCircle', 15)}</button>
-        <button type="button" class="tb-btn" id="btnSettings" title="小地图、HUD、显示轨迹、定位与数据设置">
+        <button type="button" class="tb-btn" id="btnFindNearest" title="${escapeHtml(t('toolbar.findNearestFull'))}"></button>
+        <button type="button" class="tb-btn" id="btnFollowPlayer" title="${escapeHtml(t('toolbar.followTip'))}"></button>
+        <button type="button" class="tb-btn" id="btnSyncNow" title="${escapeHtml(t('toolbar.syncTip'))}"></button>
+        <button type="button" class="tb-btn" id="btnHideCollected" title="${escapeHtml(t('toolbar.hideCollectedTip'))}"></button>
+        <button type="button" class="tb-btn icon-only" id="btnThemeMode" title="${escapeHtml(t('toolbar.switchToLight'))}"></button>
+        <button type="button" class="tb-btn icon-only" id="btnFeatureGuide" title="${escapeHtml(t('toolbar.featureGuide'))}">${iconHtml('helpCircle', 15)}</button>
+        <button type="button" class="tb-btn" id="btnSettings" title="${escapeHtml(t('toolbar.settingsTip'))}">
           ${iconHtml('settings', 15)}
-          <span>设置</span>
+          <span id="tbSettingsLabel">${escapeHtml(t('toolbar.settings'))}</span>
         </button>
         <span class="tb-divider"></span>
-        <button type="button" class="tb-btn gold-soft" id="btnPill" title="收起窗口"></button>
+        <button type="button" class="tb-btn gold-soft" id="btnPill"></button>
       </div>
       <div class="win-controls" id="winControls">
-        <button type="button" class="win-btn" id="btnWinMin" title="最小化">${iconHtml('minus', 15)}</button>
-        <button type="button" class="win-btn" id="btnWinMax" title="最大化 / 还原"></button>
-        <button type="button" class="win-btn close" id="btnWinClose" title="关闭">${iconHtml('x', 16)}</button>
+        <button type="button" class="win-btn" id="btnWinMin" title="${escapeHtml(t('app.minimize'))}">${iconHtml('minus', 15)}</button>
+        <button type="button" class="win-btn" id="btnWinMax" title="${escapeHtml(t('app.maximize'))}"></button>
+        <button type="button" class="win-btn close" id="btnWinClose" title="${escapeHtml(t('app.close'))}">${iconHtml('x', 16)}</button>
       </div>
     `;
 
@@ -219,10 +229,10 @@ export class TopToolbar {
     });
 
     this.layerSelect = new CustomSelect(this.el.querySelector('#selMapLayer')!, {
-      ariaLabel: '切换地面与地下区域',
-      title: '切换地面与地下区域',
+      ariaLabel: t('toolbar.layerAria'),
+      title: t('toolbar.layerAria'),
       leadIcon: 'layers',
-      placeholder: '白银城地面',
+      placeholder: t('toolbar.surfaceMap'),
       stateful: true,
       menuMinWidth: 268,
       maxMenuHeight: 420,
@@ -244,10 +254,10 @@ export class TopToolbar {
     });
 
     this.districtSelect = new CustomSelect(this.el.querySelector('#selDistrictJump')!, {
-      ariaLabel: '快速前往城区',
-      title: '快速前往城区',
+      ariaLabel: t('toolbar.districtAria'),
+      title: t('toolbar.districtAria'),
       leadIcon: 'compass',
-      placeholder: '前往城区',
+      placeholder: t('toolbar.jumpDistrict'),
       stateful: false,
       menuMinWidth: 256,
       maxMenuHeight: 440,
@@ -439,7 +449,7 @@ export class TopToolbar {
 
   private renderUpdatePopover(st: UpdateStatusPayload): void {
     if (!this.updatePopoverEl) return;
-    const ver = st.latestVersion ? `v${st.latestVersion.replace(/^v/i, '')}` : '新版本';
+    const ver = st.latestVersion ? `v${st.latestVersion.replace(/^v/i, '')}` : 'v1.3.1';
     const notesText = (st.notes ?? '').trim();
     const notesLines = notesText
       ? notesText
@@ -448,17 +458,17 @@ export class TopToolbar {
           .filter(Boolean)
           .map((l) => `<div class="upd-note-line">${escapeHtml(l)}</div>`)
           .join('')
-      : '<div class="upd-note-line">包含功能优化与体验修复。</div>';
+      : `<div class="upd-note-line">${escapeHtml(t('toolbar.updateDefaultNotes'))}</div>`;
 
     this.updatePopoverEl.innerHTML = `
       <div class="upd-pop-head">
-        <span class="upd-pop-title">新版本 ${escapeHtml(ver)} 已就绪</span>
-        <span class="upd-pop-meta">当前 v${escapeHtml(st.currentVersion)}</span>
+        <span class="upd-pop-title">${escapeHtml(t('toolbar.updatePopTitle', { ver }))}</span>
+        <span class="upd-pop-meta">${escapeHtml(t('toolbar.updatePopCurrent', { ver: st.currentVersion }))}</span>
       </div>
       <div class="upd-pop-notes">${notesLines}</div>
       <div class="upd-pop-foot">
-        <span class="upd-pop-hint">保留进度 · 下次打开自动更新</span>
-        <button type="button" class="tb-btn primary" id="btnPopoverInstallUpdate">立即重启更新</button>
+        <span class="upd-pop-hint">${escapeHtml(t('toolbar.updatePopHint'))}</span>
+        <button type="button" class="tb-btn primary" id="btnPopoverInstallUpdate">${escapeHtml(t('toolbar.updateInstallNow'))}</button>
       </div>
     `;
     this.updatePopoverEl
@@ -553,41 +563,102 @@ export class TopToolbar {
       sidebarCollapsed,
     } = opts;
 
+    const loc = getResolvedLocale();
+    const localeSwitched = this.memoLocale !== loc;
+    if (localeSwitched) {
+      const brandEl = this.el.querySelector('#tbBrandTitle');
+      if (brandEl) brandEl.textContent = t('app.title');
+      const dragEl = this.el.querySelector<HTMLElement>('#brandDragArea');
+      if (dragEl) dragEl.title = t('app.windowDragTitle');
+      if (this.searchInputEl) this.searchInputEl.placeholder = t('toolbar.searchPlaceholder');
+      const setLbl = this.el.querySelector('#tbSettingsLabel');
+      if (setLbl) setLbl.textContent = t('toolbar.settings');
+      const setBtn = this.el.querySelector<HTMLElement>('#btnSettings');
+      if (setBtn) setBtn.title = t('toolbar.settingsTip');
+      const guideBtn = this.el.querySelector<HTMLElement>('#btnFeatureGuide');
+      if (guideBtn) guideBtn.title = t('toolbar.featureGuide');
+      const followBtn = this.el.querySelector<HTMLElement>('#btnFollowPlayer');
+      if (followBtn) followBtn.title = t('toolbar.followTip');
+      const syncBtn = this.el.querySelector<HTMLElement>('#btnSyncNow');
+      if (syncBtn) syncBtn.title = t('toolbar.syncTip');
+      const hideBtn = this.el.querySelector<HTMLElement>('#btnHideCollected');
+      if (hideBtn) hideBtn.title = t('toolbar.hideCollectedTip');
+      const minBtn = this.el.querySelector<HTMLElement>('#btnWinMin');
+      if (minBtn) minBtn.title = t('app.minimize');
+      const closeBtn = this.el.querySelector<HTMLElement>('#btnWinClose');
+      if (closeBtn) closeBtn.title = t('app.close');
+      const prevBtn = this.el.querySelector<HTMLElement>('#btnSearchPrev');
+      if (prevBtn) prevBtn.title = t('toolbar.searchPrev');
+      const nextBtn = this.el.querySelector<HTMLElement>('#btnSearchNext');
+      if (nextBtn) nextBtn.title = t('toolbar.searchNext');
+      const clearBtn = this.el.querySelector<HTMLElement>('#btnSearchClear');
+      if (clearBtn) clearBtn.title = t('toolbar.searchClear');
+      // Refresh CustomSelect labels & placeholders across both selects
+      this.layerSelect.setLabels({
+        ariaLabel: t('toolbar.layerAria'),
+        title: t('toolbar.layerAria'),
+      });
+      this.districtSelect.setLabels({
+        ariaLabel: t('toolbar.districtAria'),
+        title: t('toolbar.districtAria'),
+        placeholder: t('toolbar.jumpDistrict'),
+      });
+      if (this.updatePopoverOpen) {
+        this.renderUpdatePopover(opts.updateStatus);
+      }
+      this.lastBtnFindNearestKey = '';
+      this.lastBtnFollowKey = '';
+      this.lastBtnSyncKey = '';
+      this.lastBtnHideKey = '';
+      this.lastBtnThemeKey = '';
+      this.lastBtnPillKey = '';
+      this.lastBtnMaxKey = '';
+      this.lastBtnUpdateKey = '';
+      this.lastDropdownRenderKey = '';
+    }
+
     // 0. Sidebar toggle active visual indicator
     const btnSidebar = this.el.querySelector('#btnToggleSidebar') as HTMLButtonElement | null;
     if (btnSidebar) {
       btnSidebar.classList.toggle('is-sidebar-open', !sidebarCollapsed);
-      btnSidebar.title = sidebarCollapsed ? '展开左侧清单' : '收起左侧清单';
+      btnSidebar.title = sidebarCollapsed
+        ? t('toolbar.expandSidebar')
+        : t('toolbar.collapseSidebar');
     }
 
-    // 1 & 2. Memoize Map Layer & District Jump options by pack reference (zero per-render rebuilds)
-    if (this.memoPackRef !== pack) {
+    // 1 & 2. Memoize Map Layer & District Jump options by pack reference + locale
+    if (this.memoPackRef !== pack || localeSwitched) {
       this.memoPackRef = pack;
+      this.memoLocale = loc;
       this.memoLayerKey = pack
-        ? pack.indoor.scenes.map((sc) => `${sc.id}:${sc.floors.map((f) => f.id).join(',')}`).join('|')
-        : 'none';
+        ? `${loc}::${pack.indoor.scenes.map((sc) => `${sc.id}:${sc.floors.map((f) => f.id).join(',')}`).join('|')}`
+        : `${loc}::none`;
       const layerGroups: CustomSelectGroup[] = [
         {
-          label: '地表主图',
+          label: t('toolbar.surfaceGroup'),
           tone: 'default',
-          options: [{ value: 'surface', label: '白银城地面', tone: 'default' }],
+          options: [{ value: 'surface', label: t('toolbar.surfaceMap'), tone: 'default' }],
         },
       ];
       if (pack && pack.indoor.scenes.length > 0) {
         const undergroundOpts = pack.indoor.scenes.flatMap((sc) => {
-          const shortScene = sc.name.replace(/·下水道$/, '');
-          return sc.floors.map((fl) => ({
-            value: `indoor:${sc.id}:${fl.id}`,
-            label: sc.name,
-            triggerLabel: `${shortScene} · ${fl.label}`,
-            tooltip: `${sc.name} · ${fl.label}`,
-            meta: fl.label,
-            tone: 'underground' as const,
-          }));
+          const fullScene = localizeSewerScene(sc.id, sc.name, loc);
+          const shortScene = localizeSewerShortName(sc.id, sc.name, loc);
+          return sc.floors.map((fl) => {
+            const locFl = localizeFloor(fl.label, loc);
+            return {
+              value: `indoor:${sc.id}:${fl.id}`,
+              label: fullScene,
+              triggerLabel: `${shortScene} · ${locFl}`,
+              tooltip: `${fullScene} · ${locFl}`,
+              meta: locFl,
+              tone: 'underground' as const,
+            };
+          });
         });
         if (undergroundOpts.length > 0) {
           layerGroups.push({
-            label: '地下下水道',
+            label: t('toolbar.undergroundGroup'),
             tone: 'underground',
             options: undergroundOpts,
           });
@@ -596,31 +667,34 @@ export class TopToolbar {
       this.memoLayerGroups = layerGroups;
 
       this.memoDistrictKey = pack
-        ? `${pack.regions.map((r) => r.name).join('|')}::${pack.indoor.scenes.map((s) => s.name).join('|')}`
-        : 'none';
+        ? `${loc}::${pack.regions.map((r) => r.name).join('|')}::${pack.indoor.scenes.map((s) => s.name).join('|')}`
+        : `${loc}::none`;
       const districtGroups: CustomSelectGroup[] = [];
       if (pack) {
         if (pack.regions.length > 0) {
           districtGroups.push({
-            label: '白银城城区',
+            label: t('toolbar.districtsGroup'),
             tone: 'default',
             layout: 'grid-2',
             options: pack.regions.map((reg) => ({
               value: reg.name,
-              label: reg.name,
+              label: localizeDistrict(reg.name, loc),
               tone: 'default',
             })),
           });
         }
         if (pack.indoor.scenes.length > 0) {
           districtGroups.push({
-            label: '地下区域',
+            label: t('toolbar.undergroundAreaGroup'),
             tone: 'underground',
             layout: 'list',
             options: pack.indoor.scenes.map((sc) => ({
               value: sc.name,
-              label: sc.name,
-              meta: sc.floors.length > 1 ? `${sc.floors.length} 层` : sc.floors[0]?.label,
+              label: localizeSewerScene(sc.id, sc.name, loc),
+              meta:
+                sc.floors.length > 1
+                  ? t('toolbar.floorsCount', { count: sc.floors.length })
+                  : localizeFloor(sc.floors[0]?.label ?? '', loc),
               tone: 'underground',
             })),
           });
@@ -646,7 +720,7 @@ export class TopToolbar {
     // 4. Action buttons (diffed by state key so unchanged SVGs & DOM nodes are never rebuilt)
     const updStatus = opts.updateStatus;
     const updReady = updStatus.state === 'ready';
-    const updKey = `${updReady ? 1 : 0}:${updStatus.latestVersion ?? ''}`;
+    const updKey = `${loc}:${updReady ? 1 : 0}:${updStatus.latestVersion ?? ''}`;
     if (updKey !== this.lastBtnUpdateKey) {
       this.lastBtnUpdateKey = updKey;
       if (this.updateMenuWrapEl) {
@@ -654,8 +728,8 @@ export class TopToolbar {
       }
       const btnUpd = this.el.querySelector('#btnUpdateReady') as HTMLButtonElement | null;
       if (btnUpd && updReady) {
-        const ver = updStatus.latestVersion ? `v${updStatus.latestVersion.replace(/^v/i, '')}` : '新版本';
-        btnUpd.title = `${ver} 已下载就绪，点击更新`;
+        const ver = updStatus.latestVersion ? `v${updStatus.latestVersion.replace(/^v/i, '')}` : '';
+        btnUpd.title = t('toolbar.updateReadyTitle', { ver });
       }
       if (!updReady && this.updatePopoverOpen) {
         this.closeUpdatePopover(true);
@@ -664,90 +738,91 @@ export class TopToolbar {
 
     const btnFind = this.el.querySelector('#btnFindNearest') as HTMLButtonElement | null;
     if (btnFind) {
-      const findKey = `${opts.hasActiveNav ? 1 : 0}:${config.hotkeyFindNearest}`;
+      const findKey = `${loc}:${opts.hasActiveNav ? 1 : 0}:${config.hotkeyFindNearest}`;
       if (findKey !== this.lastBtnFindNearestKey) {
         this.lastBtnFindNearestKey = findKey;
         btnFind.className = `tb-btn ${opts.hasActiveNav ? 'active' : ''}`;
-        btnFind.title = `寻找最近收集品（${config.hotkeyFindNearest}）`;
-        btnFind.innerHTML = `${iconHtml('navigation', 14)}<span class="tb-label-full">寻找最近收集品</span><span class="tb-label-compact">最近收集</span>`;
+        btnFind.title = t('toolbar.findNearestTip', { hotkey: config.hotkeyFindNearest });
+        btnFind.innerHTML = `${iconHtml('navigation', 14)}<span class="tb-label-full">${escapeHtml(t('toolbar.findNearestFull'))}</span><span class="tb-label-compact">${escapeHtml(t('toolbar.findNearestCompact'))}</span>`;
       }
     }
 
     const btnFollow = this.el.querySelector('#btnFollowPlayer') as HTMLButtonElement | null;
     if (btnFollow) {
       const activeFollow = config.liveTrackPlayer && followLocked;
-      const followKey = `${config.liveTrackPlayer ? 1 : 0}:${activeFollow ? 1 : 0}:${hasPlayerPose ? 1 : 0}`;
+      const followKey = `${loc}:${config.liveTrackPlayer ? 1 : 0}:${activeFollow ? 1 : 0}:${hasPlayerPose ? 1 : 0}`;
       if (followKey !== this.lastBtnFollowKey) {
         this.lastBtnFollowKey = followKey;
         btnFollow.className = `tb-btn ${activeFollow ? 'active is-tracking-live' : hasPlayerPose ? 'primary' : ''}`;
         const followLabel = !config.liveTrackPlayer
-          ? '人物定位已关'
+          ? t('toolbar.followOff')
           : activeFollow
             ? hasPlayerPose
-              ? '跟随人物'
-              : '等待定位'
+              ? t('toolbar.followActive')
+              : t('toolbar.followWaiting')
             : hasPlayerPose
-              ? '回到人物'
-              : '开启跟随';
-        btnFollow.innerHTML = `${iconHtml('locateFixed', 15)}<span>${followLabel}</span>`;
+              ? t('toolbar.followBack')
+              : t('toolbar.followEnable');
+        btnFollow.innerHTML = `${iconHtml('locateFixed', 15)}<span>${escapeHtml(followLabel)}</span>`;
       }
     }
 
     const btnSync = this.el.querySelector('#btnSyncNow') as HTMLButtonElement | null;
     if (btnSync) {
-      const syncKey = syncing ? '1' : '0';
+      const syncKey = `${loc}:${syncing ? '1' : '0'}`;
       if (syncKey !== this.lastBtnSyncKey) {
         this.lastBtnSyncKey = syncKey;
         btnSync.disabled = syncing;
         btnSync.className = `tb-btn primary ${syncing ? 'is-syncing' : ''}`;
-        btnSync.innerHTML = `${iconHtml('crosshair', 15)}<span>${syncing ? '匹配中...' : '对齐大地图'}</span>`;
+        btnSync.innerHTML = `${iconHtml('crosshair', 15)}<span>${escapeHtml(syncing ? t('toolbar.syncMatching') : t('toolbar.syncNow'))}</span>`;
       }
     }
 
     const btnHide = this.el.querySelector('#btnHideCollected') as HTMLButtonElement | null;
     if (btnHide) {
-      const hideKey = config.hideCollected ? '1' : '0';
+      const hideKey = `${loc}:${config.hideCollected ? '1' : '0'}`;
       if (hideKey !== this.lastBtnHideKey) {
         this.lastBtnHideKey = hideKey;
         btnHide.className = `tb-btn ${config.hideCollected ? 'active' : ''}`;
-        btnHide.innerHTML = `${iconHtml(config.hideCollected ? 'eyeOff' : 'eye', 15)}<span>${
-          config.hideCollected ? '已隐藏收集' : '显示已收集'
-        }</span>`;
+        btnHide.innerHTML = `${iconHtml(config.hideCollected ? 'eyeOff' : 'eye', 15)}<span>${escapeHtml(
+          config.hideCollected ? t('toolbar.hideCollectedOn') : t('toolbar.hideCollectedOff'),
+        )}</span>`;
       }
     }
 
     const btnTheme = this.el.querySelector('#btnThemeMode') as HTMLButtonElement | null;
     if (btnTheme) {
-      const themeKey = config.themeMode === 'light' ? 'light' : 'dark';
+      const themeKey = `${loc}:${config.themeMode === 'light' ? 'light' : 'dark'}`;
       if (themeKey !== this.lastBtnThemeKey) {
         this.lastBtnThemeKey = themeKey;
-        btnTheme.title = themeKey === 'light' ? '切换暗色模式' : '切换亮色模式';
-        btnTheme.innerHTML = iconHtml(themeKey === 'light' ? 'moon' : 'sun', 15);
+        btnTheme.title =
+          config.themeMode === 'light' ? t('toolbar.switchToDark') : t('toolbar.switchToLight');
+        btnTheme.innerHTML = iconHtml(config.themeMode === 'light' ? 'moon' : 'sun', 15);
       }
     }
 
     const btnPill = this.el.querySelector('#btnPill') as HTMLButtonElement | null;
     if (btnPill) {
       const isRadar = config.collapseMode === 'radar';
-      const pillKey = `${isRadar ? 'radar' : 'pill'}:${config.hotkeyToggle}`;
+      const pillKey = `${loc}:${isRadar ? 'radar' : 'pill'}:${config.hotkeyToggle}`;
       if (pillKey !== this.lastBtnPillKey) {
         this.lastBtnPillKey = pillKey;
         btnPill.title = isRadar
-          ? `收起为悬浮小地图（${config.hotkeyToggle}）`
-          : `收起为罗盘小浮球（${config.hotkeyToggle}）`;
+          ? t('toolbar.collapseRadarTip', { hotkey: config.hotkeyToggle })
+          : t('toolbar.collapsePillTip', { hotkey: config.hotkeyToggle });
         btnPill.innerHTML = isRadar
-          ? `${iconHtml('map', 15)}<span>小地图</span>`
-          : `${iconHtml('minimize2', 15)}<span>浮球</span>`;
+          ? `${iconHtml('map', 15)}<span>${escapeHtml(t('toolbar.collapseRadar'))}</span>`
+          : `${iconHtml('minimize2', 15)}<span>${escapeHtml(t('toolbar.collapsePill'))}</span>`;
       }
     }
 
     // 5. Maximize/Restore icon
     const btnMax = this.el.querySelector('#btnWinMax') as HTMLButtonElement | null;
     if (btnMax) {
-      const maxKey = isMaximized ? '1' : '0';
+      const maxKey = `${loc}:${isMaximized ? '1' : '0'}`;
       if (maxKey !== this.lastBtnMaxKey) {
         this.lastBtnMaxKey = maxKey;
-        btnMax.title = isMaximized ? '向下还原（窗口化）' : '最大化';
+        btnMax.title = isMaximized ? t('app.restoreWindow') : t('app.maximize');
         btnMax.innerHTML = isMaximized ? windowRestoreSvg(14) : iconHtml('square', 13);
       }
     }
@@ -817,13 +892,14 @@ export class TopToolbar {
       this.searchDropdownEl.classList.add('is-open');
     }
 
+    const loc = getResolvedLocale();
     const matches = opts.searchMatches;
     if (matches.length === 0) {
-      const emptyKey = `empty:${q}`;
+      const emptyKey = `${loc}:empty:${q}`;
       if (emptyKey !== this.lastDropdownRenderKey) {
         this.lastDropdownRenderKey = emptyKey;
         this.renderedDropdownItems = [];
-        this.searchDropdownEl.innerHTML = `<div class="search-empty">未找到与“${escapeHtml(q)}”相关的点位</div>`;
+        this.searchDropdownEl.innerHTML = `<div class="search-empty">${escapeHtml(t('toolbar.searchEmpty', { query: q }))}</div>`;
       }
       this.clampFloatingPopover(this.searchDropdownEl, 390);
       return;
@@ -834,7 +910,7 @@ export class TopToolbar {
       this.highlightedIdx = 0;
     }
 
-    const sigParts: string[] = [String(matches.length)];
+    const sigParts: string[] = [loc, String(matches.length)];
     for (let i = 0; i < shown.length; i++) {
       const m = shown[i];
       sigParts.push(
@@ -854,24 +930,34 @@ export class TopToolbar {
         const isDone = opts.collectedIds.has(m.id);
         const isActive = idx === this.highlightedIdx;
         const elev = resolveMarkerElevation(m, opts.elevationOverrides);
-        const floorText = m.indoor ? ` · ${findFloorLabel(opts.pack, m.indoor.s, m.indoor.f)}` : '';
+        const rawFloor = m.indoor ? findFloorLabel(opts.pack, m.indoor.s, m.indoor.f) : '';
+        const floorText = rawFloor ? ` · ${localizeFloor(rawFloor, loc)}` : '';
         const elevTag =
           elev.level !== 'ground'
             ? `<span class="search-elev-tag is-${elev.level}">${escapeHtml(formatElevationShortTag(elev))}</span>`
             : '';
         const pwdTag =
           m.passwords.length > 0
-            ? `<span class="search-pwd-tag">密码 ${escapeHtml(m.passwords[0])}</span>`
+            ? `<span class="search-pwd-tag">${escapeHtml(t('quickFilter.pwdShort'))} ${escapeHtml(m.passwords[0])}</span>`
             : '';
-        const doneTag = isDone ? '<span class="search-done-tag">已收集</span>' : '';
-        const mainName = m.title ? `${m.name} · ${m.title}` : m.name;
+        const doneTag = isDone
+          ? `<span class="search-done-tag">${escapeHtml(t('toolbar.collectedTag'))}</span>`
+          : '';
+        const mainName = localizeMarkerName(
+          m.title ? `${m.name} · ${m.title}` : m.name,
+          m.itemId,
+          m.resolvedRegion,
+          loc,
+          m.title,
+        );
+        const regLoc = localizeDistrict(m.resolvedRegion, loc);
 
         return `
           <button type="button" class="search-item ${isActive ? 'highlighted' : ''} ${isDone ? 'is-done' : ''}" data-search-idx="${idx}">
             ${renderNativeMedallionHtml(m.itemId, 30, isDone, elev.level)}
             <span class="search-item-body">
               <span class="search-item-title">${escapeHtml(mainName)}</span>
-              <span class="search-item-sub">${escapeHtml(m.resolvedRegion)}${escapeHtml(floorText)} · ${escapeHtml(elev.detailTag)} · #${escapeHtml(m.id)}</span>
+              <span class="search-item-sub">${escapeHtml(regLoc)}${escapeHtml(floorText)} · ${escapeHtml(elev.detailTag)} · #${escapeHtml(m.id)}</span>
             </span>
             <span class="search-item-tags">${elevTag}${pwdTag}${doneTag}</span>
           </button>
@@ -879,10 +965,14 @@ export class TopToolbar {
       })
       .join('');
 
+    const extraMore =
+      matches.length > 40
+        ? ` · ${t('toolbar.searchMore', { count: matches.length - 40 })}`
+        : '';
     this.searchDropdownEl.innerHTML = `
       <div class="search-dropdown-head">
-        <span>共找到 ${matches.length} 处点位${matches.length > 40 ? '（展示前 40 项）' : ''}</span>
-        <span class="search-dropdown-tip">↑↓ 切换 · 回车定位</span>
+        <span>${matches.length}${escapeHtml(extraMore)}</span>
+        <span class="search-dropdown-tip">↑↓ · Enter</span>
       </div>
       <div class="search-dropdown-list">${rows}</div>
     `;

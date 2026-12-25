@@ -4,6 +4,7 @@ import {
   formatElevationTooltipPrefix,
   type ResolvedElevation,
 } from './elevation';
+import { getResolvedLocale, localizeDeferredReason, localizeMarkerName, t } from './i18n';
 import { getMedallionMetallicStops, getVisualSpec, ITEM_VISUALS } from './markerVisuals';
 import type { MarkerRecord } from './types';
 
@@ -124,6 +125,7 @@ export class CanvasMarkerLayer {
     this.spriteLoadPromise = this.preloadAllNativeIcons();
 
     this.map.on('move zoom viewreset resize', this.scheduleRedraw);
+    this.map.on('movestart zoomstart', this.handleMapMoveStart);
     this.map.on('resize', () => {
       this.cachedContainerRect = null;
     });
@@ -132,6 +134,14 @@ export class CanvasMarkerLayer {
     });
     this.bindPointerEvents();
   }
+
+  private readonly handleMapMoveStart = (): void => {
+    if (this.hoveredKey !== null) {
+      this.hoveredKey = null;
+      this.map.getContainer().style.cursor = '';
+    }
+    this.hideTooltip();
+  };
 
   private preloadAllNativeIcons(): Promise<void> {
     const uniqueUrls = new Set<string>();
@@ -468,6 +478,7 @@ export class CanvasMarkerLayer {
 
   public renderNow(): void {
     if (this.paused) return;
+    if (!(this.map as unknown as { _loaded?: boolean })._loaded) return;
     const t0 = performance.now();
     const size = this.map.getSize();
     if (size.x <= 0 || size.y <= 0) return;
@@ -776,21 +787,29 @@ export class CanvasMarkerLayer {
 
   private showTooltip(entry: ScreenEntry): void {
     const { items, rep, repElevation, itemElevations, isDeferred, deferredReason } = entry.stack;
+    const loc = getResolvedLocale();
+    const locReason = deferredReason ? localizeDeferredReason(deferredReason, loc) : '';
     const deferTag = isDeferred
-      ? ` · 稍后再拿${deferredReason ? `(${deferredReason})` : ''}`
+      ? ` · ${t('detail.deferredTag')}${locReason ? `(${locReason})` : ''}`
       : '';
+    const repLabel = localizeMarkerName(
+      rep.title ? `${rep.name} · ${rep.title}` : rep.name,
+      rep.itemId,
+      rep.resolvedRegion,
+      loc,
+      rep.title,
+    );
     const text =
       items.length > 1
-        ? `此处重叠 ${items.length} 项：${items
+        ? `${t('map.tooltipStackMore', { count: items.length })} ${items
             .slice(0, 3)
             .map((x, idx) => {
               const ev = itemElevations[idx] ?? repElevation;
-              return `[${formatElevationShortTag(ev)}] ${x.title || x.name}`;
+              const nm = localizeMarkerName(x.title || x.name, x.itemId, x.resolvedRegion, loc, x.title);
+              return `[${formatElevationShortTag(ev)}] ${nm}`;
             })
             .join(' / ')}`
-        : `[${formatElevationTooltipPrefix(repElevation)}] ${
-            rep.title ? `${rep.name} · ${rep.title}` : rep.name
-          }${deferTag}（右键已收集 / Alt+右键稍后再拿）`;
+        : `[${formatElevationTooltipPrefix(repElevation)}] ${repLabel}${deferTag} (${entry.stack.isCollected ? t('map.tooltipRightClickUncollect') : t('map.tooltipRightClickCollect')} / ${t('map.tooltipAltDefer')})`;
     const wasHidden = this.tooltipEl.hidden;
     if (this.lastTooltipKey === entry.stack.key && this.lastTooltipText === text && !wasHidden) {
       return;

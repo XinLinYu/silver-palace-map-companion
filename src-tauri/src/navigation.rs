@@ -35,6 +35,12 @@ pub struct NavigationStatePayload {
     pub stage_subtext: Option<String>,
     pub distance_meters: Option<u32>,
     pub auto_mode: bool,
+    #[serde(default)]
+    pub entry_id: Option<String>,
+    #[serde(default)]
+    pub entry_image: Option<String>,
+    #[serde(default)]
+    pub entry_scene_name: Option<String>,
 }
 
 impl Default for NavigationStatePayload {
@@ -66,6 +72,9 @@ impl NavigationStatePayload {
             stage_subtext: None,
             distance_meters: None,
             auto_mode: false,
+            entry_id: None,
+            entry_image: None,
+            entry_scene_name: None,
         }
     }
 }
@@ -179,13 +188,16 @@ impl NavigationEngine {
             [ref_lat, ref_lng]
         };
 
-        let mut best: Option<((u8, u8, u64), String)> = None;
+        let mut best: Option<((u8, u8, u64), &str)> = None;
 
         for marker in &pack.markers {
             if progress.collected_ids.contains(&marker.id) {
                 continue;
             }
             if hidden_set.contains(marker.item_id.as_str()) {
+                continue;
+            }
+            if config.only_with_password && marker.passwords.is_empty() {
                 continue;
             }
             if exclude_ids.contains(&marker.id) {
@@ -241,16 +253,16 @@ impl NavigationEngine {
 
             let dist_key = (dist_px.max(0.0) * 100.0).round() as u64;
             let rank = (defer_rank, bucket, dist_key);
-            let is_better = match &best {
+            let is_better = match best {
                 None => true,
-                Some((b_rank, b_id)) => rank < *b_rank || (rank == *b_rank && marker.id < *b_id),
+                Some((b_rank, b_id)) => rank < b_rank || (rank == b_rank && marker.id.as_str() < b_id),
             };
             if is_better {
-                best = Some((rank, marker.id.clone()));
+                best = Some((rank, marker.id.as_str()));
             }
         }
 
-        best.map(|(_, id)| id)
+        best.map(|(_, id)| id.to_string())
     }
 
     pub fn find_nearest(
@@ -445,6 +457,9 @@ impl NavigationEngine {
                     stage_subtext: None,
                     distance_meters: dist_m,
                     auto_mode: self.auto_mode,
+                    entry_id: None,
+                    entry_image: None,
+                    entry_scene_name: None,
                 }
             } else if player_in_same_scene {
                 NavigationStatePayload {
@@ -468,13 +483,26 @@ impl NavigationEngine {
                     stage_subtext: Some(format!("目标位于 {}", floor_label)),
                     distance_meters: None,
                     auto_mode: self.auto_mode,
+                    entry_id: None,
+                    entry_image: None,
+                    entry_scene_name: None,
                 }
             } else {
                 // Player is on surface (or another sewer): guide to nearest surface entry of target sewer
                 let ref_surface = pose_opt
                     .filter(|p| p.target_kind == "surface")
                     .map(|p| [p.lat, p.lng]);
-                let entry_pos = pick_nearest_scene_entry(pack, &ind.s, ref_surface);
+                let picked_entry = pick_nearest_scene_entry(pack, &ind.s, ref_surface);
+                let entry_pos = picked_entry.map(|(_, e)| e.pos);
+                let entry_id = picked_entry.map(|(_, e)| e.id.clone());
+                let entry_image = picked_entry.and_then(|(_, e)| {
+                    e.img
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                });
+                let entry_scene_name = picked_entry.map(|(sc, _)| sc.name.clone());
                 let dist_m = match (ref_surface, entry_pos) {
                     (Some([plat, plng]), Some([elat, elng])) => {
                         let d_px = (elat - plat).hypot(elng - plng);
@@ -507,6 +535,9 @@ impl NavigationEngine {
                     stage_subtext: Some(format!("进下水道后自动切 {}", floor_label)),
                     distance_meters: dist_m,
                     auto_mode: self.auto_mode,
+                    entry_id,
+                    entry_image,
+                    entry_scene_name,
                 }
             }
         } else {
@@ -550,6 +581,9 @@ impl NavigationEngine {
                 stage_subtext: subtext,
                 distance_meters: dist_m,
                 auto_mode: self.auto_mode,
+                entry_id: None,
+                entry_image: None,
+                entry_scene_name: None,
             }
         }
     }
@@ -570,14 +604,14 @@ fn region_key_for_pose(pose_opt: Option<&HudPoseInput>, pack: &PackData) -> Opti
         .map(|r| format!("surface:{}", r.name))
 }
 
-fn pick_nearest_scene_entry(
-    pack: &PackData,
+fn pick_nearest_scene_entry<'a>(
+    pack: &'a PackData,
     scene_id: &str,
     ref_surface: Option<[f64; 2]>,
-) -> Option<[f64; 2]> {
+) -> Option<(&'a crate::pack_loader::IndoorScene, &'a crate::pack_loader::IndoorEntry)> {
     let scene = pack.indoor.scenes.iter().find(|s| s.id == scene_id)?;
     let Some([rlat, rlng]) = ref_surface else {
-        return scene.entries.first().map(|e| e.pos);
+        return scene.entries.first().map(|e| (scene, e));
     };
     scene
         .entries
@@ -587,12 +621,12 @@ fn pick_nearest_scene_entry(
             let db = (b.pos[0] - rlat).hypot(b.pos[1] - rlng);
             da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
         })
-        .map(|e| e.pos)
+        .map(|e| (scene, e))
 }
 
 fn nearest_entry_distance(pack: &PackData, scene_id: &str, ref_surface: [f64; 2]) -> Option<f64> {
-    let pos = pick_nearest_scene_entry(pack, scene_id, Some(ref_surface))?;
-    Some((pos[0] - ref_surface[0]).hypot(pos[1] - ref_surface[1]))
+    let (_, entry) = pick_nearest_scene_entry(pack, scene_id, Some(ref_surface))?;
+    Some((entry.pos[0] - ref_surface[0]).hypot(entry.pos[1] - ref_surface[1]))
 }
 
 #[cfg(test)]
@@ -688,7 +722,7 @@ mod tests {
                         IndoorEntry {
                             id: "e_near".to_string(),
                             pos: [520.0, 520.0],
-                            img: None,
+                            img: Some("./assets/screenshots/sewer_near.webp".to_string()),
                         },
                     ],
                 }],
@@ -774,6 +808,12 @@ mod tests {
         assert_eq!(st_surface.stage_label, "先去下水道入口");
         assert_eq!(st_surface.effective_kind, "surface");
         assert_eq!(st_surface.effective_lat_lng, Some([520.0, 520.0]));
+        assert_eq!(st_surface.entry_id.as_deref(), Some("e_near"));
+        assert_eq!(
+            st_surface.entry_image.as_deref(),
+            Some("./assets/screenshots/sewer_near.webp")
+        );
+        assert_eq!(st_surface.entry_scene_name.as_deref(), Some("商业区·下水道"));
         assert!(st_surface.distance_meters.is_some());
 
         // Inside sewer_a on B1 -> prompts floor switch to B2
@@ -887,5 +927,38 @@ mod tests {
         );
         assert!(changed_on_defer);
         assert_eq!(nav.pinned_id(), None);
+    }
+
+    #[test]
+    fn nearest_honors_only_with_password_filter() {
+        let mut safe_marker = make_marker("M_SAFE", "chest_safe", "商业区", 500.0, 700.0, None);
+        safe_marker.passwords = vec!["1357".to_string()];
+        let near_plain = make_marker("M_PLAIN", "chest_gold", "商业区", 500.0, 960.0, None);
+        let pack = make_pack(vec![near_plain, safe_marker]);
+        let progress = ProgressStore::default();
+        let pose = HudPoseInput {
+            target_kind: "surface".to_string(),
+            scene_id: None,
+            floor_id: None,
+            lat: 500.0,
+            lng: 980.0,
+            heading_deg: 0.0,
+            in_room: false,
+        };
+
+        let mut cfg = AppConfig::default();
+        let mut nav = NavigationEngine::new();
+        assert_eq!(
+            nav.find_nearest(Some(&pose), &pack, &progress, &cfg).as_deref(),
+            Some("M_PLAIN")
+        );
+
+        cfg.only_with_password = true;
+        nav.clear();
+        assert_eq!(
+            nav.find_nearest(Some(&pose), &pack, &progress, &cfg).as_deref(),
+            Some("M_SAFE"),
+            "Alt+N nearest navigation must skip passwordless markers when only_with_password is active"
+        );
     }
 }

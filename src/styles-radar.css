@@ -153,7 +153,7 @@ body.radar-window-mode #app {
   min-width: 0;
 }
 
-@media (max-width: 224px) {
+@media (max-width: 236px) {
   .radar-topbar-title {
     display: none;
   }
@@ -182,8 +182,24 @@ body.radar-window-mode #app {
   font-size: 10.5px;
   font-weight: 500;
   white-space: nowrap;
+  flex-shrink: 0;
   cursor: pointer;
   transition: background-color 0.12s var(--ease-standard), color 0.12s var(--ease-standard);
+}
+
+@media (max-width: 196px) {
+  .radar-topbar {
+    padding: 4px 5px;
+  }
+
+  .radar-topbar-btns {
+    gap: 2px;
+  }
+
+  .radar-mini-btn {
+    padding: 0 4.5px;
+    font-size: 10px;
+  }
 }
 
 .radar-mini-btn:hover {

@@ -2,8 +2,21 @@ import '../styles-hud.css';
 
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
+import { getElevationShortLabel } from '../elevationLabels';
 import { elevationBadgeSvg } from '../elevationIcons';
+import {
+  getResolvedLocale,
+  loadLocalePreference,
+  localizeCompactMarkerName,
+  localizeDistanceMeters,
+  localizeDistanceTier,
+  localizeFloor,
+  localizeHudRegionLabel,
+  localizeSector,
+  t,
+} from '../i18n';
 import { iconHtml } from '../icons';
+import { invokeWithRetry } from '../ipcRetry';
 import { packAssetUrl, renderNativeMedallionHtml, setPackAssetRevision } from '../markerVisuals';
 import type {
   AccentPreset,
@@ -29,6 +42,7 @@ export class ProximityHud {
   private rootEl!: HTMLElement;
   private cardEl!: HTMLElement;
   private headerEl!: HTMLElement;
+  private titleEl!: HTMLElement;
   private regionEl!: HTMLElement;
   private statusEl!: HTMLElement;
   private conflictBannerEl!: HTMLElement;
@@ -42,6 +56,8 @@ export class ProximityHud {
   private isResizing = false;
   private noticeTimer: number | null = null;
   private geomRafPending = false;
+  private heightRafPending = false;
+  private pendingHeightSync: number | null = null;
   private pendingGeomPayload: {
     x: number;
     y: number;
@@ -95,7 +111,7 @@ export class ProximityHud {
         <div class="hud-window is-passthrough" id="hudWindow">
           <div class="hud-header" id="hudDragBar">
             <div class="hud-header-left">
-              <span class="hud-header-title">附近未收集</span>
+              <span class="hud-header-title" id="hudHeaderTitle">${escapeHtml(t('hud.title'))}</span>
               <span class="hud-header-region" id="hudRegionText"></span>
             </div>
             <span class="hud-header-badge" id="hudStatusBadge"></span>
@@ -103,10 +119,10 @@ export class ProximityHud {
           <div class="hud-conflict-banner" id="hudConflictBanner" hidden></div>
           <div class="hud-pin-host" id="hudPinHost" hidden></div>
           <div class="hud-list" id="hudList"></div>
-          <div class="hud-resize-edge is-left" data-resize="left" title="拖拽调节容器宽度"></div>
-          <div class="hud-resize-edge is-right" data-resize="right" title="拖拽调节容器宽度"></div>
-          <div class="hud-resize-edge is-bottom" data-resize="bottom" title="拖拽调节容器最大高度"></div>
-          <div class="hud-resize-grip" data-resize="corner" title="拖拽调节容器宽高（不缩放字号）">
+          <div class="hud-resize-edge is-left" data-resize="left" title="${escapeHtml(t('hud.resizeWidthTip'))}"></div>
+          <div class="hud-resize-edge is-right" data-resize="right" title="${escapeHtml(t('hud.resizeWidthTip'))}"></div>
+          <div class="hud-resize-edge is-bottom" data-resize="bottom" title="${escapeHtml(t('hud.resizeHeightTip'))}"></div>
+          <div class="hud-resize-grip" data-resize="corner" title="${escapeHtml(t('hud.resizeCornerTip'))}">
             <svg width="10" height="10" viewBox="0 0 10 10" stroke="currentColor" stroke-width="1.35" stroke-linecap="round">
               <path d="M9 3L3 9M9 6.5L6.5 9"/>
             </svg>
@@ -120,6 +136,7 @@ export class ProximityHud {
     this.rootEl = this.host.querySelector('#hudRoot') as HTMLElement;
     this.cardEl = this.host.querySelector('#hudWindow') as HTMLElement;
     this.headerEl = this.host.querySelector('#hudDragBar') as HTMLElement;
+    this.titleEl = this.host.querySelector('#hudHeaderTitle') as HTMLElement;
     this.regionEl = this.host.querySelector('#hudRegionText') as HTMLElement;
     this.statusEl = this.host.querySelector('#hudStatusBadge') as HTMLElement;
     this.conflictBannerEl = this.host.querySelector('#hudConflictBanner') as HTMLElement;
@@ -147,15 +164,35 @@ export class ProximityHud {
       this.applyTheme(ev.payload.themeMode, ev.payload.accentPreset);
     });
 
+    await listen<string>('locale-changed', async (ev) => {
+      await loadLocalePreference(ev.payload);
+      this.applyLocaleChrome();
+      this.lastPinStructureKey = '';
+      this.lastStructureKey = '';
+      this.lastUndoKey = '';
+      this.renderSnapshot();
+    });
+
     await listen<HudGeometry>('hud-geometry-reset', (ev) => {
+      if (this.isDragging || this.isResizing) return;
       this.geom = ev.payload;
+      this.lastSentVisibleHeight = ev.payload.visibleHeight;
       this.applyContainerStyle();
       this.syncNativeVisibleHeight(true);
     });
 
+    await listen<HudGeometry>('hud-geometry-updated', (ev) => {
+      if (this.isDragging || this.isResizing) return;
+      this.geom = ev.payload;
+      this.lastSentVisibleHeight = ev.payload.visibleHeight;
+      this.applyContainerStyle();
+      this.syncNativeVisibleHeight(false);
+    });
+
     await listen<string>('pack-revision-changed', (ev) => {
       setPackAssetRevision(ev.payload);
-      // Force thumbnail URLs to refresh on next render if pack images updated
+      // Force both pinned and nearby thumbnail URLs to refresh on next render
+      this.lastPinStructureKey = '';
       this.lastStructureKey = '';
       if (this.snapshot.visible) {
         this.renderSnapshot();
@@ -163,8 +200,12 @@ export class ProximityHud {
     });
 
     try {
-      const boot = await invoke<HudBootstrapPayload>('get_hud_initial_state');
+      const boot = await invokeWithRetry<HudBootstrapPayload>('get_hud_initial_state');
       this.applyTheme(boot.themeMode, boot.accentPreset);
+      if (boot.locale) {
+        await loadLocalePreference(boot.locale);
+      }
+      this.applyLocaleChrome();
       this.interactive = boot.interactive;
       this.geom = boot.geometry;
       this.lastSentVisibleHeight = boot.geometry.visibleHeight;
@@ -172,14 +213,24 @@ export class ProximityHud {
       this.applyContainerStyle();
       this.applyInteractiveClasses();
       this.renderSnapshot();
-    } catch {
-      // Initial bootstrap fallback keeps silent until first backend push
+    } catch (err) {
+      console.error('[ProximityHud] bootstrap failed:', err);
     }
   }
 
   private applyTheme(mode: ThemeMode, preset: AccentPreset): void {
     document.documentElement.dataset.theme = mode;
     document.documentElement.dataset.accent = preset;
+  }
+
+  private applyLocaleChrome(): void {
+    if (this.titleEl) this.titleEl.textContent = t('hud.title');
+    this.cardEl.querySelectorAll<HTMLElement>('[data-resize]').forEach((el) => {
+      const axis = el.dataset.resize;
+      if (axis === 'left' || axis === 'right') el.title = t('hud.resizeWidthTip');
+      else if (axis === 'bottom') el.title = t('hud.resizeHeightTip');
+      else el.title = t('hud.resizeCornerTip');
+    });
   }
 
   private applyContainerStyle(): void {
@@ -205,7 +256,7 @@ export class ProximityHud {
       return;
     }
     if (this.interactive) {
-      this.statusEl.textContent = '可互动';
+      this.statusEl.textContent = t('hud.interactive');
       this.statusEl.classList.add('is-accent');
       return;
     }
@@ -213,7 +264,7 @@ export class ProximityHud {
     const pinSlots = this.snapshot.pinned?.slotIndex !== null && this.snapshot.pinned?.slotIndex !== undefined ? 1 : 0;
     const n = pinSlots + this.snapshot.items.length;
     if (!this.snapshot.hotkeyEnabled || n === 0) {
-      this.statusEl.textContent = '穿透态';
+      this.statusEl.textContent = t('hud.passthrough');
     } else {
       const prefix = this.snapshot.hotkeyModifier || 'Alt';
       this.statusEl.textContent = n > 1 ? `${prefix}+1~${n}` : `${prefix}+1`;
@@ -239,7 +290,7 @@ export class ProximityHud {
     this.rootEl.classList.toggle('is-visible', visible);
     const hasCardBody = Boolean(pinned) || items.length > 0;
     this.cardEl.hidden = !hasCardBody;
-    this.regionEl.textContent = regionLabel;
+    this.regionEl.textContent = localizeHudRegionLabel(regionLabel, getResolvedLocale());
     this.updateHeaderBadge();
     this.renderSlotConflictBanner();
     this.renderPinnedCard(pinned);
@@ -275,19 +326,22 @@ export class ProximityHud {
       return;
     }
 
+    const loc = getResolvedLocale();
     const showKbd = this.snapshot.hotkeyEnabled && pinned.slotIndex !== null;
     const conflictSet = new Set(this.snapshot.hotkeyConflictSlots ?? []);
     const isConflict = pinned.slotIndex !== null && conflictSet.has(pinned.slotIndex);
     const key = [
+      loc,
       pinned.markerId,
       pinned.slotIndex ?? 'x',
       pinned.itemId,
       pinned.name,
       pinned.elevationLevel,
-      pinned.elevationShortLabel,
       pinned.stage,
-      pinned.stageLabel,
-      pinned.stageSubtext ?? '',
+      pinned.floorLabel ?? '',
+      pinned.entryId ?? '',
+      pinned.image ?? '',
+      pinned.noteExcerpt ?? '',
       pinned.passwords.join('/'),
       showKbd ? '1' : '0',
       isConflict ? '1' : '0',
@@ -303,45 +357,82 @@ export class ProximityHud {
     const prefix = this.snapshot.hotkeyModifier || 'Alt';
     const elevTag =
       pinned.stage === 'to_sewer_entry'
-        ? '入口'
-        : pinned.elevationLevel === 'unknown'
-          ? '存疑?'
-          : pinned.elevationShortLabel;
+        ? t('hud.sewerEntryTag')
+        : getElevationShortLabel(pinned.elevationLevel);
     const elevCls = pinned.stage === 'to_sewer_entry' ? 'is-low' : `is-${pinned.elevationLevel}`;
     const kbdHtml =
       showKbd && pinned.slotIndex !== null
         ? `<span class="hud-kbd${isConflict ? ' is-conflict' : ''}"${
-            isConflict ? ` title="${escapeHtml(`${prefix}+${pinned.slotIndex + 1} 已被其他程序占用`)}"` : ''
+            isConflict
+              ? ` title="${escapeHtml(t('hud.hotkeyOccupied', { key: `${prefix}+${pinned.slotIndex + 1}` }))}"`
+              : ''
           }>${pinned.slotIndex + 1}</span>`
         : '';
+
+    const locFloor = pinned.floorLabel ? localizeFloor(pinned.floorLabel, loc) : '';
+    const stageLabelLoc =
+      pinned.stage === 'to_sewer_entry'
+        ? t('hud.stageToSewer')
+        : pinned.stage === 'switch_floor'
+          ? t('hud.stageSwitchFloor', { floor: locFloor || pinned.stageLabel })
+          : t('hud.stageDirect');
+    const stageSubLoc =
+      pinned.stage === 'to_sewer_entry' && locFloor
+        ? t('hud.stageSewerSub', { floor: locFloor })
+        : pinned.stage === 'switch_floor' && locFloor
+          ? t('hud.stageFloorSub', { floor: locFloor })
+          : pinned.stageSubtext === '返回地表后继续追踪'
+            ? t('hud.stageReturnSurface')
+            : pinned.stageSubtext;
+    const displayName = localizeCompactMarkerName(pinned.name, pinned.itemId, loc);
 
     let subStripHtml = '';
     if (pinned.stage === 'to_sewer_entry' || pinned.stage === 'switch_floor') {
       subStripHtml = `
         <div class="hud-pin-sub is-sewer">
-          <span class="hud-pin-sub-label">${pinned.stage === 'to_sewer_entry' ? '地下入口' : '跨层提示'}</span>
-          <span class="hud-pin-sub-val">${escapeHtml(pinned.stageSubtext ?? pinned.stageLabel)}</span>
+          <span class="hud-pin-sub-label">${escapeHtml(pinned.stage === 'to_sewer_entry' ? t('hud.sewerEntryLabel') : t('hud.floorSwitchLabel'))}</span>
+          <span class="hud-pin-sub-val">${escapeHtml(stageSubLoc ?? stageLabelLoc)}</span>
         </div>
       `;
     } else if (pinned.passwords.length > 0) {
       subStripHtml = `
         <div class="hud-pwd-strip">
-          <span class="hud-pwd-label">保险箱密码</span>
+          <span class="hud-pwd-label">${escapeHtml(t('hud.pwdLabel'))}</span>
           <span class="hud-pwd-code">${escapeHtml(pinned.passwords.join(' / '))}</span>
         </div>
       `;
     }
+
+    // Compact by default; expands sewer entry / guide photo smoothly ONLY on Alt-hover (#1)
+    const pinDrawerText =
+      pinned.stage === 'to_sewer_entry'
+        ? `${t('hud.sewerHoverHint')}${pinned.entryId ? ` · #${pinned.entryId}` : ''}`
+        : (pinned.noteExcerpt ?? '');
+    const pinImgHtml = pinned.image
+      ? `<div class="hud-thumb-wrap">
+           <img class="hud-thumb-img" src="${escapeHtml(packAssetUrl(pinned.image))}" alt="" loading="lazy" draggable="false" />
+         </div>`
+      : '';
+    const pinDrawerHtml =
+      pinned.image || pinDrawerText
+        ? `<div class="hud-hover-drawer">
+             <div class="hud-hover-inner">
+               ${pinDrawerText ? `<div class="hud-note-text">${escapeHtml(pinDrawerText)}</div>` : ''}
+               ${pinImgHtml}
+             </div>
+           </div>`
+        : '';
 
     this.pinHostEl.innerHTML = `
       <div class="hud-pin-card" data-pin-marker-id="${escapeHtml(pinned.markerId)}">
         <div class="hud-pin-head">
           <div class="hud-pin-status">
             <span class="hud-pin-ic">${iconHtml('navigation', 12)}</span>
-            <span class="hud-pin-stage">${escapeHtml(pinned.stageLabel)}</span>
+            <span class="hud-pin-stage">${escapeHtml(stageLabelLoc)}</span>
           </div>
           <div class="hud-pin-actions">
-            <button type="button" class="hud-pin-act-btn" data-pin-skip="1" title="换一个最近收集品">换一个</button>
-            <button type="button" class="hud-pin-act-btn is-muted" data-pin-clear="1" title="取消追踪收集">取消</button>
+            <button type="button" class="hud-pin-act-btn" data-pin-skip="1" title="${escapeHtml(t('hud.skipTargetTip'))}">${escapeHtml(t('hud.skipTarget'))}</button>
+            <button type="button" class="hud-pin-act-btn is-muted" data-pin-clear="1" title="${escapeHtml(t('hud.cancelTrackTip'))}">${escapeHtml(t('hud.cancelTrack'))}</button>
           </div>
         </div>
         <div class="hud-row-top hud-pin-body">
@@ -349,18 +440,29 @@ export class ProximityHud {
           <span class="hud-medallion-slot">${renderNativeMedallionHtml(pinned.itemId, 26, false)}</span>
           <div class="hud-row-main">
             <div class="hud-row-headline">
-              <span class="hud-row-name" title="${escapeHtml(pinned.name)}">${escapeHtml(pinned.name)}</span>
+              <span class="hud-row-name" title="${escapeHtml(displayName)}">${escapeHtml(displayName)}</span>
               <span class="hud-elev-chip ${escapeHtml(elevCls)}">${elevationBadgeSvg(pinned.stage === 'to_sewer_entry' ? 'low' : pinned.elevationLevel, 11)}<span>${escapeHtml(elevTag)}</span></span>
             </div>
             <div class="hud-row-dir hud-pin-dir" data-dir-mode="${pinned.showArrow ? 'arrow' : 'text'}">${renderPinnedDirectionHtml(pinned)}</div>
           </div>
-          <button type="button" class="hud-check-btn" data-quick-mark="${escapeHtml(pinned.markerId)}" title="标为已收集">
+          <button type="button" class="hud-check-btn" data-quick-mark="${escapeHtml(pinned.markerId)}" title="${escapeHtml(t('hud.markCollectedTip'))}">
             ${iconHtml('check', 13)}
           </button>
         </div>
         ${subStripHtml}
+        ${pinDrawerHtml}
       </div>
     `;
+
+    this.pinHostEl.querySelectorAll<HTMLImageElement>('.hud-thumb-img').forEach((img) => {
+      img.addEventListener('error', () => {
+        const wrap = img.closest<HTMLElement>('.hud-thumb-wrap');
+        if (wrap) wrap.hidden = true;
+      });
+      img.addEventListener('load', () => {
+        this.syncNativeVisibleHeight(false);
+      });
+    });
   }
 
   private patchPinnedMetricsInPlace(pinned: ProximityHudPinnedItem): void {
@@ -372,6 +474,7 @@ export class ProximityHud {
       dirEl.innerHTML = renderPinnedDirectionHtml(pinned);
       return;
     }
+    const { dirText, distText } = resolvePinnedDirAndDist(pinned);
     if (mode === 'arrow') {
       const arrowEl = dirEl.querySelector<SVGElement>('.hud-dir-arrow');
       const labelEl = dirEl.querySelector<HTMLElement>('.hud-dir-label');
@@ -384,19 +487,16 @@ export class ProximityHud {
         arrowEl.dataset.unwrappedDeg = String(nextDeg);
         arrowEl.style.transform = `rotate(${nextDeg}deg)`;
       }
-      if (labelEl && labelEl.textContent !== pinned.dirLabel) {
-        labelEl.textContent = pinned.dirLabel;
+      if (labelEl && labelEl.textContent !== dirText) {
+        labelEl.textContent = dirText;
       }
-      const nextDist = `· ${pinned.distanceText}`;
+      const nextDist = `· ${distText}`;
       if (distEl && distEl.textContent !== nextDist) {
         distEl.textContent = nextDist;
       }
     } else {
       const span = dirEl.firstElementChild as HTMLElement | null;
-      const txt =
-        pinned.dirLabel === pinned.distanceText
-          ? pinned.dirLabel
-          : `${pinned.dirLabel} · ${pinned.distanceText}`;
+      const txt = dirText === distText ? dirText : `${dirText} · ${distText}`;
       if (span && span.textContent !== txt) {
         span.textContent = txt;
       }
@@ -412,6 +512,7 @@ export class ProximityHud {
       const metaEl = row.querySelector<HTMLElement>('.hud-row-dir');
       if (!metaEl) continue;
       const mode = item.inRoom ? 'room' : !item.showArrow || item.deadzone ? 'deadzone' : 'arrow';
+      const { dirText, tierText } = resolveItemDirAndTier(item);
       if (metaEl.dataset.dirMode === mode) {
         if (mode === 'arrow') {
           const arrowEl = metaEl.querySelector<SVGElement>('.hud-dir-arrow');
@@ -425,17 +526,17 @@ export class ProximityHud {
             arrowEl.dataset.unwrappedDeg = String(nextDeg);
             arrowEl.style.transform = `rotate(${nextDeg}deg)`;
           }
-          if (labelEl && labelEl.textContent !== item.dirLabel) {
-            labelEl.textContent = item.dirLabel;
+          if (labelEl && labelEl.textContent !== dirText) {
+            labelEl.textContent = dirText;
           }
-          const nextTier = `· ${item.distanceTier}`;
+          const nextTier = `· ${tierText}`;
           if (tierEl && tierEl.textContent !== nextTier) {
             tierEl.textContent = nextTier;
           }
         } else {
           const span = metaEl.firstElementChild as HTMLElement | null;
-          if (span && span.textContent !== item.distanceTier) {
-            span.textContent = item.distanceTier;
+          if (span && span.textContent !== tierText) {
+            span.textContent = tierText;
           }
         }
       } else {
@@ -462,28 +563,32 @@ export class ProximityHud {
     this.conflictBannerEl.hidden = false;
     this.conflictBannerEl.innerHTML = `
       <span class="hud-warn-icon">${iconHtml('alertTriangle', 12)}</span>
-      <span class="hud-warn-text">${escapeHtml(keys)} 已被占用，请在设置更换前缀</span>
+      <span class="hud-warn-text">${escapeHtml(t('hud.conflictBanner', { keys }))}</span>
     `;
   }
 
   private rebuildItemRows(items: ProximityHudItem[]): void {
+    const loc = getResolvedLocale();
     const showKbd = this.snapshot.hotkeyEnabled;
     const prefix = this.snapshot.hotkeyModifier || 'Alt';
     const conflictSet = new Set(this.snapshot.hotkeyConflictSlots ?? []);
     const html = items
       .map((item, idx) => {
         const slotIdx = item.slotIndex;
-        const elevTag = item.elevationLevel === 'unknown' ? '存疑?' : item.elevationShortLabel;
+        const elevTag = getElevationShortLabel(item.elevationLevel);
+        const displayName = localizeCompactMarkerName(item.name, item.itemId, loc);
         const isConflict = conflictSet.has(slotIdx);
         const kbdHtml = showKbd
           ? `<span class="hud-kbd${isConflict ? ' is-conflict' : ''}"${
-              isConflict ? ` title="${escapeHtml(`${prefix}+${slotIdx + 1} 已被其他程序占用`)}"` : ''
+              isConflict
+                ? ` title="${escapeHtml(t('hud.hotkeyOccupied', { key: `${prefix}+${slotIdx + 1}` }))}"`
+                : ''
             }>${slotIdx + 1}</span>`
           : '';
         const pwdHtml =
           item.passwords.length > 0
             ? `<div class="hud-pwd-strip">
-                 <span class="hud-pwd-label">保险箱密码</span>
+                 <span class="hud-pwd-label">${escapeHtml(t('hud.pwdLabel'))}</span>
                  <span class="hud-pwd-code">${escapeHtml(item.passwords.join(' / '))}</span>
                </div>`
             : '';
@@ -493,8 +598,8 @@ export class ProximityHud {
                <span class="hud-warn-text">${escapeHtml(item.warningText)}</span>
              </div>`
           : '';
-        const hasDrawer = Boolean(item.noteExcerpt || item.image || item.elevationDetailTag);
-        const drawerText = item.noteExcerpt ?? item.elevationDetailTag;
+        const drawerText = item.noteExcerpt ?? (loc === 'zh-CN' ? item.elevationDetailTag : '');
+        const hasDrawer = Boolean(drawerText || item.image);
         const imgHtml = item.image
           ? `<div class="hud-thumb-wrap">
                <img class="hud-thumb-img" src="${escapeHtml(packAssetUrl(item.image))}" alt="" loading="lazy" draggable="false" />
@@ -516,16 +621,16 @@ export class ProximityHud {
               <span class="hud-medallion-slot">${renderNativeMedallionHtml(item.itemId, 26, false)}</span>
               <div class="hud-row-main">
                 <div class="hud-row-headline">
-                  <span class="hud-row-name" title="${escapeHtml(item.name)}">${escapeHtml(item.name)}</span>
+                  <span class="hud-row-name" title="${escapeHtml(displayName)}">${escapeHtml(displayName)}</span>
                   <span class="hud-elev-chip is-${escapeHtml(item.elevationLevel)}">${elevationBadgeSvg(item.elevationLevel, 11)}<span>${escapeHtml(elevTag)}</span></span>
                 </div>
                 <div class="hud-row-dir" data-dir-mode="${item.inRoom ? 'room' : !item.showArrow || item.deadzone ? 'deadzone' : 'arrow'}">${renderDirectionHtml(item)}</div>
               </div>
               <div class="hud-row-act-group">
-                <button type="button" class="hud-defer-btn${item.isDeferred ? ' is-active' : ''}" data-quick-defer="${escapeHtml(item.id)}" data-currently-deferred="${item.isDeferred ? '1' : '0'}" title="${item.isDeferred ? '取消稍后再拿' : '稍后再拿（暂不提醒）'}">
+                <button type="button" class="hud-defer-btn${item.isDeferred ? ' is-active' : ''}" data-quick-defer="${escapeHtml(item.id)}" data-currently-deferred="${item.isDeferred ? '1' : '0'}" title="${escapeHtml(item.isDeferred ? t('hud.undeferTip') : t('hud.deferTip'))}">
                   ${iconHtml('clock', 12)}
                 </button>
-                <button type="button" class="hud-check-btn" data-quick-mark="${escapeHtml(item.id)}" title="标为已收集">
+                <button type="button" class="hud-check-btn" data-quick-mark="${escapeHtml(item.id)}" title="${escapeHtml(t('hud.markCollectedTip'))}">
                   ${iconHtml('check', 13)}
                 </button>
               </div>
@@ -552,9 +657,10 @@ export class ProximityHud {
   }
 
   private renderUndoBar(undo: ProximityHudPayload['undo']): void {
+    const loc = getResolvedLocale();
     const undoConflict = Boolean(this.snapshot.hotkeyEnabled && this.snapshot.undoHotkeyConflict);
     const undoKey = undo
-      ? `${undo.markerId}:${undo.expiresAtMs}:${this.snapshot.hotkeyEnabled}:${this.snapshot.hotkeyModifier}:${undoConflict ? 1 : 0}`
+      ? `${loc}:${undo.markerId}:${undo.expiresAtMs}:${this.snapshot.hotkeyEnabled}:${this.snapshot.hotkeyModifier}:${undoConflict ? 1 : 0}`
       : 'none';
     if (undoKey === this.lastUndoKey) return;
     this.lastUndoKey = undoKey;
@@ -567,21 +673,23 @@ export class ProximityHud {
 
     const prefix = this.snapshot.hotkeyModifier || 'Alt';
     const btnLabel = !this.snapshot.hotkeyEnabled
-      ? '撤销'
+      ? t('hud.undoPlain')
       : undoConflict
-        ? '点此撤销'
-        : `${prefix}+X 撤销`;
+        ? t('hud.undoClick')
+        : t('hud.undoHotkey', { prefix });
     const conflictHtml = undoConflict
       ? `<div class="hud-undo-conflict">
            <span class="hud-warn-icon">${iconHtml('alertTriangle', 12)}</span>
-           <span>${escapeHtml(prefix)}+X 已被占用，可在设置切换前缀</span>
+           <span class="hud-warn-text">${escapeHtml(t('hud.undoConflict', { prefix }))}</span>
          </div>`
       : '';
+    const undoElev = getElevationShortLabel(undo.elevationLevel);
+    const undoName = localizeCompactMarkerName(undo.name, undo.itemId ?? '', loc);
     this.undoHostEl.hidden = false;
     this.undoHostEl.innerHTML = `
       <div class="hud-undo-bar${undoConflict ? ' is-conflict' : ''}">
         <div class="hud-undo-main">
-          <span class="hud-undo-text">已标 <strong>[${escapeHtml(undo.elevationShortLabel)}] ${escapeHtml(undo.name)}</strong></span>
+          <span class="hud-undo-text">${escapeHtml(t('hud.undoPrefix'))} <strong>[${escapeHtml(undoElev)}] ${escapeHtml(undoName)}</strong></span>
           <button type="button" class="hud-undo-btn" id="btnHudUndo">${escapeHtml(btnLabel)}</button>
         </div>
         ${conflictHtml}
@@ -627,21 +735,42 @@ export class ProximityHud {
   }
 
   private syncNativeVisibleHeight(force: boolean): void {
-    if (!this.snapshot.visible && !force) return;
+    if ((!this.snapshot.visible && !force) || this.isDragging || this.isResizing) return;
     const nextH = this.computeDesiredVisibleHeight();
     if (!force && Math.abs(nextH - this.lastSentVisibleHeight) < 2) {
       return;
     }
     this.lastSentVisibleHeight = nextH;
-    this.scheduleGeometrySync({
-      x: this.geom.x,
-      y: this.geom.y,
-      width: this.geom.width,
-      maxHeight: this.geom.maxHeight,
-      visibleHeight: nextH,
-      persist: false,
-      resizing: this.isResizing,
+    this.pendingHeightSync = nextH;
+    if (this.heightRafPending) return;
+    this.heightRafPending = true;
+    requestAnimationFrame(() => {
+      this.heightRafPending = false;
+      this.flushHeightSync();
     });
+  }
+
+  private flushHeightSync(): void {
+    if (this.isDragging || this.isResizing) {
+      this.pendingHeightSync = null;
+      return;
+    }
+    const desiredH = this.pendingHeightSync;
+    if (desiredH === null) return;
+    this.pendingHeightSync = null;
+    void invoke<HudGeometry>('hud_sync_height', {
+      visibleHeight: Math.round(desiredH),
+    })
+      .then((res) => {
+        if (res && !this.isDragging && !this.isResizing) {
+          this.geom = res;
+          this.lastSentVisibleHeight = res.visibleHeight;
+          this.applyContainerStyle();
+        }
+      })
+      .catch(() => {
+        // Ignore transient IPC cancellation
+      });
   }
 
   private scheduleGeometrySync(payload: {
@@ -680,13 +809,13 @@ export class ProximityHud {
       resizing: req.resizing,
     })
       .then((res) => {
-        if (!this.isDragging && !this.isResizing) {
+        if (res && !this.isDragging && !this.isResizing) {
           this.geom = res;
           this.lastSentVisibleHeight = res.visibleHeight;
           this.applyContainerStyle();
         }
-        if (req.persist && res.avoidedMinimap) {
-          this.showInlineNotice('已自动避让游戏左上角小地图区域');
+        if (req.persist && res?.avoidedMinimap) {
+          this.showInlineNotice(t('hud.avoidedMinimap'));
         }
       })
       .catch(() => {
@@ -740,7 +869,7 @@ export class ProximityHud {
             deferred: !wasDeferred,
             reason: null,
           }).then(() => {
-            this.showInlineNotice(wasDeferred ? '已取消「稍后再拿」' : '已标记「稍后再拿」');
+            this.showInlineNotice(wasDeferred ? t('hud.undeferredNotice') : t('hud.deferredNotice'));
           });
         }
         return;
@@ -923,30 +1052,60 @@ export class ProximityHud {
   }
 }
 
+function resolveItemDirAndTier(item: ProximityHudItem): { dirText: string; tierText: string } {
+  const loc = getResolvedLocale();
+  const tierText = localizeDistanceTier(item.distanceTierKey, item.distanceTier, loc);
+  const dirText = item.inRoom
+    ? getElevationShortLabel('indoor')
+    : item.deadzone
+      ? localizeDistanceTier('right_here', item.dirLabel, loc)
+      : localizeSector(item.sectorIdx, item.dirLabel, loc);
+  return { dirText, tierText };
+}
+
+function resolvePinnedDirAndDist(pinned: ProximityHudPinnedItem): { dirText: string; distText: string } {
+  const loc = getResolvedLocale();
+  const distText = localizeDistanceMeters(pinned.distanceMeters, pinned.distanceText, loc);
+  let dirText = pinned.dirLabel;
+  if (pinned.showArrow) {
+    dirText = localizeSector(pinned.sectorIdx, pinned.dirLabel, loc);
+  } else if (pinned.stage === 'switch_floor') {
+    dirText = pinned.floorLabel
+      ? t('hud.stageSwitchFloor', { floor: localizeFloor(pinned.floorLabel, loc) })
+      : t('hud.switchFloorShort');
+  } else if (pinned.dirLabel === '就在附近') {
+    dirText = localizeDistanceTier('right_here', pinned.dirLabel, loc);
+  } else if (pinned.dirLabel === '室内') {
+    dirText = getElevationShortLabel('indoor');
+  } else if (pinned.dirLabel === '跨层目标') {
+    dirText = t('hud.crossLayer');
+  }
+  return { dirText, distText };
+}
+
 function renderDirectionHtml(item: ProximityHudItem): string {
+  const { dirText, tierText } = resolveItemDirAndTier(item);
   if (item.inRoom) {
-    return `<span class="hud-tier-muted">${escapeHtml(item.distanceTier)}</span>`;
+    return `<span class="hud-tier-muted">${escapeHtml(tierText)}</span>`;
   }
   if (!item.showArrow || item.deadzone) {
-    return `<span class="hud-tier-strong">${escapeHtml(item.distanceTier)}</span>`;
+    return `<span class="hud-tier-strong">${escapeHtml(tierText)}</span>`;
   }
   return `
     <span class="hud-dir-accent">
       <svg class="hud-dir-arrow" data-unwrapped-deg="${item.relDeg}" width="11" height="11" viewBox="0 0 16 16" style="transform:rotate(${item.relDeg}deg);" fill="currentColor" aria-hidden="true">
         <path d="M8 2.2L12.6 13.2L8 10.6L3.4 13.2Z"/>
       </svg>
-      <span class="hud-dir-label">${escapeHtml(item.dirLabel)}</span>
+      <span class="hud-dir-label">${escapeHtml(dirText)}</span>
     </span>
-    <span class="hud-tier-sep">· ${escapeHtml(item.distanceTier)}</span>
+    <span class="hud-tier-sep">· ${escapeHtml(tierText)}</span>
   `;
 }
 
 function renderPinnedDirectionHtml(pinned: ProximityHudPinnedItem): string {
+  const { dirText, distText } = resolvePinnedDirAndDist(pinned);
   if (!pinned.showArrow) {
-    const txt =
-      pinned.dirLabel === pinned.distanceText
-        ? pinned.dirLabel
-        : `${pinned.dirLabel} · ${pinned.distanceText}`;
+    const txt = dirText === distText ? dirText : `${dirText} · ${distText}`;
     return `<span class="hud-tier-strong">${escapeHtml(txt)}</span>`;
   }
   return `
@@ -954,14 +1113,15 @@ function renderPinnedDirectionHtml(pinned: ProximityHudPinnedItem): string {
       <svg class="hud-dir-arrow" data-unwrapped-deg="${pinned.relDeg}" width="11" height="11" viewBox="0 0 16 16" style="transform:rotate(${pinned.relDeg}deg);" fill="currentColor" aria-hidden="true">
         <path d="M8 2.2L12.6 13.2L8 10.6L3.4 13.2Z"/>
       </svg>
-      <span class="hud-dir-label">${escapeHtml(pinned.dirLabel)}</span>
+      <span class="hud-dir-label">${escapeHtml(dirText)}</span>
     </span>
-    <span class="hud-tier-sep">· ${escapeHtml(pinned.distanceText)}</span>
+    <span class="hud-tier-sep">· ${escapeHtml(distText)}</span>
   `;
 }
 
 function buildStructureKey(snap: ProximityHudPayload): string {
   const parts = [
+    getResolvedLocale(),
     snap.hotkeyEnabled ? '1' : '0',
     snap.hotkeyModifier,
     (snap.hotkeyConflictSlots ?? []).join(','),

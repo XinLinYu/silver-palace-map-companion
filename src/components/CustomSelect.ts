@@ -279,6 +279,21 @@ export class CustomSelect {
     }
   }
 
+  public setLabels(labels: { ariaLabel?: string; title?: string; placeholder?: string }): void {
+    if (labels.ariaLabel !== undefined) {
+      this.config.ariaLabel = labels.ariaLabel;
+      this.triggerEl.setAttribute('aria-label', labels.ariaLabel);
+      this.menuEl.setAttribute('aria-label', labels.ariaLabel);
+    }
+    if (labels.title !== undefined) {
+      this.config.title = labels.title;
+    }
+    if (labels.placeholder !== undefined) {
+      this.config.placeholder = labels.placeholder;
+    }
+    this.syncSelectionVisuals();
+  }
+
   public repositionIfOpen(): void {
     if (this.open && !this.menuEl.hidden) {
       this.clampMenu();

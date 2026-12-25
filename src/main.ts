@@ -4,6 +4,7 @@ const params = new URLSearchParams(window.location.search);
 const isStandalonePillWindow = params.get('pill') === '1';
 const isStandaloneHudWindow = params.get('hud') === '1';
 const isStandaloneRadarWindow = params.get('radar') === '1';
+const isStandalonePeekWindow = params.get('peek') === '1';
 
 if (isStandalonePillWindow) {
   document.documentElement.classList.add('pill-window-mode');
@@ -51,9 +52,27 @@ if (isStandalonePillWindow) {
     if (!host) return;
     new FloatingMinimap(host);
   });
-} else {
-  void import('./SilverPalaceApp').then(({ SilverPalaceApp }) => {
-    const app = new SilverPalaceApp();
-    void app.mount();
+} else if (isStandalonePeekWindow) {
+  document.documentElement.classList.add('peek-window-mode');
+  document.body.classList.add('peek-window-mode');
+  document.documentElement.style.background = 'transparent';
+  document.body.style.background = 'transparent';
+  // Keep the standalone Quick Peek guide-photo WebView2 process ultra-lightweight.
+  void import('./components/QuickPeek').then(({ QuickPeekOverlay }) => {
+    const root = document.getElementById('app');
+    if (!root) return;
+    root.innerHTML = '<div id="quickPeekHost"></div>';
+    const host = root.querySelector<HTMLElement>('#quickPeekHost');
+    if (!host) return;
+    new QuickPeekOverlay(host);
   });
+} else {
+  void import('./SilverPalaceApp')
+    .then(({ SilverPalaceApp }) => {
+      const app = new SilverPalaceApp();
+      return app.mount();
+    })
+    .catch((err) => {
+      console.error('[SilverPalaceApp] mount failed:', err);
+    });
 }

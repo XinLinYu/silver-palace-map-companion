@@ -5,6 +5,13 @@ import {
   type PickedMarkerSpotlight,
 } from './CanvasMarkerLayer';
 import { matchesElevationFilter, resolveMarkerElevation } from './elevation';
+import {
+  getResolvedLocale,
+  localizeDistrict,
+  localizeSewerScene,
+  localizeSewerShortName,
+  t,
+} from './i18n';
 import { getVisualSpec, packAssetUrl } from './markerVisuals';
 import {
   STACK_MERGE_RADIUS_PX,
@@ -32,6 +39,7 @@ export interface MapCanvasCallbacks {
   onViewChange: (view: ActiveMapView) => void;
   onBoxSelectMarkers: (ids: string[]) => void;
   onFollowLockChange: (locked: boolean, hasPose: boolean) => void;
+  onOpenSewerEntryLightbox?: (imgUrl: string) => void;
 }
 
 export class MapCanvas {
@@ -73,6 +81,7 @@ export class MapCanvas {
   private customNotes: Record<string, string> = {};
   private showElevationBadges = true;
   private elevationFilter: ElevationFilter = 'all';
+  private onlyWithPassword = false;
   private searchQuery = '';
   private searchMatchIdSet: ReadonlySet<string> | null = null;
   private selectedId: string | null = null;
@@ -82,6 +91,8 @@ export class MapCanvas {
   private activeImgW = 6144;
   private activeImgH = 4096;
   private searchHaystackById = new Map<string, string>();
+  private markerLatLngById = new Map<string, L.LatLng>();
+  private lastRumorKey = '';
   private surfaceMarkers: MarkerRecord[] = [];
   private indoorMarkersByKey = new Map<string, MarkerRecord[]>();
   private preloadedFloorUrls = new Set<string>();
@@ -120,6 +131,12 @@ export class MapCanvas {
   // Shift+Drag box selection state
   private boxRectEl: HTMLDivElement | null = null;
   private boxStart: { x: number; y: number } | null = null;
+
+  // Sewer entrance hover real-photo preview card (#1)
+  private sewerPreviewEl: HTMLDivElement;
+  private sewerPreviewOpenTimer: number | null = null;
+  private sewerPreviewHideTimer: number | null = null;
+  private hoveredSewerEntryKey: string | null = null;
 
   constructor(container: HTMLElement, callbacks: MapCanvasCallbacks) {
     this.container = container;
@@ -246,7 +263,16 @@ export class MapCanvas {
     this.map.on('dragstart', () => {
       this.clearSyncViewportLock();
       this.unlockFollowByUser();
+      this.hideSewerEntryPreview(true);
     });
+    this.map.on('movestart zoomstart', () => {
+      this.hideSewerEntryPreview(true);
+    });
+
+    this.sewerPreviewEl = document.createElement('div');
+    this.sewerPreviewEl.className = 'sewer-entry-preview';
+    this.sewerPreviewEl.hidden = true;
+    (this.container.parentElement ?? this.container).appendChild(this.sewerPreviewEl);
   }
 
   private notifyFollowState(): void {
@@ -654,6 +680,14 @@ export class MapCanvas {
 
   private rebuildLayerMarkerPartitions(pack: PackData): void {
     this.searchHaystackById.clear();
+    this.markerLatLngById.clear();
+    this.lastRumorKey = '';
+    const floorHeightByKey = new Map<string, number>();
+    for (const sc of pack.indoor.scenes) {
+      for (const fl of sc.floors) {
+        floorHeightByKey.set(`${sc.id}::${fl.id}`, fl.h);
+      }
+    }
     const surface: MarkerRecord[] = [];
     const indoorMap = new Map<string, MarkerRecord[]>();
     for (let i = 0; i < pack.markers.length; i++) {
@@ -661,6 +695,7 @@ export class MapCanvas {
       this.searchHaystackById.set(m.id, buildMarkerStaticHaystack(m));
       if (!m.indoor) {
         surface.push(m);
+        this.markerLatLngById.set(m.id, L.latLng(m.pos[0], m.pos[1]));
       } else {
         const key = `${m.indoor.s}::${m.indoor.f}`;
         let list = indoorMap.get(key);
@@ -669,6 +704,10 @@ export class MapCanvas {
           indoorMap.set(key, list);
         }
         list.push(m);
+        const fh = floorHeightByKey.get(key);
+        if (fh !== undefined) {
+          this.markerLatLngById.set(m.id, L.latLng(fh - m.indoor.y, m.indoor.x));
+        }
       }
     }
     this.surfaceMarkers = surface;
@@ -864,6 +903,7 @@ export class MapCanvas {
     customNotes?: Record<string, string>;
     showElevationBadges: boolean;
     elevationFilter: ElevationFilter;
+    onlyWithPassword?: boolean;
     searchQuery: string;
     searchMatchIdSet?: ReadonlySet<string> | null;
     selectedId: string | null;
@@ -875,6 +915,7 @@ export class MapCanvas {
     this.customNotes = opts.customNotes ?? {};
     this.showElevationBadges = opts.showElevationBadges;
     this.elevationFilter = opts.elevationFilter;
+    this.onlyWithPassword = Boolean(opts.onlyWithPassword);
     this.searchQuery = opts.searchQuery.trim().toLowerCase();
     this.searchMatchIdSet = opts.searchMatchIdSet ?? null;
     this.selectedId = opts.selectedId;
@@ -924,9 +965,23 @@ export class MapCanvas {
       if (!this.onlyDeferred && !matchesElevationFilter(elev.level, this.elevationFilter) && m.id !== this.selectedId) {
         continue;
       }
+      if (!this.onlyDeferred && this.onlyWithPassword && m.passwords.length === 0 && m.id !== this.selectedId) {
+        continue;
+      }
       return true;
     }
     return false;
+  }
+
+  /** Re-renders locale-dependent surface labels, sewer entry badges, and marker hover text. */
+  public refreshLocale(): void {
+    this.hideSewerEntryPreview(true);
+    if (this.activeView.kind === 'surface') {
+      this.regionLayer.clearLayers();
+      this.renderSurfaceDistricts();
+      this.renderSewerEntries();
+    }
+    this.renderMarkers();
   }
 
   private cancelPendingFitWhole(): void {
@@ -1132,24 +1187,134 @@ export class MapCanvas {
         sLng += p[1];
       }
       const center: L.LatLngExpression = [sLat / reg.points.length, sLng / reg.points.length];
+      const loc = getResolvedLocale();
       L.marker(center, {
         pane: 'districtLabelPane',
         interactive: false,
         icon: L.divIcon({
           className: '',
-          html: `<div class="sp-district-label">${escapeHtml(reg.name)}</div>`,
+          html: `<div class="sp-district-label">${escapeHtml(localizeDistrict(reg.name, loc))}</div>`,
           iconSize: [0, 0],
         }),
       }).addTo(this.regionLayer);
     }
   }
 
+  private scheduleSewerEntryPreview(
+    scene: IndoorScene,
+    entry: IndoorScene['entries'][number],
+    anchorLatLng: [number, number],
+  ): void {
+    if (this.sewerPreviewHideTimer !== null) {
+      window.clearTimeout(this.sewerPreviewHideTimer);
+      this.sewerPreviewHideTimer = null;
+    }
+    if (this.sewerPreviewOpenTimer !== null) {
+      window.clearTimeout(this.sewerPreviewOpenTimer);
+      this.sewerPreviewOpenTimer = null;
+    }
+    // If already showing a card, switch smoothly right away; otherwise wait 75ms to avoid brush-over flicker
+    if (!this.sewerPreviewEl.hidden) {
+      this.showSewerEntryPreview(scene, entry, anchorLatLng);
+      return;
+    }
+    this.sewerPreviewOpenTimer = window.setTimeout(() => {
+      this.sewerPreviewOpenTimer = null;
+      this.showSewerEntryPreview(scene, entry, anchorLatLng);
+    }, 75);
+  }
+
+  private showSewerEntryPreview(
+    scene: IndoorScene,
+    entry: IndoorScene['entries'][number],
+    anchorLatLng: [number, number],
+  ): void {
+    if (this.sewerPreviewHideTimer !== null) {
+      window.clearTimeout(this.sewerPreviewHideTimer);
+      this.sewerPreviewHideTimer = null;
+    }
+    if (this.sewerPreviewOpenTimer !== null) {
+      window.clearTimeout(this.sewerPreviewOpenTimer);
+      this.sewerPreviewOpenTimer = null;
+    }
+    const loc = getResolvedLocale();
+    const sceneLabel = localizeSewerScene(scene.id, scene.name, loc);
+    const imgUrl = entry.img ? packAssetUrl(entry.img) : null;
+    const key = `${scene.id}:${entry.id}:${loc}`;
+    if (this.hoveredSewerEntryKey !== key || this.sewerPreviewEl.hidden) {
+      this.hoveredSewerEntryKey = key;
+      const imgBlock = imgUrl
+        ? `<div class="sewer-preview-img-wrap">
+             <img class="sewer-preview-img" src="${escapeHtml(imgUrl)}" alt="${escapeHtml(sceneLabel)}" decoding="async" />
+           </div>`
+        : '';
+      this.sewerPreviewEl.innerHTML = `
+        <div class="sewer-preview-head">
+          <span class="sewer-preview-title">${escapeHtml(sceneLabel)}</span>
+          <span class="sewer-preview-id">#${escapeHtml(entry.id)}</span>
+        </div>
+        ${imgBlock}
+        <div class="sewer-preview-foot">${escapeHtml(t('map.sewerPreviewHint'))}</div>
+      `;
+      const imgEl = this.sewerPreviewEl.querySelector<HTMLImageElement>('.sewer-preview-img');
+      if (imgEl) {
+        imgEl.addEventListener('error', () => {
+          const wrap = imgEl.closest<HTMLElement>('.sewer-preview-img-wrap');
+          if (wrap) wrap.hidden = true;
+        });
+      }
+    }
+
+    this.sewerPreviewEl.hidden = false;
+    const pt = this.map.latLngToContainerPoint(L.latLng(anchorLatLng[0], anchorLatLng[1]));
+    const hostRect = (this.container.parentElement ?? this.container).getBoundingClientRect();
+    const cardW = this.sewerPreviewEl.offsetWidth || 248;
+    const cardH = this.sewerPreviewEl.offsetHeight || (imgUrl ? 196 : 64);
+    const margin = 12;
+    const left = Math.max(margin, Math.min(hostRect.width - cardW - margin, pt.x - cardW * 0.5));
+    const aboveY = pt.y - cardH - 22;
+    const top =
+      aboveY >= margin
+        ? aboveY
+        : Math.min(hostRect.height - cardH - margin, pt.y + 22);
+    this.sewerPreviewEl.style.left = `${Math.round(left)}px`;
+    this.sewerPreviewEl.style.top = `${Math.round(Math.max(margin, top))}px`;
+    this.sewerPreviewEl.classList.add('is-open');
+  }
+
+  private hideSewerEntryPreview(immediate = false): void {
+    if (this.sewerPreviewOpenTimer !== null) {
+      window.clearTimeout(this.sewerPreviewOpenTimer);
+      this.sewerPreviewOpenTimer = null;
+    }
+    if (this.sewerPreviewHideTimer !== null) {
+      window.clearTimeout(this.sewerPreviewHideTimer);
+      this.sewerPreviewHideTimer = null;
+    }
+    if (immediate) {
+      this.hoveredSewerEntryKey = null;
+      this.sewerPreviewEl.classList.remove('is-open');
+      this.sewerPreviewEl.hidden = true;
+      return;
+    }
+    this.sewerPreviewHideTimer = window.setTimeout(() => {
+      this.sewerPreviewHideTimer = null;
+      this.hoveredSewerEntryKey = null;
+      this.sewerPreviewEl.classList.remove('is-open');
+      this.sewerPreviewEl.hidden = true;
+    }, 90);
+  }
+
   private renderSewerEntries(): void {
     this.entryLayer.clearLayers();
+    this.hideSewerEntryPreview(true);
     if (!this.pack) return;
+    const loc = getResolvedLocale();
     for (const scene of this.pack.indoor.scenes) {
       const firstFloor = scene.floors[0];
       if (!firstFloor) continue;
+      const shortName = localizeSewerShortName(scene.id, scene.name, loc);
+      const fullName = localizeSewerScene(scene.id, scene.name, loc);
       for (const entry of scene.entries) {
         if (
           this.activeSyncedBounds &&
@@ -1160,14 +1325,29 @@ export class MapCanvas {
         const m = L.marker(entry.pos, {
           icon: L.divIcon({
             className: '',
-            html: `<div class="sp-sewer-entry" title="点击进入${escapeHtml(scene.name)}">下水道 · ${escapeHtml(scene.name.replace('·下水道', ''))}</div>`,
+            html: `<div class="sp-sewer-entry" title="${escapeHtml(t('map.sewerBadgeTitle', { name: fullName }))}">${escapeHtml(t('map.sewerBadge', { name: shortName }))}</div>`,
             iconSize: [0, 0],
           }),
           zIndexOffset: 200,
         });
         m.on('click', (ev) => {
           L.DomEvent.stopPropagation(ev);
+          this.hideSewerEntryPreview(true);
           this.setView({ kind: 'indoor', sceneId: scene.id, floorId: firstFloor.id }, true, true);
+        });
+        m.on('mouseover', () => {
+          this.scheduleSewerEntryPreview(scene, entry, entry.pos);
+        });
+        m.on('mouseout', () => {
+          this.hideSewerEntryPreview(false);
+        });
+        m.on('contextmenu', (ev) => {
+          L.DomEvent.preventDefault(ev.originalEvent);
+          L.DomEvent.stopPropagation(ev);
+          this.hideSewerEntryPreview(true);
+          if (entry.img && this.callbacks.onOpenSewerEntryLightbox) {
+            this.callbacks.onOpenSewerEntryLightbox(packAssetUrl(entry.img));
+          }
         });
         m.addTo(this.entryLayer);
       }
@@ -1175,9 +1355,12 @@ export class MapCanvas {
   }
 
   public renderMarkers(): void {
-    this.rumorLayer.clearLayers();
     this.visibleMarkersMap.clear();
     if (!this.pack) {
+      if (this.lastRumorKey !== '') {
+        this.rumorLayer.clearLayers();
+        this.lastRumorKey = '';
+      }
       this.lastRenderedStacks = [];
       this.markerCanvas.setData([], null);
       return;
@@ -1188,10 +1371,15 @@ export class MapCanvas {
         ? this.findFloor(this.activeView.sceneId, this.activeView.floorId)
         : undefined;
 
-    const visibleEntries: { marker: MarkerRecord; latLng: L.LatLng }[] = [];
+    const visibleEntries: { marker: MarkerRecord; latLng: L.LatLng; elev: ReturnType<typeof resolveMarkerElevation> }[] = [];
+    const visibleRumorMarkers: MarkerRecord[] = [];
     const layerMarkers = this.getActiveLayerMarkers();
     const isSurface = this.activeView.kind === 'surface';
     if (!isSurface && !currentFloor) {
+      if (this.lastRumorKey !== '') {
+        this.rumorLayer.clearLayers();
+        this.lastRumorKey = '';
+      }
       this.lastRenderedStacks = [];
       this.markerCanvas.setData([], this.selectedId);
       return;
@@ -1199,9 +1387,11 @@ export class MapCanvas {
 
     for (let i = 0; i < layerMarkers.length; i++) {
       const m = layerMarkers[i];
-      const latLng = isSurface
-        ? L.latLng(m.pos[0], m.pos[1])
-        : L.latLng(currentFloor!.h - m.indoor!.y, m.indoor!.x);
+      const latLng =
+        this.markerLatLngById.get(m.id) ??
+        (isSurface
+          ? L.latLng(m.pos[0], m.pos[1])
+          : L.latLng(currentFloor!.h - m.indoor!.y, m.indoor!.x));
 
       const isGuideShowcase = this.guideShowcaseOverride?.markerId === m.id;
 
@@ -1254,8 +1444,35 @@ export class MapCanvas {
         continue;
       }
 
-      if (m.range && m.range.length === 2 && this.activeView.kind === 'surface') {
-        L.rectangle(m.range as L.LatLngBoundsExpression, {
+      if (
+        !isGuideShowcase &&
+        !this.onlyDeferred &&
+        this.onlyWithPassword &&
+        m.passwords.length === 0 &&
+        m.id !== this.selectedId
+      ) {
+        continue;
+      }
+
+      if (m.range && m.range.length === 2 && isSurface) {
+        visibleRumorMarkers.push(m);
+      }
+
+      const entry = { marker: m, latLng, elev };
+      this.visibleMarkersMap.set(m.id, entry);
+      visibleEntries.push(entry);
+    }
+
+    const nextRumorKey =
+      visibleRumorMarkers.length === 0
+        ? ''
+        : visibleRumorMarkers.map((rm) => rm.id).join(',');
+    if (nextRumorKey !== this.lastRumorKey) {
+      this.rumorLayer.clearLayers();
+      this.lastRumorKey = nextRumorKey;
+      for (let i = 0; i < visibleRumorMarkers.length; i++) {
+        const rm = visibleRumorMarkers[i];
+        L.rectangle(rm.range as L.LatLngBoundsExpression, {
           renderer: this.vectorRenderer,
           color: '#60a5fa',
           weight: 1.4,
@@ -1265,10 +1482,6 @@ export class MapCanvas {
           interactive: false,
         }).addTo(this.rumorLayer);
       }
-
-      const entry = { marker: m, latLng };
-      this.visibleMarkersMap.set(m.id, entry);
-      visibleEntries.push(entry);
     }
 
     const clusters = clusterByRadius(
@@ -1281,12 +1494,12 @@ export class MapCanvas {
 
     const stacks: MarkerStack[] = [];
     for (const cluster of clusters) {
-      // Order co-located stacked markers from highest elevation to lowest
+      // Order co-located stacked markers from highest elevation to lowest (reusing cached elev)
       const sortedPairs = cluster.items
         .map((entry, idx) => ({
           entry,
           idx,
-          elev: resolveMarkerElevation(entry.marker, this.elevationOverrides),
+          elev: entry.elev,
         }))
         .sort((a, b) =>
           b.elev.sortRank !== a.elev.sortRank ? b.elev.sortRank - a.elev.sortRank : a.idx - b.idx,

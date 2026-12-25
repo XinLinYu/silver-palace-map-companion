@@ -2,7 +2,10 @@ import '../styles-pill.css';
 
 import { listen } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
+import { loadLocalePreference, t } from '../i18n';
 import { brandEmblemSvg } from '../icons';
+import { invokeWithRetry } from '../ipcRetry';
+import type { PillBootstrapPayload } from '../types';
 
 export class MiniPill {
   private el: HTMLElement;
@@ -29,6 +32,22 @@ export class MiniPill {
       if (!btn) return;
       this.playAppearAnimation(btn);
     });
+
+    void listen<string>('locale-changed', async (ev) => {
+      await loadLocalePreference(ev.payload);
+      const btn = this.el.querySelector<HTMLElement>('#miniPillOrb');
+      if (btn) btn.title = t('pill.orbTip');
+    });
+
+    void invokeWithRetry<PillBootstrapPayload>('get_pill_initial_state')
+      .then(async (boot) => {
+        await loadLocalePreference(boot.locale);
+        const btn = this.el.querySelector<HTMLElement>('#miniPillOrb');
+        if (btn) btn.title = t('pill.orbTip');
+      })
+      .catch((err) => {
+        console.error('[MiniPill] bootstrap failed:', err);
+      });
   }
 
   private playAppearAnimation(btn: HTMLElement): void {
@@ -66,7 +85,7 @@ export class MiniPill {
     this.el.hidden = false;
     this.el.innerHTML = `
       <div class="mini-pill-root">
-        <button type="button" class="mini-pill-orb ${this.interactive ? 'is-interactive' : ''}" id="miniPillOrb" title="点击展开地图并居中当前位置 · 拖动调整停靠位置">
+        <button type="button" class="mini-pill-orb ${this.interactive ? 'is-interactive' : ''}" id="miniPillOrb" title="${t('pill.orbTip')}">
           ${brandEmblemSvg(36)}
         </button>
       </div>

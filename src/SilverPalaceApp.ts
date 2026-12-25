@@ -18,13 +18,29 @@ import {
   type FeatureGuideStep,
   type SpotlightTargetRect,
 } from './components/FeatureGuide';
-import { SidebarFilter, type FilterPreset } from './components/SidebarFilter';
+import { QuickFilterBar } from './components/QuickFilterBar';
+import {
+  MAX_CUSTOM_FILTER_PRESETS,
+  SidebarFilter,
+  type FilterPreset,
+} from './components/SidebarFilter';
 import { TopToolbar } from './components/TopToolbar';
 import {
-  ELEVATION_SHORT_LABELS,
+  getElevationShortLabel,
   resolveMarkerElevation,
 } from './elevation';
+import {
+  getResolvedLocale,
+  loadLocalePreference,
+  localizeDeferredReason,
+  localizeDistrict,
+  localizeFloor,
+  localizeMarkerName,
+  localizeSewerScene,
+  t,
+} from './i18n';
 import { iconHtml } from './icons';
+import { invokeWithRetry } from './ipcRetry';
 import { MapCanvas } from './MapCanvas';
 import {
   DEFAULT_HIDDEN_REFRESHABLE_ITEMS,
@@ -43,11 +59,13 @@ import type {
   AppConfig,
   CaptureBackendMode,
   ConfigPatch,
+  CustomFilterPreset,
   DownloadProgress,
   ElevationFilter,
   ElevationLevel,
   ExpandPreparePayload,
   ImportSummary,
+  LocalePreference,
   MarkerRecord,
   NavigationStatePayload,
   PackData,
@@ -55,6 +73,7 @@ import type {
   PackUpdateStatusPayload,
   PlayerPosePayload,
   ProgressSummary,
+  QuickPeekMode,
   ThemeChangedPayload,
   ThemeMode,
   TrackingAvailabilityPayload,
@@ -80,6 +99,12 @@ export class SilverPalaceApp {
     hotkeyToggle: 'Alt+M',
     hotkeySync: 'Alt+S',
     hotkeyFindNearest: 'Alt+N',
+    hotkeyQuickPeek: 'Alt+Q',
+    quickPeekMode: 'hold',
+    locale: 'auto',
+    onlyWithPassword: false,
+    quickFilterCollapsed: false,
+    customFilterPresets: [],
     autoSyncViewport: true,
     liveTrackPlayer: true,
     followPlayerCenter: true,
@@ -115,6 +140,7 @@ export class SilverPalaceApp {
     captureBackend: 'auto',
     minimapRoiProfiles: {},
     minimapCalibrationCompleted: false,
+    onboardingCalibrationDismissed: false,
     seenGuideIds: [],
   };
   private progress: ProgressSummary = {
@@ -127,16 +153,21 @@ export class SilverPalaceApp {
   private collectedSet = new Set<string>();
   private hiddenItemSet = new Set<string>(DEFAULT_HIDDEN_REFRESHABLE_ITEMS);
   private elevationFilter: ElevationFilter = 'all';
+  private onlyWithPassword = false;
   private onlyDeferred = false;
   private navigationState: NavigationStatePayload = createEmptyNavigationState();
   private pack: PackData | null = null;
   private markerById = new Map<string, MarkerRecord>();
   private itemLabelById = new Map<string, string>();
+  private passwordMarkers: MarkerRecord[] = [];
   private activeView: ActiveMapView = { kind: 'surface' };
   private selectedMarker: MarkerRecord | null = null;
   private selectedSiblings: MarkerRecord[] = [];
   private lastFloorBarKey = '';
   private lastActiveNavBarKey = '';
+  private lastAppliedConfigSig = '';
+  private lastAppliedProgressSig = '';
+  private lastAppliedNavSig = '';
   private startupOnboardingAttempted = false;
   private localSeenGuideIds = new Set<string>();
   private searchQuery = '';
@@ -159,7 +190,7 @@ export class SilverPalaceApp {
   private dismissedUnavailableEpisode = -1;
   private updateStatus: UpdateStatusPayload = {
     state: 'idle',
-    currentVersion: '1.3.0',
+    currentVersion: '1.3.1',
     latestVersion: null,
     notes: null,
     pubDate: null,
@@ -183,6 +214,7 @@ export class SilverPalaceApp {
     checkedAtMs: null,
   };
   private modalVisible = false;
+  private autoOpenedModalForMissingPack = false;
   private downloading = false;
   private downloadProgress: DownloadProgress | null = null;
   private modalError: string | null = null;
@@ -214,7 +246,10 @@ export class SilverPalaceApp {
 
   private appShell!: HTMLElement;
   private mapStageEl!: HTMLElement;
+  private mapEmptyStateEl!: HTMLElement;
   private sidebarEl!: HTMLElement;
+  private quickFilterBarEl!: HTMLElement;
+  private topHudStackEl!: HTMLElement;
   private statusBannerEl!: HTMLElement;
   private modalToastBannerEl!: HTMLElement;
   private poseUnavailableToastEl!: HTMLElement;
@@ -228,11 +263,13 @@ export class SilverPalaceApp {
   private mapCanvas!: MapCanvas;
   private toolbar!: TopToolbar;
   private sidebar!: SidebarFilter;
+  private quickFilterBar!: QuickFilterBar;
   private detailPopover!: DetailPopover;
   private setupModal!: DataSetupModal;
   private diagnosticModalHostEl!: HTMLElement;
   private diagnosticModal: DiagnosticCalibrationModal | null = null;
   private featureGuide!: FeatureGuide;
+  private topHudResizeObs: ResizeObserver | null = null;
 
   public async mount(): Promise<void> {
     const root = document.getElementById('app');
@@ -253,7 +290,9 @@ export class SilverPalaceApp {
           <aside class="sidebar" id="sidebar"></aside>
           <main class="map-stage" id="mapStage">
             <div id="mapCanvas"></div>
+            <div class="map-empty-state" id="mapEmptyState" hidden></div>
             <div class="map-dim-scrim" id="mapDimScrim"></div>
+            <div class="quick-filter-bar" id="quickFilterBar" hidden></div>
             <div class="top-hud-stack" id="topHudStack">
               <div class="floor-bar" id="floorBar" hidden></div>
               <div class="active-nav-bar" id="activeNavBar" hidden></div>
@@ -267,7 +306,7 @@ export class SilverPalaceApp {
             </div>
             <button type="button" class="recenter-fab" id="btnRecenterFab" hidden>
               ${iconHtml('locateFixed', 16)}
-              <span>回到人物位置</span>
+              <span id="btnRecenterFabLabel">${escapeHtml(t('map.recenterFab'))}</span>
             </button>
           </main>
         </div>
@@ -281,7 +320,10 @@ export class SilverPalaceApp {
 
     this.appShell = root.querySelector('#appShell')!;
     this.mapStageEl = root.querySelector('#mapStage')!;
+    this.mapEmptyStateEl = root.querySelector('#mapEmptyState')!;
     this.sidebarEl = root.querySelector('#sidebar')!;
+    this.quickFilterBarEl = root.querySelector('#quickFilterBar')!;
+    this.topHudStackEl = root.querySelector('#topHudStack')!;
     this.statusBannerEl = root.querySelector('#statusBanner')!;
     this.modalToastBannerEl = root.querySelector('#modalToastBanner')!;
     this.poseUnavailableToastEl = root.querySelector('#poseUnavailableToast')!;
@@ -291,6 +333,14 @@ export class SilverPalaceApp {
     this.undoToastEl = root.querySelector('#undoToast')!;
     this.boxBarEl = root.querySelector('#boxSelectBar')!;
     this.lightboxEl = root.querySelector('#lightbox')!;
+
+    if (typeof ResizeObserver !== 'undefined') {
+      this.topHudResizeObs = new ResizeObserver(() => {
+        this.updateTopHudCollisionOffset();
+      });
+      this.topHudResizeObs.observe(this.quickFilterBarEl);
+      this.topHudResizeObs.observe(this.topHudStackEl);
+    }
 
     this.bindFramelessResizeHandles();
 
@@ -318,6 +368,7 @@ export class SilverPalaceApp {
       if (window.innerWidth <= 960 && this.selectedMarker && !this.sidebarCollapsed) {
         this.setSidebarCollapsed(true);
       }
+      this.updateTopHudCollisionOffset();
     });
 
     window.addEventListener('keydown', (e) => {
@@ -338,10 +389,12 @@ export class SilverPalaceApp {
         this.handleDiagnosticModalClose();
         return;
       }
-      if (this.modalVisible && this.pack && !this.downloading) {
+      if (this.modalVisible) {
         e.preventDefault();
         this.modalVisible = false;
+        this.autoOpenedModalForMissingPack = false;
         this.renderModal();
+        this.renderEmptyState();
         return;
       }
       if (this.toolbar.dismissOpenPopovers()) {
@@ -362,12 +415,44 @@ export class SilverPalaceApp {
 
     this.recenterFabEl.addEventListener('click', () => {
       if (this.mapCanvas.centerOnPlayerNow(true, !this.selftestMode)) {
-        this.showStatusBanner('已回到当前人物位置并恢复跟随');
+        this.showStatusBanner(t('toast.recentered'));
       }
     });
 
     this.lightboxEl.addEventListener('click', () => {
       this.closeLightbox();
+    });
+
+    this.quickFilterBar = new QuickFilterBar(this.quickFilterBarEl, {
+      onChangeElevation: (filter) => {
+        this.handleElevationFilterChange(filter);
+      },
+      onToggleOnlyPassword: (enabled) => {
+        this.onlyWithPassword = enabled;
+        this.config.onlyWithPassword = enabled;
+        this.syncMapState();
+        this.renderQuickFilterBar();
+        this.renderSidebar();
+        void this.patchConfig({ onlyWithPassword: enabled }, false);
+        this.showStatusBanner(enabled ? t('toast.onlyPwdOn') : t('toast.onlyPwdOff'));
+      },
+      onResetFilters: () => {
+        this.elevationFilter = 'all';
+        this.onlyWithPassword = false;
+        this.config.elevationFilter = 'all';
+        this.config.onlyWithPassword = false;
+        this.syncMapState();
+        this.renderQuickFilterBar();
+        this.renderSidebar();
+        if (this.modalVisible) this.renderModal();
+        void this.patchConfig({ elevationFilter: 'all', onlyWithPassword: false }, false);
+        this.showStatusBanner(t('toast.quickFilterReset'));
+      },
+      onToggleCollapsed: (collapsed) => {
+        this.config.quickFilterCollapsed = collapsed;
+        this.renderQuickFilterBar();
+        void this.patchConfig({ quickFilterCollapsed: collapsed }, false);
+      },
     });
 
     this.mapCanvas = new MapCanvas(root.querySelector('#mapCanvas')!, {
@@ -392,13 +477,14 @@ export class SilverPalaceApp {
           this.renderBoxSelectBar();
         }
         this.renderFloorBar();
+        this.renderQuickFilterBar();
         this.renderToolbar();
       },
       onBoxSelectMarkers: (ids) => {
         this.boxSelectedIds = ids;
         this.renderBoxSelectBar();
         if (ids.length === 0) {
-          this.showStatusBanner('框选区域内暂无当前可见未收集点位');
+          this.showStatusBanner(t('toast.boxEmpty'));
         }
       },
       onFollowLockChange: (locked, hasPose) => {
@@ -409,6 +495,9 @@ export class SilverPalaceApp {
         this.hasPlayerPose = hasPose;
         this.updateRecenterFab();
         this.renderToolbar();
+      },
+      onOpenSewerEntryLightbox: (imgUrl) => {
+        this.openLightbox(imgUrl);
       },
     });
 
@@ -437,8 +526,13 @@ export class SilverPalaceApp {
         this.activeSearchIndex = idx;
         this.mapCanvas.flyToMarker(marker);
         this.renderToolbar();
-        const label = marker.title ? `${marker.name} · ${marker.title}` : marker.name;
-        this.showStatusBanner(`已定位：${label}（${marker.resolvedRegion}）`);
+        const loc = getResolvedLocale();
+        const region = localizeDistrict(marker.resolvedRegion, loc);
+        const mName = stripTrailingRegionSuffix(
+          localizeMarkerName(marker.name, marker.itemId, marker.resolvedRegion, loc, marker.title),
+          region,
+        );
+        this.showStatusBanner(t('toast.locatedMarker', { label: mName, region }));
       },
       onInstallUpdate: () => {
         void this.installStagedAppUpdate();
@@ -453,24 +547,22 @@ export class SilverPalaceApp {
           if (this.hasPlayerPose) {
             this.mapCanvas.centerOnPlayerNow(true, !this.selftestMode);
           }
-          this.showStatusBanner('已开启人物实时定位与居中跟随');
+          this.showStatusBanner(t('toast.followEnabled'));
           return;
         }
         if (this.hasPlayerPose) {
           if (!this.followLocked) {
             this.mapCanvas.centerOnPlayerNow(true, !this.selftestMode);
-            this.showStatusBanner('已回到人物位置并恢复跟随');
+            this.showStatusBanner(t('toast.recentered'));
           } else {
             this.mapCanvas.setFollowLocked(false);
-            this.showStatusBanner('已暂停跟随，可自由浏览地图');
+            this.showStatusBanner(t('toast.followPaused'));
           }
         } else {
           this.mapCanvas.clearSyncViewportLock();
           const next = !this.followLocked;
           this.mapCanvas.setFollowLocked(next);
-          this.showStatusBanner(
-            next ? '已开启自动居中，切回游戏画面即可锁定人物位置' : '已暂停自动跟随',
-          );
+          this.showStatusBanner(next ? t('toast.followWaiting') : t('toast.followAutoPaused'));
         }
       },
       onSyncNow: () => {
@@ -527,19 +619,35 @@ export class SilverPalaceApp {
       onApplyPreset: (preset) => {
         this.applyFilterPreset(preset);
       },
+      onSaveCustomPreset: (name) => {
+        this.saveCustomFilterPreset(name);
+      },
+      onApplyCustomPreset: (presetId) => {
+        this.applyCustomFilterPreset(presetId);
+      },
+      onDeleteCustomPreset: (presetId) => {
+        this.deleteCustomFilterPreset(presetId);
+      },
       onJumpDistrict: (name) => {
         this.mapCanvas.flyToDistrict(name);
       },
       onBatchMarkDistrict: (districtName, ids) => {
+        const locName = localizeDistrict(districtName, getResolvedLocale());
         void this.batchMarkCollected(
           ids,
-          `已将「${districtName}」剩余 ${ids.length} 处标为已收集`,
+          t('toast.districtMarked', { name: locName, count: ids.length }),
           'batch_region',
         );
       },
       onSelectDeferredMarker: (marker) => {
         this.mapCanvas.flyToMarker(marker);
-        this.showStatusBanner(`已定位稍后再拿：${marker.name}（${marker.resolvedRegion}）`);
+        const loc = getResolvedLocale();
+        const region = localizeDistrict(marker.resolvedRegion, loc);
+        const label = stripTrailingRegionSuffix(
+          localizeMarkerName(marker.name, marker.itemId, marker.resolvedRegion, loc, marker.title),
+          region,
+        );
+        this.showStatusBanner(t('toast.locatedDeferred', { label, region }));
       },
       onClearDeferredMarker: (markerId) => {
         void this.setMarkerDeferred(markerId, false, '');
@@ -584,7 +692,9 @@ export class SilverPalaceApp {
     this.setupModal = new DataSetupModal(root.querySelector('#setupModalHost')!, {
       onClose: () => {
         this.modalVisible = false;
+        this.autoOpenedModalForMissingPack = false;
         this.renderModal();
+        this.renderEmptyState();
         if (!this.startupOnboardingAttempted && this.pack && !this.selftestMode) {
           this.scheduleAutoFeatureGuide();
         }
@@ -623,33 +733,55 @@ export class SilverPalaceApp {
       onOpenDiagnosticModal: () => {
         this.openDiagnosticModal();
       },
-      onSaveHotkeys: async (hotkeyToggle, hotkeySync, hotkeyFindNearest, alwaysOnTop) => {
+      onSaveHotkeys: async (hotkeyToggle, hotkeySync, hotkeyFindNearest, hotkeyQuickPeek, alwaysOnTop) => {
         try {
-          await this.patchConfig({ hotkeyToggle, hotkeySync, hotkeyFindNearest, alwaysOnTop });
+          await this.patchConfig({
+            hotkeyToggle,
+            hotkeySync,
+            hotkeyFindNearest,
+            hotkeyQuickPeek,
+            alwaysOnTop,
+          });
           this.hotkeyWarning = null;
-          this.showStatusBanner(`快捷键已更新：${hotkeyToggle} / ${hotkeySync} / ${hotkeyFindNearest}`);
+          this.showStatusBanner(
+            t('toast.hotkeysUpdated', {
+              keys: `${hotkeyToggle} / ${hotkeySync} / ${hotkeyFindNearest} / ${hotkeyQuickPeek}`,
+            }),
+          );
           this.renderModal();
         } catch (err) {
           this.renderModal();
           throw err;
         }
       },
+      onChangeQuickPeekMode: (quickPeekMode: QuickPeekMode) => {
+        void this.patchConfig({ quickPeekMode });
+        this.showStatusBanner(
+          quickPeekMode === 'hold' ? t('toast.quickPeekModeHold') : t('toast.quickPeekModeToggle'),
+        );
+      },
+      onChangeLocale: (locale: LocalePreference) => {
+        this.applyLocaleChange(locale, true);
+      },
+      onOpenProjectGithub: () => {
+        void invoke('open_project_github').catch((err) => {
+          this.showStatusBanner(t('toast.openGithubFailed', { err: String(err) }));
+        });
+      },
       onToggleAlwaysOnTop: (alwaysOnTop) => {
         void this.patchConfig({ alwaysOnTop });
-        this.showStatusBanner(alwaysOnTop ? '已开启置顶于游戏上方' : '已关闭窗口置顶');
+        this.showStatusBanner(alwaysOnTop ? t('toast.alwaysOnTopOn') : t('toast.alwaysOnTopOff'));
       },
       onChangeCollapseMode: (collapseMode) => {
         void this.patchConfig({ collapseMode });
         this.showStatusBanner(
-          collapseMode === 'radar'
-            ? '收起主地图后将默认显示「悬浮小地图」'
-            : '收起主地图后将切换为「小浮球」',
+          collapseMode === 'radar' ? t('toast.collapseRadar') : t('toast.collapsePill'),
         );
       },
       onToggleRadarRotate: (radarRotateWithHeading) => {
         void this.patchConfig({ radarRotateWithHeading });
         this.showStatusBanner(
-          radarRotateWithHeading ? '悬浮小地图已设为随视角旋转（带指北针）' : '悬浮小地图已设为固定朝北',
+          radarRotateWithHeading ? t('toast.radarRotateOn') : t('toast.radarRotateOff'),
         );
       },
       onChangeRadarOpacity: (radarOpacity) => {
@@ -660,14 +792,14 @@ export class SilverPalaceApp {
         try {
           await invoke('radar_reset_geometry');
           this.config.radarBounds = null;
-          this.showStatusBanner('已恢复悬浮小地图默认位置与尺寸');
+          this.showStatusBanner(t('toast.radarGeomReset'));
         } catch (err) {
-          this.showStatusBanner(`重置小地图失败：${String(err)}`);
+          this.showStatusBanner(String(err));
         }
       },
       onToggleHudEnabled: (hudEnabled) => {
         void this.patchConfig({ hudEnabled });
-        this.showStatusBanner(hudEnabled ? '已开启靠近提醒 HUD' : '已关闭靠近提醒 HUD');
+        this.showStatusBanner(hudEnabled ? t('toast.hudOn') : t('toast.hudOff'));
       },
       onChangeHudRadiusFrac: (hudRadiusFrac) => {
         this.config.hudRadiusFrac = hudRadiusFrac;
@@ -675,27 +807,23 @@ export class SilverPalaceApp {
       },
       onChangeHudMaxItems: (maxItems) => {
         void this.patchConfig({ hudMaxItems: maxItems });
-        this.showStatusBanner(`靠近提醒 HUD 最多显示 ${maxItems} 条`);
+        this.showStatusBanner(t('toast.hudMaxItems', { n: maxItems }));
       },
       onToggleNavAutoNext: (navAutoNext) => {
         void this.patchConfig({ navAutoNext });
         this.showStatusBanner(
-          navAutoNext ? '标完追踪目标后将自动找下一个最近收集品' : '已关闭标完后自动接下一个',
+          navAutoNext ? t('toast.navAutoNextOn') : t('toast.navAutoNextOff'),
         );
       },
       onChangeHudDeferredMode: (hudDeferredMode) => {
         void this.patchConfig({ hudDeferredMode });
         this.showStatusBanner(
-          hudDeferredMode === 'hide'
-            ? '「稍后再拿」点位将不在靠近 HUD 中提醒'
-            : '「稍后再拿」点位将排到靠近 HUD 最底部',
+          hudDeferredMode === 'hide' ? t('toast.hudDeferredHide') : t('toast.hudDeferredDemote'),
         );
       },
       onToggleHudDualScreen: (enabled) => {
         void this.patchConfig({ hudAlwaysShowDualScreen: enabled });
-        this.showStatusBanner(
-          enabled ? '双屏展开主地图时也将保持靠近 HUD 显示' : '展开主地图时将自动隐藏靠近 HUD',
-        );
+        this.showStatusBanner(enabled ? t('toast.hudDualOn') : t('toast.hudDualOff'));
       },
       onToggleHudHotkeyEnabled: (enabled) => {
         void this.patchConfig({ hudHotkeyEnabled: enabled })
@@ -703,8 +831,11 @@ export class SilverPalaceApp {
             this.setupModal.setHudInlineError(null);
             this.showStatusBanner(
               enabled
-                ? `已开启 HUD 快捷标点（${this.config.hudHotkeyModifier}+1~${this.config.hudMaxItems} / X）`
-                : '已关闭 HUD 快捷标点热键',
+                ? t('toast.hudHotkeyOn', {
+                    mod: this.config.hudHotkeyModifier,
+                    max: this.config.hudMaxItems,
+                  })
+                : t('toast.hudHotkeyOff'),
             );
           })
           .catch((err) => {
@@ -716,7 +847,7 @@ export class SilverPalaceApp {
         void this.patchConfig({ hudHotkeyModifier: modifier })
           .then(() => {
             this.setupModal.setHudInlineError(null);
-            this.showStatusBanner(`HUD 快捷标点前缀已切换为 ${modifier}`);
+            this.showStatusBanner(t('toast.hudHotkeyMod', { mod: modifier }));
           })
           .catch((err) => {
             this.setupModal.setHudInlineError(String(err));
@@ -727,34 +858,23 @@ export class SilverPalaceApp {
         try {
           await invoke('hud_reset_geometry');
           this.config.hudBounds = null;
-          this.showStatusBanner('已恢复靠近 HUD 默认停靠位置与尺寸');
+          this.showStatusBanner(t('toast.hudGeomReset'));
         } catch (err) {
-          this.showStatusBanner(`重置 HUD 失败：${String(err)}`);
+          this.showStatusBanner(String(err));
         }
       },
       onToggleShowElevationBadges: (showElevationBadges) => {
         void this.patchConfig({ showElevationBadges });
-        this.showStatusBanner(showElevationBadges ? '已开启收集物高度角标' : '已关闭收集物高度角标');
+        this.showStatusBanner(
+          showElevationBadges ? t('toast.elevBadgesOn') : t('toast.elevBadgesOff'),
+        );
       },
       onChangeElevationFilter: (filter) => {
-        this.elevationFilter = filter;
-        this.syncMapState();
-        void this.patchConfig({ elevationFilter: filter }, false);
-        if (this.modalVisible) this.renderModal();
-        const isUnderground = this.activeView.kind === 'indoor';
-        const names: Record<ElevationFilter, string> = {
-          all: '全部高度',
-          elevated: isUnderground ? '上层 / 悬吊' : '高处 / 空中',
-          indoor: isUnderground ? '独立密室' : '建筑室内',
-          ground: '本层平地',
-          low: isUnderground ? '下层水渠' : '低处下沉',
-          unknown: '高度存疑 (?)',
-        };
-        this.showStatusBanner(`纵轴高度筛选：${names[filter]}`);
+        this.handleElevationFilterChange(filter);
       },
       onToggleLiveTrack: (liveTrackPlayer) => {
         void this.patchConfig({ liveTrackPlayer });
-        this.showStatusBanner(liveTrackPlayer ? '已开启后台自动定位' : '已暂停后台自动定位');
+        this.showStatusBanner(liveTrackPlayer ? t('toast.liveTrackOn') : t('toast.liveTrackOff'));
       },
       onToggleShowTrail: (showPlayerTrail) => {
         void this.patchConfig({ showPlayerTrail });
@@ -763,13 +883,11 @@ export class SilverPalaceApp {
       onChangeTrailWindow: (trailWindowMinutes) => {
         void this.patchConfig({ trailWindowMinutes });
         this.mapCanvas.setTrailDisplayOptions(this.config.showPlayerTrail, trailWindowMinutes);
-        this.showStatusBanner(`轨迹保留时长已设为最近 ${trailWindowMinutes} 分钟`);
+        this.showStatusBanner(t('toast.trailWindow', { m: trailWindowMinutes }));
       },
       onToggleAutoSync: (autoSyncViewport) => {
         void this.patchConfig({ autoSyncViewport });
-        this.showStatusBanner(
-          autoSyncViewport ? '呼出主地图时将自动对齐游戏大地图视野' : '已关闭呼出时自动对齐',
-        );
+        this.showStatusBanner(autoSyncViewport ? t('toast.autoSyncOn') : t('toast.autoSyncOff'));
       },
       onChangeWindowOpacity: (windowOpacity) => {
         this.config.windowOpacity = windowOpacity;
@@ -788,7 +906,7 @@ export class SilverPalaceApp {
         try {
           await invoke('export_progress_to_file', { path: filePath });
           this.modalError = null;
-          this.showStatusBanner('收集进度已导出');
+          this.showStatusBanner(t('toast.exported'));
         } catch (err) {
           this.modalError = String(err);
           this.renderModal();
@@ -797,10 +915,10 @@ export class SilverPalaceApp {
       onImportProgressFromFile: async (filePath) => {
         try {
           const res = await invoke<ImportSummary>('import_progress_from_file', { path: filePath });
-          this.applyProgress(res.summary);
+          const changed = this.applyProgress(res.summary);
           this.modalError = null;
-          this.showStatusBanner(`导入完成：已同步 ${res.importedCollected} 处收集记录`);
-          this.renderAll();
+          this.showStatusBanner(t('toast.imported', { collected: res.importedCollected }));
+          if (changed) this.renderAll();
         } catch (err) {
           this.modalError = String(err);
           this.renderModal();
@@ -809,10 +927,10 @@ export class SilverPalaceApp {
       onRestoreBackup: async (index) => {
         try {
           const summary = await invoke<ProgressSummary>('restore_backup_snapshot', { index });
-          this.applyProgress(summary);
+          const changed = this.applyProgress(summary);
           this.modalError = null;
-          this.showStatusBanner('已恢复至所选历史备份');
-          this.renderAll();
+          this.showStatusBanner(t('toast.restored'));
+          if (changed) this.renderAll();
         } catch (err) {
           this.modalError = String(err);
           this.renderModal();
@@ -821,12 +939,12 @@ export class SilverPalaceApp {
       onResetProgress: async () => {
         try {
           const summary = await invoke<ProgressSummary>('reset_all_progress');
-          this.applyProgress(summary);
+          const changed = this.applyProgress(summary);
           this.boxSelectedIds = [];
           this.renderBoxSelectBar();
           this.modalError = null;
-          this.showStatusBanner('已重置收集进度（重置前已自动备份）');
-          this.renderAll();
+          this.showStatusBanner(t('toast.resetDone'));
+          if (changed) this.renderAll();
         } catch (err) {
           this.modalError = String(err);
           this.renderModal();
@@ -927,24 +1045,42 @@ export class SilverPalaceApp {
             this.renderModal();
           }
           if (!this.selftestMode) {
-            this.persistSeenGuideIds(presentedIds);
-            this.showStatusBanner('记好入口啦，进入游戏大世界后随时可在「设置 → 定位与校准」完成校准');
+            if (reason === 'skip') {
+              this.dismissAllOnboardingGuides();
+            } else {
+              this.persistSeenGuideIds(presentedIds);
+              if (!this.config.onboardingCalibrationDismissed) {
+                this.config.onboardingCalibrationDismissed = true;
+                void this.patchConfig({ onboardingCalibrationDismissed: true }, false);
+              }
+            }
+            this.showStatusBanner(t('toast.calibEntryDone'));
           }
           return;
         }
 
         if (finishedKind === 'calibration') {
           if (!this.selftestMode) {
-            this.persistSeenGuideIds(presentedIds);
+            if (reason === 'skip') {
+              this.dismissAllOnboardingGuides();
+            } else {
+              this.persistSeenGuideIds(presentedIds);
+            }
           }
           return;
         }
 
         if (!this.selftestMode) {
+          if (reason === 'skip') {
+            this.dismissAllOnboardingGuides();
+            this.showStatusBanner(t('toast.guideSkipped'));
+            return;
+          }
           this.persistSeenGuideIds(presentedIds);
           const shouldChainCalibration =
             wasAutoFeature &&
             !this.config.minimapCalibrationCompleted &&
+            !this.hasDismissedCalibrationOnboarding() &&
             Boolean(this.pack) &&
             !this.miniPillMode;
           if (shouldChainCalibration) {
@@ -957,6 +1093,7 @@ export class SilverPalaceApp {
                 this.modalVisible ||
                 this.miniPillMode ||
                 this.config.minimapCalibrationCompleted ||
+                this.hasDismissedCalibrationOnboarding() ||
                 this.diagnosticModal?.isVisible() ||
                 this.featureGuide.isVisible()
               ) {
@@ -965,11 +1102,7 @@ export class SilverPalaceApp {
               this.openMandatoryCalibrationModal();
             }, 190);
           } else {
-            this.showStatusBanner(
-              reason === 'complete'
-                ? '新功能引导已完成，可随时点顶部 ? 或在设置里重看'
-                : '已跳过新功能引导，可随时点顶部 ? 或在设置里重看',
-            );
+            this.showStatusBanner(t('toast.guideCompleted'));
           }
         }
       },
@@ -992,6 +1125,7 @@ export class SilverPalaceApp {
       this.renderSidebar();
     }
     this.renderToolbar();
+    requestAnimationFrame(() => this.updateTopHudCollisionOffset());
   }
 
   private clearSelectedMarkerFast(): void {
@@ -1031,29 +1165,14 @@ export class SilverPalaceApp {
       this.poseUnavailableToastEl.classList.remove('is-closing');
       this.poseUnavailableToastEl.hidden = false;
       if (wasHidden || !this.poseUnavailableToastEl.firstElementChild) {
-        this.poseUnavailableToastEl.innerHTML = `
-          <span class="pose-toast-icon">${iconHtml('alertTriangle', 16)}</span>
-          <span class="pose-toast-text">目前无法获取人物定位，可能您正在处于<span class="toast-hl">游戏菜单</span>、<span class="toast-hl">剧情动画</span>、<span class="toast-hl">剧情场景</span>中，请进入到大世界场景中再试。</span>
-          <button type="button" class="pose-toast-diag-btn" id="btnOpenDiagFromToast" title="排查 HDR 或异形屏小地图位置问题">排查/校准</button>
-          <button type="button" class="pose-toast-close" id="btnClosePoseToast" title="关闭提示">${iconHtml('x', 14)}</button>
-        `;
-        this.poseUnavailableToastEl
-          .querySelector('#btnOpenDiagFromToast')
-          ?.addEventListener('click', () => {
-            this.openDiagnosticModal();
-          });
-        this.poseUnavailableToastEl
-          .querySelector('#btnClosePoseToast')
-          ?.addEventListener('click', () => {
-            this.dismissedUnavailableEpisode = this.trackingAvailability.episodeId;
-            this.applyTrackingAvailability(this.trackingAvailability);
-          });
+        this.renderPoseUnavailableToastContent();
       }
       if (wasHidden) {
         this.poseUnavailableToastEl.classList.remove('is-open');
         void this.poseUnavailableToastEl.offsetWidth;
         this.poseUnavailableToastEl.classList.add('is-open');
       }
+      this.updateTopHudCollisionOffset();
       return;
     }
 
@@ -1124,7 +1243,7 @@ export class SilverPalaceApp {
       window.clearTimeout(this.lightboxCloseTimer);
       this.lightboxCloseTimer = null;
     }
-    this.lightboxEl.innerHTML = `<img src="${imgUrl}" alt="实机位置截图" />`;
+    this.lightboxEl.innerHTML = `<img src="${imgUrl}" alt="${escapeHtml(t('toast.lightboxAlt'))}" />`;
     this.lightboxEl.classList.remove('is-closing');
     this.lightboxEl.hidden = false;
     this.lightboxEl.classList.remove('is-open');
@@ -1257,9 +1376,13 @@ export class SilverPalaceApp {
   private rebuildSearchIndex(): void {
     this.markerById.clear();
     this.itemLabelById.clear();
+    this.passwordMarkers = [];
     if (this.pack) {
       for (const m of this.pack.markers) {
         this.markerById.set(m.id, m);
+        if (m.passwords.length > 0) {
+          this.passwordMarkers.push(m);
+        }
       }
       for (const c of this.pack.categories) {
         for (const it of c.items) {
@@ -1299,7 +1422,14 @@ export class SilverPalaceApp {
     await listen<DownloadProgress>('pack-download-progress', (ev) => {
       this.downloadProgress = ev.payload;
       if (!this.setupModal.updatePackProgressInPlace(ev.payload)) {
-        this.renderModal();
+        if (this.modalVisible) {
+          this.renderModal();
+        }
+      }
+      if (!this.pack && !this.modalVisible) {
+        if (!this.updateEmptyStateProgressInPlace(ev.payload)) {
+          this.renderEmptyState();
+        }
       }
     });
 
@@ -1311,18 +1441,25 @@ export class SilverPalaceApp {
       }
       if (
         ev.payload.state === 'downloading' &&
-        prevState === 'downloading' &&
-        this.setupModal.updatePackProgressInPlace({
+        prevState === 'downloading'
+      ) {
+        const fakeProg: DownloadProgress = {
           current: ev.payload.progressPct,
           total: 100,
           file: ev.payload.file ?? '',
-          stage: ev.payload.stage ?? '正在同步最新地图数据',
-        })
-      ) {
-        return;
+          stage: ev.payload.stage ?? t('settings.packChecking'),
+        };
+        const modalUpdated = this.modalVisible && this.setupModal.updatePackProgressInPlace(fakeProg);
+        const emptyUpdated = !this.pack && !this.modalVisible && this.updateEmptyStateProgressInPlace(fakeProg);
+        if (modalUpdated || emptyUpdated) {
+          return;
+        }
       }
       if (this.modalVisible) {
         this.renderModal();
+      }
+      if (!this.pack) {
+        this.renderEmptyState();
       }
     });
 
@@ -1360,6 +1497,10 @@ export class SilverPalaceApp {
       }
     });
 
+    await listen<string>('locale-changed', (ev) => {
+      this.applyLocaleChange(ev.payload, false);
+    });
+
     await listen<TrackingAvailabilityPayload>('tracking-availability-changed', (ev) => {
       this.applyTrackingAvailability(ev.payload);
     });
@@ -1372,12 +1513,12 @@ export class SilverPalaceApp {
       this.visionReady = true;
       this.stopVisionPoll();
       this.renderToolbar();
-      this.showStatusBanner('地图定位已就绪');
+      this.showStatusBanner(t('toast.visionReady'));
     });
 
     await listen<string>('vision-index-error', (ev) => {
       this.stopVisionPoll();
-      this.showStatusBanner(`地图定位准备失败：${ev.payload}`);
+      this.showStatusBanner(t('toast.visionError', { err: ev.payload }));
     });
 
     await listen<ViewportMatchResult>('viewport-synced', (ev) => {
@@ -1399,12 +1540,15 @@ export class SilverPalaceApp {
       if (pose.matched && pose.latLng) {
         this.mapCanvas.updatePlayerPose(pose, true);
         if (pose.targetKind === 'indoor' && pose.sceneId) {
+          const loc = getResolvedLocale();
           const sc = this.pack?.indoor.scenes.find((s) => s.id === pose.sceneId);
           const fl = sc?.floors.find((f) => f.id === pose.floorId);
-          const loc = sc ? `${sc.name}${fl ? ` · ${fl.label}` : ''}` : '地下区域';
-          this.showStatusBanner(`已自动居中：${loc}`);
+          const scName = sc ? localizeSewerScene(sc.id, sc.name, loc) : t('toolbar.undergroundAreaGroup');
+          const flName = fl ? localizeFloor(fl.label, loc) : '';
+          const locStr = flName ? `${scName} · ${flName}` : scName;
+          this.showStatusBanner(t('toast.centeredAt', { loc: locStr }));
         } else {
-          this.showStatusBanner('已自动居中至当前人物位置');
+          this.showStatusBanner(t('toast.centeredPlayer'));
         }
       }
     });
@@ -1427,9 +1571,12 @@ export class SilverPalaceApp {
     });
 
     await listen<ProgressSummary>('progress-synced', (ev) => {
-      this.applyProgress(ev.payload);
+      if (!this.applyProgress(ev.payload)) {
+        return;
+      }
       this.syncMapState();
       this.renderSidebar();
+      this.renderQuickFilterBar();
       this.renderDetail();
       this.renderToolbar();
       if (this.modalVisible) {
@@ -1442,8 +1589,13 @@ export class SilverPalaceApp {
       const marker = this.markerById.get(markerId);
       if (!marker) return;
       this.mapCanvas.flyToMarker(marker);
-      const label = marker.title ? `${marker.name} · ${marker.title}` : marker.name;
-      this.showStatusBanner(`已从感应 HUD 定位：${label}（${marker.resolvedRegion}）`);
+      const loc = getResolvedLocale();
+      const region = localizeDistrict(marker.resolvedRegion, loc);
+      const label = stripTrailingRegionSuffix(
+        localizeMarkerName(marker.name, marker.itemId, marker.resolvedRegion, loc, marker.title),
+        region,
+      );
+      this.showStatusBanner(t('toast.locatedFromHud', { label, region }));
     });
 
     await listen<string | null>('hud-hotkey-warning-changed', (ev) => {
@@ -1462,6 +1614,11 @@ export class SilverPalaceApp {
     });
 
     await listen<AppConfig>('config-updated', (ev) => {
+      const sig = JSON.stringify(ev.payload);
+      if (sig === this.lastAppliedConfigSig) {
+        return;
+      }
+      this.lastAppliedConfigSig = sig;
       const prev = this.config;
       const next = ev.payload;
       const mergedSeen = this.mergeSeenGuideIdsMonotonic(next.seenGuideIds);
@@ -1480,6 +1637,12 @@ export class SilverPalaceApp {
       this.hiddenItemSet = nextHidden;
       const prevElev = this.elevationFilter;
       this.elevationFilter = next.elevationFilter ?? 'all';
+      const prevPwd = this.onlyWithPassword;
+      this.onlyWithPassword = Boolean(next.onlyWithPassword);
+      const localeChanged = prev.locale !== next.locale && Boolean(next.locale);
+      if (localeChanged) {
+        this.applyLocaleChange(next.locale, false);
+      }
 
       if (prev.themeMode !== next.themeMode || prev.accentPreset !== next.accentPreset) {
         this.applyTheme(next.themeMode ?? 'dark', next.accentPreset ?? 'cobalt');
@@ -1498,13 +1661,28 @@ export class SilverPalaceApp {
         hiddenChanged ||
         prev.hideCollected !== next.hideCollected ||
         prev.showElevationBadges !== next.showElevationBadges ||
-        prevElev !== this.elevationFilter;
+        prevElev !== this.elevationFilter ||
+        prevPwd !== this.onlyWithPassword;
 
       if (prev.collapseMode !== next.collapseMode || markersChanged) {
         this.renderToolbar();
       }
-      if (hiddenChanged) {
+      const customPresetsChanged =
+        JSON.stringify(prev.customFilterPresets ?? []) !==
+        JSON.stringify(next.customFilterPresets ?? []);
+      if (
+        hiddenChanged ||
+        prevElev !== this.elevationFilter ||
+        prevPwd !== this.onlyWithPassword ||
+        customPresetsChanged
+      ) {
         this.renderSidebar();
+      }
+      if (
+        markersChanged ||
+        prev.quickFilterCollapsed !== next.quickFilterCollapsed
+      ) {
+        this.renderQuickFilterBar();
       }
       if (markersChanged) {
         this.syncMapState();
@@ -1545,11 +1723,16 @@ export class SilverPalaceApp {
   }
 
   private async bootstrap(): Promise<AppBootstrapPayload> {
-    const data = await invoke<AppBootstrapPayload>('get_initial_state');
+    const data = await invokeWithRetry<AppBootstrapPayload>('get_initial_state', undefined, 8, 80);
     this.config = data.config;
+    this.lastAppliedConfigSig = JSON.stringify(data.config);
+    await loadLocalePreference(data.config.locale ?? 'auto');
+    const recenterLbl = this.recenterFabEl.querySelector('#btnRecenterFabLabel');
+    if (recenterLbl) recenterLbl.textContent = t('map.recenterFab');
     this.localSeenGuideIds = new Set(data.config.seenGuideIds ?? []);
     this.hiddenItemSet = new Set(data.config.hiddenItemIds);
     this.elevationFilter = data.config.elevationFilter ?? 'all';
+    this.onlyWithPassword = Boolean(data.config.onlyWithPassword);
     this.visionReady = data.visionReady;
     this.miniPillMode = data.miniPillMode;
     this.hotkeyWarning = data.hotkeyWarning;
@@ -1574,14 +1757,17 @@ export class SilverPalaceApp {
     );
     this.mapCanvas.setFollowLocked(this.config.followPlayerCenter);
 
-    if (data.pack) {
+    if (data.pack && data.pack.totalMarkers > 0) {
       this.pack = data.pack;
       this.rebuildSearchIndex();
       this.mapCanvas.setPack(data.pack);
       this.modalVisible = false;
+      this.autoOpenedModalForMissingPack = false;
       this.startVisionReadyPoll();
     } else {
+      this.pack = null;
       this.modalVisible = true;
+      this.autoOpenedModalForMissingPack = true;
     }
 
     if (data.trackingAvailability) {
@@ -1594,6 +1780,7 @@ export class SilverPalaceApp {
 
     if (data.navigationState) {
       this.navigationState = data.navigationState;
+      this.lastAppliedNavSig = JSON.stringify(data.navigationState);
       this.mapCanvas.setNavigationState(data.navigationState);
     }
 
@@ -1643,7 +1830,7 @@ export class SilverPalaceApp {
     this.guideRestoreState = null;
     this.activeGuideKind = 'feature';
     this.featureGuideTriggeredAuto = autoTriggered;
-    const started = this.featureGuide.start(steps, this.selftestMode, '完成');
+    const started = this.featureGuide.start(steps, this.selftestMode, t('guide.done'));
     if (!started) {
       this.activeGuideKind = null;
       this.featureGuideTriggeredAuto = false;
@@ -1657,7 +1844,11 @@ export class SilverPalaceApp {
     this.guideRestoreState = null;
     this.activeGuideKind = 'calibration';
     this.featureGuideTriggeredAuto = false;
-    const started = this.featureGuide.start(CALIBRATION_GUIDE_STEPS, this.selftestMode, '开始校准');
+    const started = this.featureGuide.start(
+      CALIBRATION_GUIDE_STEPS,
+      this.selftestMode,
+      t('guide.startCalib'),
+    );
     if (!started) {
       this.activeGuideKind = null;
     }
@@ -1679,7 +1870,11 @@ export class SilverPalaceApp {
     this.guideRestoreState = null;
     this.activeGuideKind = 'calibration_entry';
     this.featureGuideTriggeredAuto = false;
-    const started = this.featureGuide.start(CALIBRATION_ENTRY_GUIDE_STEPS, this.selftestMode, '知道了');
+    const started = this.featureGuide.start(
+      CALIBRATION_ENTRY_GUIDE_STEPS,
+      this.selftestMode,
+      t('guide.gotIt'),
+    );
     if (!started) {
       this.activeGuideKind = null;
     }
@@ -1688,6 +1883,33 @@ export class SilverPalaceApp {
 
   private openMandatoryCalibrationModal(): void {
     this.openDiagnosticModal({ onboarding: true });
+  }
+
+  private hasDismissedCalibrationOnboarding(): boolean {
+    if (this.config.onboardingCalibrationDismissed) return true;
+    const seen = this.config.seenGuideIds ?? [];
+    return seen.includes('v130_calib_entry_open');
+  }
+
+  private dismissAllOnboardingGuides(): void {
+    const allIds = [
+      ...FEATURE_GUIDE_STEPS.map((s) => s.id),
+      ...CALIBRATION_GUIDE_STEPS.map((s) => s.id),
+      ...CALIBRATION_ENTRY_GUIDE_STEPS.map((s) => s.id),
+    ];
+    for (const id of this.config.seenGuideIds ?? []) {
+      this.localSeenGuideIds.add(id);
+    }
+    for (const id of allIds) {
+      this.localSeenGuideIds.add(id);
+    }
+    const merged = Array.from(this.localSeenGuideIds);
+    this.config.seenGuideIds = merged;
+    this.config.onboardingCalibrationDismissed = true;
+    void this.patchConfig(
+      { seenGuideIds: merged, onboardingCalibrationDismissed: true },
+      false,
+    );
   }
 
   private scheduleAutoFeatureGuide(): void {
@@ -1706,7 +1928,9 @@ export class SilverPalaceApp {
       return;
     }
     const unseen = getUnseenGuideSteps(this.config.seenGuideIds ?? []);
-    const needsCalibration = !this.config.minimapCalibrationCompleted;
+    const needsCalibration =
+      !this.config.minimapCalibrationCompleted &&
+      !this.hasDismissedCalibrationOnboarding();
     if (unseen.length === 0 && !needsCalibration) return;
     this.guideAutoTimer = window.setTimeout(() => {
       this.guideAutoTimer = null;
@@ -1723,7 +1947,10 @@ export class SilverPalaceApp {
       if (getUnseenGuideSteps(this.config.seenGuideIds ?? []).length > 0) {
         this.startupOnboardingAttempted = true;
         this.openFeatureGuide(false, undefined, true);
-      } else if (!this.config.minimapCalibrationCompleted) {
+      } else if (
+        !this.config.minimapCalibrationCompleted &&
+        !this.hasDismissedCalibrationOnboarding()
+      ) {
         this.startupOnboardingAttempted = true;
         this.openMandatoryCalibrationModal();
       } else {
@@ -1768,10 +1995,16 @@ export class SilverPalaceApp {
     await runAutomatedSelfTest.call(this as unknown as import('./selftest').SelfTestAppHost);
   }
 
-  private applyProgress(summary: ProgressSummary): void {
+  private applyProgress(summary: ProgressSummary): boolean {
+    const sig = JSON.stringify(summary);
+    if (sig === this.lastAppliedProgressSig) {
+      return false;
+    }
+    this.lastAppliedProgressSig = sig;
     this.progress = summary;
     this.collectedSet = new Set(summary.collectedIds);
     this.recomputeSearchMatches();
+    return true;
   }
 
   private async patchConfig(patch: ConfigPatch, rerender = true): Promise<void> {
@@ -1779,12 +2012,19 @@ export class SilverPalaceApp {
       this.localSeenGuideIds = new Set(patch.seenGuideIds);
     }
     const updated = await invoke<AppConfig>('update_config', { patch });
+    const sig = JSON.stringify(updated);
+    if (sig === this.lastAppliedConfigSig) {
+      return;
+    }
+    this.lastAppliedConfigSig = sig;
     const mergedSeen =
       patch.seenGuideIds === undefined
         ? this.mergeSeenGuideIdsMonotonic(updated.seenGuideIds)
         : null;
     this.config = mergedSeen ? { ...updated, seenGuideIds: mergedSeen } : updated;
     this.hiddenItemSet = new Set(this.config.hiddenItemIds);
+    this.elevationFilter = this.config.elevationFilter ?? 'all';
+    this.onlyWithPassword = Boolean(this.config.onlyWithPassword);
     this.applyTheme(this.config.themeMode ?? 'dark', this.config.accentPreset ?? 'cobalt');
     document.documentElement.style.setProperty('--app-opacity', String(this.config.windowOpacity));
     if (!rerender) return;
@@ -1793,8 +2033,17 @@ export class SilverPalaceApp {
       patch.hideCollected !== undefined ||
       patch.hiddenItemIds !== undefined ||
       patch.showElevationBadges !== undefined ||
+      patch.elevationFilter !== undefined ||
+      patch.onlyWithPassword !== undefined ||
       patch.activePackDir !== undefined;
-    const affectsSidebar = patch.hiddenItemIds !== undefined || patch.activePackDir !== undefined;
+    const affectsSidebar =
+      patch.hiddenItemIds !== undefined ||
+      patch.elevationFilter !== undefined ||
+      patch.onlyWithPassword !== undefined ||
+      patch.customFilterPresets !== undefined ||
+      patch.activePackDir !== undefined;
+    const affectsQuickFilter =
+      affectsMarkers || patch.quickFilterCollapsed !== undefined;
     const affectsTrail =
       patch.showPlayerTrail !== undefined || patch.trailWindowMinutes !== undefined;
 
@@ -1807,6 +2056,9 @@ export class SilverPalaceApp {
     }
     if (affectsSidebar) {
       this.renderSidebar();
+    }
+    if (affectsQuickFilter) {
+      this.renderQuickFilterBar();
     }
     if (affectsMarkers) {
       this.syncMapState();
@@ -1826,18 +2078,18 @@ export class SilverPalaceApp {
         this.renderModal();
       }
       if (st.state === 'upToDate') {
-        this.showStatusBanner(`当前已是最新版本 v${st.currentVersion}`);
+        this.showStatusBanner(t('toast.appUpToDate', { ver: st.currentVersion }));
       } else if (st.state === 'ready' && st.latestVersion) {
-        this.showStatusBanner(`新版本 v${st.latestVersion} 已下载就绪`);
+        this.showStatusBanner(t('toast.appUpdateReady', { ver: st.latestVersion }));
       }
     } catch (err) {
-      this.showStatusBanner(`检查更新失败：${String(err)}`);
+      this.showStatusBanner(String(err));
     }
   }
 
   private async installStagedAppUpdate(): Promise<void> {
     try {
-      this.showStatusBanner('正在应用更新并重启...');
+      this.showStatusBanner(t('toast.appUpdating'));
       await invoke('install_staged_update');
     } catch (err) {
       this.showStatusBanner(String(err));
@@ -1848,13 +2100,14 @@ export class SilverPalaceApp {
     try {
       const pose = await invoke<PlayerPosePayload>('clear_player_trail');
       this.mapCanvas.updatePlayerPose(pose, false);
-      this.showStatusBanner('已清空当前人物轨迹');
+      this.showStatusBanner(t('toast.trailCleared'));
     } catch (err) {
       this.showStatusBanner(String(err));
     }
   }
 
   private applyAutoUpdatedPack(payload: PackUpdatedPayload): void {
+    const hadPack = Boolean(this.pack && this.pack.totalMarkers > 0);
     setPackAssetRevision(payload.revision);
     this.pack = payload.pack;
     this.rebuildSearchIndex();
@@ -1874,27 +2127,33 @@ export class SilverPalaceApp {
     }
 
     this.mapCanvas.refreshPackInPlace(payload.pack, payload.mapImagesChanged);
-    if (payload.mapImagesChanged) {
+    if (payload.mapImagesChanged || !hadPack) {
       this.visionReady = false;
       this.startVisionReadyPoll();
     }
 
+    if (!hadPack && this.autoOpenedModalForMissingPack) {
+      this.modalVisible = false;
+      this.autoOpenedModalForMissingPack = false;
+    }
+
     this.renderToolbar();
     this.renderSidebar();
+    this.renderQuickFilterBar();
     this.renderFloorBar();
     this.updateRecenterFab();
     this.syncMapState();
     this.renderDetail();
-    if (this.modalVisible) {
-      this.renderModal();
-    }
+    this.renderEmptyState();
+    this.renderModal();
 
-    const delta = payload.totalMarkers - payload.previousMarkers;
-    const deltaLabel = delta > 0 ? `，新增 ${delta} 处` : delta < 0 ? `，调整 ${-delta} 处` : '';
     const shortRev = payload.revision ? ` (${payload.revision.slice(0, 7)})` : '';
     this.showStatusBanner(
-      `地图数据已自动更新至最新${shortRev}：共 ${payload.totalMarkers} 处收集物${deltaLabel}`,
+      t('toast.packUpdated', { count: payload.totalMarkers }) + shortRev,
     );
+    if (!hadPack && !this.modalVisible) {
+      this.scheduleAutoFeatureGuide();
+    }
   }
 
   private async checkPackUpdateManually(): Promise<void> {
@@ -1910,14 +2169,14 @@ export class SilverPalaceApp {
       const res = await invoke<PackUpdateStatusPayload>('check_pack_update');
       this.packUpdateStatus = res;
       if (res.state === 'upToDate') {
-        const shortRev = res.currentRef ? `（${res.currentRef.slice(0, 7)}）` : '';
-        this.showStatusBanner(`当前地图数据已是最新${shortRev}`);
+        const shortRev = res.currentRef ? ` (${res.currentRef.slice(0, 7)})` : '';
+        this.showStatusBanner(t('toast.packUpToDate', { rev: shortRev }));
       } else if (res.state === 'error' && res.error) {
-        this.showStatusBanner(`检测地图更新失败：${res.error}`);
+        this.showStatusBanner(res.error);
       }
     } catch (err) {
       this.modalError = String(err);
-      this.showStatusBanner(`检测地图更新失败：${String(err)}`);
+      this.showStatusBanner(String(err));
     } finally {
       this.downloadProgress = null;
       if (this.modalVisible) {
@@ -1927,10 +2186,12 @@ export class SilverPalaceApp {
   }
 
   private async downloadOnlinePack(): Promise<void> {
+    if (this.downloading || this.packUpdateStatus.state === 'downloading') return;
     this.downloading = true;
     this.modalError = null;
-    this.downloadProgress = { current: 0, total: 12, file: '连接国内镜像...', stage: '测速择优中' };
+    this.downloadProgress = { current: 0, total: 12, file: '...', stage: t('settings.packChecking') };
     this.renderModal();
+    this.renderEmptyState();
 
     try {
       const pack = await invoke<PackData>('download_online_pack');
@@ -1942,7 +2203,8 @@ export class SilverPalaceApp {
       this.mapCanvas.setPack(pack);
       this.startVisionReadyPoll();
       this.modalVisible = false;
-      this.showStatusBanner(`地图数据已更新：共 ${pack.totalMarkers} 处收集物`);
+      this.autoOpenedModalForMissingPack = false;
+      this.showStatusBanner(t('toast.packUpdated', { count: pack.totalMarkers }));
     } catch (err) {
       this.modalError = String(err);
     } finally {
@@ -1967,7 +2229,8 @@ export class SilverPalaceApp {
       this.mapCanvas.setPack(pack);
       this.startVisionReadyPoll();
       this.modalVisible = false;
-      this.showStatusBanner(`已加载本地地图数据：共 ${pack.totalMarkers} 处收集物`);
+      this.autoOpenedModalForMissingPack = false;
+      this.showStatusBanner(t('toast.packLoadedLocal', { count: pack.totalMarkers }));
       this.renderAll();
       this.scheduleAutoFeatureGuide();
     } catch (err) {
@@ -1991,9 +2254,10 @@ export class SilverPalaceApp {
 
   private async saveCustomNote(markerId: string, note: string): Promise<void> {
     const summary = await invoke<ProgressSummary>('save_marker_note', { id: markerId, note });
-    this.applyProgress(summary);
-    this.renderDetail();
-    this.showStatusBanner(note.trim() ? '备忘已保存' : '已清除备忘');
+    if (this.applyProgress(summary)) {
+      this.renderDetail();
+    }
+    this.showStatusBanner(note.trim() ? t('toast.noteSaved') : t('toast.noteCleared'));
   }
 
   private async saveMarkerElevation(markerId: string, level: ElevationLevel | null): Promise<void> {
@@ -2002,13 +2266,14 @@ export class SilverPalaceApp {
         id: markerId,
         level,
       });
-      this.applyProgress(summary);
-      this.renderAll();
+      if (this.applyProgress(summary)) {
+        this.renderAll();
+      }
       if (level) {
-        const lbl = level === 'unknown' ? '存疑 (?)' : ELEVATION_SHORT_LABELS[level];
-        this.showStatusBanner(`已将该点位纵轴高度校准为「${lbl}」`);
+        const lbl = level === 'unknown' ? `${getElevationShortLabel(level)} (?)` : getElevationShortLabel(level);
+        this.showStatusBanner(t('toast.elevSaved', { label: lbl }));
       } else {
-        this.showStatusBanner('已恢复该点位的默认高度标记');
+        this.showStatusBanner(t('toast.elevReset'));
       }
     } catch (err) {
       this.showStatusBanner(String(err));
@@ -2022,7 +2287,8 @@ export class SilverPalaceApp {
       collected: nextState,
       snapshotReason: null,
     });
-    this.applyProgress(summary);
+    const progressChanged = this.applyProgress(summary);
+    const prevSelectedId = this.selectedMarker?.id ?? null;
     if (
       nextState &&
       this.config.hideCollected &&
@@ -2041,19 +2307,35 @@ export class SilverPalaceApp {
         }
       }
     }
-    this.renderAll();
+    const selectionChanged = (this.selectedMarker?.id ?? null) !== prevSelectedId;
+    if (progressChanged) {
+      this.renderAll();
+    } else if (selectionChanged) {
+      this.syncMapState();
+      this.renderDetail();
+    }
 
     if (allowUndo) {
+      const displayName = localizeMarkerName(
+        marker.name,
+        marker.itemId,
+        marker.resolvedRegion,
+        getResolvedLocale(),
+        marker.title,
+      );
       this.showUndoToast(
-        nextState ? `已标记「${marker.name}」为已收集` : `已恢复「${marker.name}」为未收集`,
+        nextState
+          ? t('toast.markedCollected', { name: displayName })
+          : t('toast.markedUncollected', { name: displayName }),
         async () => {
           const rev = await invoke<ProgressSummary>('set_markers_collected', {
             ids: [marker.id],
             collected: !nextState,
             snapshotReason: null,
           });
-          this.applyProgress(rev);
-          this.renderAll();
+          if (this.applyProgress(rev)) {
+            this.renderAll();
+          }
         },
       );
     }
@@ -2066,10 +2348,12 @@ export class SilverPalaceApp {
       collected: true,
       snapshotReason: reason,
     });
-    this.applyProgress(summary);
+    const progressChanged = this.applyProgress(summary);
     this.boxSelectedIds = [];
     this.renderBoxSelectBar();
-    this.renderAll();
+    if (progressChanged) {
+      this.renderAll();
+    }
 
     this.showUndoToast(msg, async () => {
       const rev = await invoke<ProgressSummary>('set_markers_collected', {
@@ -2077,8 +2361,9 @@ export class SilverPalaceApp {
         collected: false,
         snapshotReason: null,
       });
-      this.applyProgress(rev);
-      this.renderAll();
+      if (this.applyProgress(rev)) {
+        this.renderAll();
+      }
     });
   }
 
@@ -2092,9 +2377,9 @@ export class SilverPalaceApp {
       this.showStatusBanner(
         this.onlyDeferred
           ? count > 0
-            ? `仅显示「稍后再拿」点位（共 ${count} 处）`
-            : '当前暂无「稍后再拿」点位'
-          : '已恢复显示全部筛选项',
+            ? t('toast.onlyDeferredOn', { count })
+            : t('toast.onlyDeferredEmpty')
+          : t('toast.onlyDeferredOff'),
       );
       return;
     }
@@ -2118,7 +2403,191 @@ export class SilverPalaceApp {
     void this.patchConfig({ hiddenItemIds: hidden });
   }
 
+  private saveCustomFilterPreset(rawName: string): void {
+    const name = rawName.trim().slice(0, 24);
+    if (!name) return;
+    const existing = this.config.customFilterPresets ?? [];
+    if (existing.length >= MAX_CUSTOM_FILTER_PRESETS) {
+      this.showStatusBanner(t('sidebar.presetLimitReached', { max: MAX_CUSTOM_FILTER_PRESETS }));
+      return;
+    }
+    const preset: CustomFilterPreset = {
+      id: `cfp_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+      name,
+      hiddenItemIds: Array.from(this.hiddenItemSet),
+      elevationFilter: this.elevationFilter,
+      onlyWithPassword: this.onlyWithPassword,
+    };
+    const nextList = [...existing, preset];
+    void this.patchConfig({ customFilterPresets: nextList });
+    this.showStatusBanner(t('sidebar.presetSavedToast', { name }));
+  }
+
+  private applyCustomFilterPreset(presetId: string): void {
+    const preset = (this.config.customFilterPresets ?? []).find((p) => p.id === presetId);
+    if (!preset) return;
+    this.onlyDeferred = false;
+    this.hiddenItemSet = new Set(preset.hiddenItemIds);
+    this.elevationFilter = preset.elevationFilter;
+    this.onlyWithPassword = Boolean(preset.onlyWithPassword);
+    void this.patchConfig({
+      hiddenItemIds: [...preset.hiddenItemIds],
+      elevationFilter: preset.elevationFilter,
+      onlyWithPassword: Boolean(preset.onlyWithPassword),
+    });
+    this.showStatusBanner(t('sidebar.presetAppliedToast', { name: preset.name }));
+  }
+
+  private deleteCustomFilterPreset(presetId: string): void {
+    const existing = this.config.customFilterPresets ?? [];
+    const target = existing.find((p) => p.id === presetId);
+    if (!target) return;
+    const nextList = existing.filter((p) => p.id !== presetId);
+    void this.patchConfig({ customFilterPresets: nextList });
+    this.showStatusBanner(t('sidebar.presetDeletedToast', { name: target.name }));
+  }
+
+  private handleElevationFilterChange(filter: ElevationFilter): void {
+    this.elevationFilter = filter;
+    this.config.elevationFilter = filter;
+    this.syncMapState();
+    this.renderQuickFilterBar();
+    this.renderSidebar();
+    void this.patchConfig({ elevationFilter: filter }, false);
+    if (this.modalVisible) this.renderModal();
+    const isUnderground = this.activeView.kind === 'indoor';
+    const names: Record<ElevationFilter, string> = {
+      all: t('settings.elevAll'),
+      elevated: isUnderground ? t('settings.elevHighSewer') : t('settings.elevHighSurface'),
+      indoor: isUnderground ? t('settings.elevIndoorSewer') : t('settings.elevIndoorSurface'),
+      ground: t('settings.elevGround'),
+      low: isUnderground ? t('settings.elevLowSewer') : t('settings.elevLowSurface'),
+      unknown: t('settings.elevUnknown'),
+    };
+    this.showStatusBanner(t('toast.elevFilterChanged', { label: names[filter] }));
+  }
+
+  private applyLocaleChange(rawLocale: string, persist: boolean): void {
+    void loadLocalePreference(rawLocale).then(() => {
+      const recenterLbl = this.recenterFabEl?.querySelector('#btnRecenterFabLabel');
+      if (recenterLbl) recenterLbl.textContent = t('map.recenterFab');
+      this.lastFloorBarKey = '';
+      this.lastActiveNavBarKey = '';
+      if (this.poseUnavailableToastEl && !this.poseUnavailableToastEl.hidden) {
+        this.renderPoseUnavailableToastContent();
+      }
+      this.mapCanvas?.refreshLocale();
+      this.diagnosticModal?.refreshLocale();
+      this.renderAll();
+      if (this.boxSelectedIds.length > 0) {
+        this.renderBoxSelectBar();
+      }
+      if (persist) {
+        void this.patchConfig({ locale: rawLocale as LocalePreference }, false);
+        this.showStatusBanner(t('toast.localeChanged'));
+      }
+    });
+  }
+
+  private renderPoseUnavailableToastContent(): void {
+    this.poseUnavailableToastEl.innerHTML = `
+      <span class="pose-toast-icon">${iconHtml('alertTriangle', 16)}</span>
+      <span class="pose-toast-text">${t('map.poseUnavailableFull')}</span>
+      <button type="button" class="pose-toast-diag-btn" id="btnOpenDiagFromToast" title="${escapeHtml(t('map.poseUnavailableDiagTip'))}">${escapeHtml(t('map.poseUnavailableDiagBtn'))}</button>
+      <button type="button" class="pose-toast-close" id="btnClosePoseToast" title="${escapeHtml(t('map.poseUnavailableCloseTip'))}">${iconHtml('x', 14)}</button>
+    `;
+    this.poseUnavailableToastEl
+      .querySelector('#btnOpenDiagFromToast')
+      ?.addEventListener('click', () => {
+        this.openDiagnosticModal();
+      });
+    this.poseUnavailableToastEl
+      .querySelector('#btnClosePoseToast')
+      ?.addEventListener('click', () => {
+        this.dismissedUnavailableEpisode = this.trackingAvailability.episodeId;
+        this.applyTrackingAvailability(this.trackingAvailability);
+      });
+  }
+
+  private renderQuickFilterBar(): void {
+    if (!this.quickFilterBar) return;
+    let passwordMarkerCount = 0;
+    if (this.pack) {
+      const view = this.activeView;
+      const pwdList = this.passwordMarkers;
+      for (let i = 0; i < pwdList.length; i++) {
+        const m = pwdList[i];
+        if (this.config.hideCollected && this.collectedSet.has(m.id)) continue;
+        if (this.hiddenItemSet.has(m.itemId)) continue;
+        if (view.kind === 'surface') {
+          if (m.indoor) continue;
+        } else {
+          if (!m.indoor || m.indoor.s !== view.sceneId || m.indoor.f !== view.floorId) {
+            continue;
+          }
+        }
+        passwordMarkerCount += 1;
+      }
+    }
+    this.quickFilterBar.render({
+      elevationFilter: this.elevationFilter,
+      onlyWithPassword: this.onlyWithPassword,
+      collapsed: Boolean(this.config.quickFilterCollapsed),
+      isUnderground: this.activeView.kind === 'indoor',
+      passwordMarkerCount,
+      visible: Boolean(this.pack),
+    });
+    requestAnimationFrame(() => this.updateTopHudCollisionOffset());
+  }
+
+  private updateTopHudCollisionOffset(): void {
+    if (!this.mapStageEl || !this.quickFilterBarEl || !this.topHudStackEl) return;
+    if (this.quickFilterBarEl.hidden) {
+      this.mapStageEl.style.setProperty('--top-hud-extra-y', '0px');
+      return;
+    }
+    const qfRect = this.quickFilterBarEl.getBoundingClientRect();
+    const hudRect = this.topHudStackEl.getBoundingClientRect();
+    if (qfRect.width <= 0 || hudRect.width <= 0) {
+      this.mapStageEl.style.setProperty('--top-hud-extra-y', '0px');
+      return;
+    }
+    // Check horizontal overlap between left-aligned QuickFilterBar and EVERY visible topHudStack child
+    // (respecting left-aligned #floorBar vs centered #activeNavBar / #poseUnavailableToast / #statusBanner)
+    let overlaps = false;
+    let hasVisibleChild = false;
+    const children = this.topHudStackEl.children;
+    for (let i = 0; i < children.length; i++) {
+      const el = children[i] as HTMLElement;
+      if (el.hidden) continue;
+      if (el.id === 'statusBanner' && !el.classList.contains('show')) continue;
+      const r = el.getBoundingClientRect();
+      if (r.width <= 0) continue;
+      hasVisibleChild = true;
+      const isLeftAligned = el.id === 'floorBar';
+      const childLeft = isLeftAligned
+        ? hudRect.left
+        : hudRect.left + Math.max(0, (hudRect.width - r.width) / 2);
+      if (qfRect.right + 10 > childLeft) {
+        overlaps = true;
+        break;
+      }
+    }
+    if (!hasVisibleChild) {
+      const defaultChildW = Math.min(360, hudRect.width);
+      const centeredLeft = hudRect.left + Math.max(0, (hudRect.width - defaultChildW) / 2);
+      overlaps = qfRect.right + 10 > centeredLeft;
+    }
+    const extraY = overlaps ? Math.ceil(qfRect.height + 8) : 0;
+    this.mapStageEl.style.setProperty('--top-hud-extra-y', `${extraY}px`);
+  }
+
   private applyNavigationState(nav: NavigationStatePayload): void {
+    const sig = JSON.stringify(nav);
+    if (sig === this.lastAppliedNavSig) {
+      return;
+    }
+    this.lastAppliedNavSig = sig;
     this.navigationState = nav;
     this.mapCanvas.setNavigationState(nav);
     this.renderActiveNavBar();
@@ -2136,37 +2605,55 @@ export class SilverPalaceApp {
       this.appShell.classList.remove('has-active-nav-bar');
       this.activeNavBarEl.hidden = true;
       this.activeNavBarEl.innerHTML = '';
+      this.updateTopHudCollisionOffset();
       return;
     }
-    const navKey = `${nav.markerId}|${nav.name}|${nav.stage}|${nav.stageLabel}|${nav.passwords[0] ?? ''}`;
+    const loc = getResolvedLocale();
+    const navKey = `${loc}|${nav.markerId}|${nav.name}|${nav.stage}|${nav.floorLabel ?? ''}|${nav.passwords[0] ?? ''}`;
     if (navKey === this.lastActiveNavBarKey && !this.activeNavBarEl.hidden) {
       return;
     }
     this.lastActiveNavBarKey = navKey;
     this.appShell.classList.add('has-active-nav-bar');
     this.activeNavBarEl.hidden = false;
+    const localizedNavName = localizeMarkerName(
+      nav.name,
+      nav.itemId ?? '',
+      nav.region ?? '',
+      loc,
+      null,
+    );
+    const locFloor = nav.floorLabel ? localizeFloor(nav.floorLabel, loc) : '';
+    const stageText =
+      nav.stage === 'to_sewer_entry'
+        ? t('hud.stageToSewer')
+        : nav.stage === 'switch_floor'
+          ? nav.targetKind === 'surface'
+            ? t('hud.stageReturnSurface')
+            : t('hud.stageSwitchFloor', { floor: locFloor || nav.stageLabel })
+          : '';
     const stagePill =
-      nav.stage !== 'direct' && nav.stageLabel
-        ? `<span class="active-nav-stage">${escapeHtml(nav.stageLabel)}</span>`
+      nav.stage !== 'direct' && stageText
+        ? `<span class="active-nav-stage">${escapeHtml(stageText)}</span>`
         : '';
     const pwdPill =
       nav.passwords.length > 0
         ? `<span class="active-nav-pwd">${iconHtml('keyRound', 12)}<span>${escapeHtml(nav.passwords[0])}</span></span>`
         : '';
     this.activeNavBarEl.innerHTML = `
-      <button type="button" class="active-nav-main" id="btnJumpActiveNav" title="点击居中查看目标点位">
+      <button type="button" class="active-nav-main" id="btnJumpActiveNav" title="${escapeHtml(t('map.activeNavJumpTip'))}">
         <span class="active-nav-ico">${iconHtml('navigation', 14)}</span>
-        <span class="active-nav-kicker">正在追踪收集</span>
-        <span class="active-nav-name">${escapeHtml(nav.name)}</span>
+        <span class="active-nav-kicker">${escapeHtml(t('hud.stageDirect'))}</span>
+        <span class="active-nav-name">${escapeHtml(localizedNavName)}</span>
         ${stagePill}
         ${pwdPill}
       </button>
       <div class="active-nav-actions">
-        <button type="button" class="tb-btn active-nav-btn" id="btnSkipActiveNav" title="换一个最近未收集点">
-          ${iconHtml('skipForward', 13)}<span>换一个</span>
+        <button type="button" class="tb-btn active-nav-btn" id="btnSkipActiveNav" title="${escapeHtml(t('map.activeNavSkipTip'))}">
+          ${iconHtml('skipForward', 13)}<span>${escapeHtml(t('map.skipNext'))}</span>
         </button>
-        <button type="button" class="tb-btn active-nav-btn" id="btnCancelActiveNav" title="取消当前追踪收集">
-          ${iconHtml('x', 13)}<span>取消</span>
+        <button type="button" class="tb-btn active-nav-btn" id="btnCancelActiveNav" title="${escapeHtml(t('map.activeNavCancelTip'))}">
+          ${iconHtml('x', 13)}<span>${escapeHtml(t('map.cancelTrack'))}</span>
         </button>
       </div>
     `;
@@ -2180,9 +2667,11 @@ export class SilverPalaceApp {
     this.activeNavBarEl.querySelector('#btnSkipActiveNav')?.addEventListener('click', () => {
       void this.skipNavigationTarget();
     });
+    requestAnimationFrame(() => this.updateTopHudCollisionOffset());
     this.activeNavBarEl.querySelector('#btnCancelActiveNav')?.addEventListener('click', () => {
       void this.clearNavigationTarget();
     });
+    this.updateTopHudCollisionOffset();
   }
 
   private async findNearestCollectible(): Promise<void> {
@@ -2195,13 +2684,23 @@ export class SilverPalaceApp {
         if (m) {
           this.mapCanvas.flyToMarker(m);
         }
-        const suffix = nav.region ? `（${nav.region}）` : '';
-        this.showStatusBanner(`正在追踪收集：${nav.name ?? nav.markerId}${suffix}`);
+        const loc = getResolvedLocale();
+        const displayName = localizeMarkerName(
+          nav.name ?? nav.markerId,
+          nav.itemId ?? '',
+          nav.region ?? '',
+          loc,
+          m?.title,
+        );
+        const locRegion = nav.region ? localizeDistrict(nav.region, loc) : '';
+        const regionStr =
+          locRegion && !displayName.includes(locRegion) ? ` (${locRegion})` : '';
+        this.showStatusBanner(t('toast.pinnedNearest', { name: `${displayName}${regionStr}` }));
       } else {
-        this.showStatusBanner('当前筛选条件下没有可追踪的未收集点位');
+        this.showStatusBanner(t('toast.noUncollected'));
       }
     } catch (err) {
-      this.showStatusBanner(`寻找最近收集品失败：${String(err)}`);
+      this.showStatusBanner(String(err));
     }
   }
 
@@ -2211,9 +2710,16 @@ export class SilverPalaceApp {
         markerId: marker.id,
       });
       this.applyNavigationState(nav);
-      this.showStatusBanner(`已开始追踪收集：${marker.name}`);
+      const displayName = localizeMarkerName(
+        marker.name,
+        marker.itemId,
+        marker.resolvedRegion,
+        getResolvedLocale(),
+        marker.title,
+      );
+      this.showStatusBanner(t('toast.navStarted', { name: displayName }));
     } catch (err) {
-      this.showStatusBanner(`开启追踪收集失败：${String(err)}`);
+      this.showStatusBanner(String(err));
     }
   }
 
@@ -2226,12 +2732,19 @@ export class SilverPalaceApp {
         if (m) {
           this.mapCanvas.flyToMarker(m);
         }
-        this.showStatusBanner(`已切换追踪收集目标：${nav.name ?? nav.markerId}`);
+        const displayName = localizeMarkerName(
+          nav.name ?? nav.markerId,
+          nav.itemId ?? '',
+          nav.region ?? '',
+          getResolvedLocale(),
+          m?.title,
+        );
+        this.showStatusBanner(t('toast.navSwitched', { name: displayName }));
       } else {
-        this.showStatusBanner('没有更多可切换的未收集点位');
+        this.showStatusBanner(t('toast.navNoMore'));
       }
     } catch (err) {
-      this.showStatusBanner(`切换追踪目标失败：${String(err)}`);
+      this.showStatusBanner(String(err));
     }
   }
 
@@ -2239,9 +2752,9 @@ export class SilverPalaceApp {
     try {
       const nav = await invoke<NavigationStatePayload>('clear_navigation_target');
       this.applyNavigationState(nav);
-      this.showStatusBanner('已取消追踪收集');
+      this.showStatusBanner(t('toast.navCanceled'));
     } catch (err) {
-      this.showStatusBanner(`取消追踪收集失败：${String(err)}`);
+      this.showStatusBanner(String(err));
     }
   }
 
@@ -2252,24 +2765,29 @@ export class SilverPalaceApp {
         deferred,
         reason: deferred ? reason : null,
       });
-      this.applyProgress(summary);
+      const progressChanged = this.applyProgress(summary);
+      let clearedOnlyDeferred = false;
       if (!deferred && this.onlyDeferred && Object.keys(this.progress.deferred).length === 0) {
         this.onlyDeferred = false;
+        clearedOnlyDeferred = true;
       }
-      this.renderAll();
+      if (progressChanged || clearedOnlyDeferred) {
+        this.renderAll();
+      }
       if (deferred) {
-        this.showStatusBanner(`已标为「稍后再拿」${reason ? `（${reason}）` : ''}`);
+        const locReason = reason ? ` (${localizeDeferredReason(reason, getResolvedLocale())})` : '';
+        this.showStatusBanner(t('toast.deferredSet', { reason: locReason }));
       } else {
-        this.showStatusBanner('已取消「稍后再拿」标记');
+        this.showStatusBanner(t('toast.deferredCleared'));
       }
     } catch (err) {
-      this.showStatusBanner(`更新稍后再拿失败：${String(err)}`);
+      this.showStatusBanner(String(err));
     }
   }
 
   private async toggleSingleMarkerDeferred(marker: MarkerRecord): Promise<void> {
     if (this.collectedSet.has(marker.id)) {
-      this.showStatusBanner('该点位已收集，无需标为稍后再拿');
+      this.showStatusBanner(t('toast.alreadyCollectedDefer'));
       return;
     }
     const isDeferred = marker.id in this.progress.deferred;
@@ -2286,6 +2804,7 @@ export class SilverPalaceApp {
       this.modalToastBannerEl.classList.remove('show');
       this.statusBannerEl.textContent = msg;
       this.statusBannerEl.classList.add('show');
+      this.updateTopHudCollisionOffset();
     }
     if (this.statusTimer) window.clearTimeout(this.statusTimer);
     this.statusTimer = window.setTimeout(() => {
@@ -2307,7 +2826,7 @@ export class SilverPalaceApp {
     this.undoToastEl.classList.add('is-open');
     this.undoToastEl.innerHTML = `
       <span>${escapeHtml(text)}</span>
-      <button type="button" class="tb-btn primary" id="btnUndoAction">撤销</button>
+      <button type="button" class="tb-btn primary" id="btnUndoAction">${escapeHtml(t('map.undoBtn'))}</button>
     `;
     const hideToast = () => {
       if (this.undoToastEl.hidden) return;
@@ -2374,14 +2893,14 @@ export class SilverPalaceApp {
       this.boxBarEl.classList.add('is-open');
     }
     this.boxBarEl.innerHTML = `
-      <span>框选了 <b>${count}</b> 处未收集点位</span>
-      <button type="button" class="tb-btn primary" id="btnConfirmBox">全部标为已收集</button>
-      <button type="button" class="tb-btn" id="btnCancelBox">取消</button>
+      <span>${escapeHtml(t('map.boxSelectCount', { count }))}</span>
+      <button type="button" class="tb-btn primary" id="btnConfirmBox">${escapeHtml(t('map.boxSelectMarkAll'))}</button>
+      <button type="button" class="tb-btn" id="btnCancelBox">${escapeHtml(t('map.clearBoxSelect'))}</button>
     `;
     this.boxBarEl.querySelector('#btnConfirmBox')?.addEventListener('click', () => {
       void this.batchMarkCollected(
         [...this.boxSelectedIds],
-        `已批量标完框选的 ${count} 处点位`,
+        t('toast.batchMarked', { count }),
         'batch_box',
       );
     });
@@ -2430,8 +2949,9 @@ export class SilverPalaceApp {
       hideFloorBar();
       return;
     }
+    const loc = getResolvedLocale();
     const curFloorId = this.activeView.floorId;
-    const floorBarKey = `${sc.id}|${curFloorId}|${sc.floors.map((f) => f.id).join(',')}`;
+    const floorBarKey = `${loc}|${sc.id}|${curFloorId}|${sc.floors.map((f) => f.id).join(',')}`;
     if (floorBarKey === this.lastFloorBarKey && !this.floorBarEl.hidden && !this.floorBarEl.classList.contains('is-closing')) {
       return;
     }
@@ -2445,13 +2965,14 @@ export class SilverPalaceApp {
       void this.floorBarEl.offsetWidth;
       this.floorBarEl.classList.add('is-open');
     }
+    const scLabel = localizeSewerScene(sc.id, sc.name, loc);
     this.floorBarEl.innerHTML = `
-      <button type="button" class="tb-btn" id="btnBackSurface">返回地面</button>
-      <span class="floor-bar-title">${escapeHtml(sc.name)}</span>
+      <button type="button" class="tb-btn" id="btnBackSurface">${escapeHtml(t('map.returnSurface'))}</button>
+      <span class="floor-bar-title">${escapeHtml(scLabel)}</span>
       ${sc.floors
         .map(
           (f) =>
-            `<button type="button" class="tb-btn ${f.id === curFloorId ? 'primary' : ''}" data-floor-id="${escapeHtml(f.id)}">${escapeHtml(f.label)}</button>`,
+            `<button type="button" class="tb-btn ${f.id === curFloorId ? 'primary' : ''}" data-floor-id="${escapeHtml(f.id)}">${escapeHtml(localizeFloor(f.label, loc))}</button>`,
         )
         .join('')}
     `;
@@ -2466,6 +2987,7 @@ export class SilverPalaceApp {
         }
       });
     });
+    this.updateTopHudCollisionOffset();
   }
 
   private syncMapState(): void {
@@ -2478,6 +3000,7 @@ export class SilverPalaceApp {
       customNotes: this.progress.notes,
       showElevationBadges: this.config.showElevationBadges,
       elevationFilter: this.elevationFilter,
+      onlyWithPassword: this.onlyWithPassword,
       searchQuery: this.searchQuery,
       searchMatchIdSet: this.searchQuery.trim() ? this.searchMatchIdSet : null,
       selectedId: this.selectedMarker?.id ?? null,
@@ -2517,6 +3040,9 @@ export class SilverPalaceApp {
       hiddenItemIds: this.hiddenItemSet,
       deferredMap: this.progress.deferred,
       onlyDeferred: this.onlyDeferred,
+      elevationFilter: this.elevationFilter,
+      onlyWithPassword: this.onlyWithPassword,
+      customPresets: this.config.customFilterPresets ?? [],
     });
   }
 
@@ -2588,9 +3114,9 @@ export class SilverPalaceApp {
               this.featureGuide.skip(true);
             }
             this.diagnosticModal?.close(this.selftestMode);
-            this.showStatusBanner(`已保存 ${bucket} 小地图校准，人物定位已生效，后续启动不再提醒`);
+            this.showStatusBanner(t('toast.calibSavedOnboarding', { bucket }));
           } else {
-            this.showStatusBanner(`已保存 ${bucket} 小地图校准并立即生效`);
+            this.showStatusBanner(t('diag.savedNotice', { bucket }));
           }
         },
         onOpenGuide: () => {
@@ -2627,25 +3153,14 @@ export class SilverPalaceApp {
       void this.refreshDiagnosticSummary();
     }
 
-    if (
-      wasOnboarding &&
-      !savedInOpen &&
-      !this.config.minimapCalibrationCompleted &&
-      getUnseenCalibrationEntryGuideSteps(this.config.seenGuideIds ?? []).length > 0
-    ) {
+    if (wasOnboarding && !savedInOpen && !this.config.minimapCalibrationCompleted) {
       if (this.selftestMode) {
-        this.openCalibrationEntryGuide();
+        if (getUnseenCalibrationEntryGuideSteps(this.config.seenGuideIds ?? []).length > 0) {
+          this.openCalibrationEntryGuide();
+        }
       } else {
-        this.guideChainTimer = window.setTimeout(() => {
-          this.guideChainTimer = null;
-          if (
-            !this.diagnosticModal?.isVisible() &&
-            !this.featureGuide.isVisible() &&
-            !this.miniPillMode
-          ) {
-            this.openCalibrationEntryGuide();
-          }
-        }, 190);
+        this.dismissAllOnboardingGuides();
+        this.showStatusBanner(t('toast.calibEntryDone'));
       }
     }
   }
@@ -2689,11 +3204,11 @@ export class SilverPalaceApp {
     await this.patchConfig({ captureBackend: mode });
     this.diagnosticModal?.syncBackendConfig(mode);
     const labels: Record<CaptureBackendMode, string> = {
-      auto: '自动（优先 GDI，HDR/异常自动切 WGC）',
-      gdi: '仅 GDI（标准极速）',
-      wgc: '强制 WGC（HDR 色调映射 + 穿透捕获）',
+      auto: t('settings.captureAuto'),
+      gdi: t('settings.captureGdi'),
+      wgc: t('settings.captureWgc'),
     };
-    this.showStatusBanner(`截屏后端已切换：${labels[mode]}`);
+    this.showStatusBanner(t('toast.backendSwitched', { label: labels[mode] }));
     await this.refreshDiagnosticSummary();
   }
 
@@ -2715,16 +3230,114 @@ export class SilverPalaceApp {
       hudHotkeyWarning: this.hudHotkeyWarning,
       instant: this.selftestMode,
     });
+    this.renderEmptyState();
+  }
+
+  private updateEmptyStateProgressInPlace(progress: DownloadProgress): boolean {
+    if (!this.mapEmptyStateEl || this.mapEmptyStateEl.hidden) return false;
+    const stageEl = this.mapEmptyStateEl.querySelector<HTMLElement>('#emptyStateDlStage');
+    const pctEl = this.mapEmptyStateEl.querySelector<HTMLElement>('#emptyStateDlPct');
+    const fillEl = this.mapEmptyStateEl.querySelector<HTMLElement>('#emptyStateDlFill');
+    if (!stageEl || !pctEl || !fillEl) return false;
+    const pct = progress.total > 0 ? Math.round((progress.current / progress.total) * 100) : 0;
+    stageEl.textContent = progress.file ? `${progress.stage} · ${progress.file}` : progress.stage;
+    pctEl.textContent = `${pct}%`;
+    fillEl.style.width = `${pct}%`;
+    return true;
+  }
+
+  private renderEmptyState(): void {
+    if (!this.mapEmptyStateEl) return;
+    const hasValidPack = Boolean(this.pack && this.pack.totalMarkers > 0);
+    if (hasValidPack || this.modalVisible) {
+      this.mapEmptyStateEl.hidden = true;
+      this.mapEmptyStateEl.innerHTML = '';
+      return;
+    }
+
+    const busy =
+      this.downloading ||
+      this.packUpdateStatus.state === 'checking' ||
+      this.packUpdateStatus.state === 'downloading';
+    const errText =
+      this.modalError ?? (this.packUpdateStatus.state === 'error' ? this.packUpdateStatus.error : null);
+    const pct =
+      this.downloadProgress && this.downloadProgress.total > 0
+        ? Math.round((this.downloadProgress.current / this.downloadProgress.total) * 100)
+        : this.packUpdateStatus.state === 'downloading'
+          ? this.packUpdateStatus.progressPct
+          : 0;
+
+    let bodyHtml = '';
+    if (busy) {
+      const stageTxt =
+        this.downloadProgress?.stage ??
+        this.packUpdateStatus.stage ??
+        t('settings.packChecking');
+      const fileTxt = this.downloadProgress?.file ?? this.packUpdateStatus.file ?? '';
+      bodyHtml = `
+        <div class="empty-state-title">${escapeHtml(t('emptyState.downloadingTitle'))}</div>
+        <div class="empty-state-desc">${escapeHtml(t('emptyState.downloadingDesc'))}</div>
+        <div class="dl-progress-wrap empty-state-prog">
+          <div class="dl-progress-meta">
+            <span id="emptyStateDlStage">${escapeHtml(fileTxt ? `${stageTxt} · ${fileTxt}` : stageTxt)}</span>
+            <span id="emptyStateDlPct">${pct}%</span>
+          </div>
+          <div class="progress-track"><div class="progress-fill" id="emptyStateDlFill" style="width:${pct}%"></div></div>
+        </div>
+        <div class="empty-state-actions">
+          <button type="button" class="tb-btn" id="btnEmptyOpenSettings">${escapeHtml(t('emptyState.openSettings'))}</button>
+        </div>
+      `;
+    } else if (errText) {
+      bodyHtml = `
+        <div class="empty-state-title">${escapeHtml(t('emptyState.errorTitle'))}</div>
+        <div class="empty-state-desc is-error">${escapeHtml(errText)}</div>
+        <div class="empty-state-actions">
+          <button type="button" class="tb-btn primary" id="btnEmptyDownloadNow">${escapeHtml(t('emptyState.retryDownload'))}</button>
+          <button type="button" class="tb-btn" id="btnEmptyOpenSettings">${escapeHtml(t('emptyState.openSettings'))}</button>
+        </div>
+      `;
+    } else {
+      bodyHtml = `
+        <div class="empty-state-title">${escapeHtml(t('emptyState.title'))}</div>
+        <div class="empty-state-desc">${escapeHtml(t('emptyState.desc'))}</div>
+        <div class="empty-state-actions">
+          <button type="button" class="tb-btn primary" id="btnEmptyDownloadNow">${escapeHtml(t('settings.downloadDataBtn'))}</button>
+          <button type="button" class="tb-btn" id="btnEmptyOpenSettings">${escapeHtml(t('emptyState.openSettings'))}</button>
+        </div>
+      `;
+    }
+
+    this.mapEmptyStateEl.hidden = false;
+    this.mapEmptyStateEl.innerHTML = `
+      <div class="empty-state-card">
+        <div class="empty-state-icon">${iconHtml('map', 22)}</div>
+        ${bodyHtml}
+      </div>
+    `;
+    this.mapEmptyStateEl.querySelector('#btnEmptyDownloadNow')?.addEventListener('click', () => {
+      void this.downloadOnlinePack();
+    });
+    this.mapEmptyStateEl.querySelector('#btnEmptyOpenSettings')?.addEventListener('click', () => {
+      this.setupModal.setActiveTab('data');
+      this.modalVisible = true;
+      this.autoOpenedModalForMissingPack = false;
+      this.renderEmptyState();
+      this.renderModal();
+    });
   }
 
   private renderAll(): void {
     this.renderToolbar();
     this.renderSidebar();
+    this.renderQuickFilterBar();
     this.renderFloorBar();
     this.renderActiveNavBar();
     this.updateRecenterFab();
     this.syncMapState();
     this.renderDetail();
+    this.renderEmptyState();
     this.renderModal();
   }
 }
@@ -2751,7 +3364,22 @@ function createEmptyNavigationState(): NavigationStatePayload {
     stageSubtext: null,
     distanceMeters: null,
     autoMode: false,
+    entryId: null,
+    entryImage: null,
+    entrySceneName: null,
   };
+}
+
+function stripTrailingRegionSuffix(label: string, region: string): string {
+  const cleanReg = region.trim();
+  if (!cleanReg) return label;
+  const trimmed = label.trim();
+  for (const sep of [` - ${cleanReg}`, `-${cleanReg}`, ` (${cleanReg})`, `（${cleanReg}）`]) {
+    if (trimmed.endsWith(sep) && trimmed.length > sep.length) {
+      return trimmed.slice(0, -sep.length).trim();
+    }
+  }
+  return trimmed;
 }
 
 function escapeHtml(text: string): string {

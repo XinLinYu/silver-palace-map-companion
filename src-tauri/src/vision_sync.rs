@@ -339,9 +339,17 @@ pub fn pixel_rect_to_leaflet_bounds_unclamped(
     [[south_lat, west_lng], [north_lat, east_lng]]
 }
 
-fn smooth_3x3_slice(src: &[u8], w: usize, h: usize) -> Vec<u8> {
-    let mut tmp = vec![0u16; w * h];
-    let mut out = vec![0u8; w * h];
+fn smooth_3x3_slice_into(src: &[u8], w: usize, h: usize, tmp: &mut Vec<u16>, out: &mut Vec<u8>) {
+    let n = w * h;
+    if tmp.len() != n {
+        tmp.resize(n, 0);
+    }
+    if out.len() != n {
+        out.resize(n, 0);
+    }
+    if n == 0 {
+        return;
+    }
 
     for y in 0..h {
         let row = y * w;
@@ -364,44 +372,86 @@ fn smooth_3x3_slice(src: &[u8], w: usize, h: usize) -> Vec<u8> {
             out[yc + x] = ((sum + 8) >> 4) as u8;
         }
     }
+}
+
+fn smooth_3x3_slice(src: &[u8], w: usize, h: usize) -> Vec<u8> {
+    let mut tmp = Vec::with_capacity(w * h);
+    let mut out = Vec::with_capacity(w * h);
+    smooth_3x3_slice_into(src, w, h, &mut tmp, &mut out);
     out
 }
 
-/// Fast O(W*H) separable square erosion of a binary mask by radius `r`.
-fn erode_mask_square(mask: &[bool], w: usize, h: usize, r: usize) -> Vec<bool> {
-    if r == 0 || w == 0 || h == 0 {
-        return mask.to_vec();
+/// Cache-friendly O(W*H) separable square erosion reusing caller scratch buffers (row-major vertical sweep).
+fn erode_mask_square_into(
+    mask: &[bool],
+    w: usize,
+    h: usize,
+    r: usize,
+    horiz: &mut Vec<bool>,
+    prefix: &mut Vec<usize>,
+    out: &mut Vec<bool>,
+) {
+    let n = w * h;
+    if out.len() != n {
+        out.resize(n, false);
     }
+    if r == 0 || n == 0 {
+        out.copy_from_slice(mask);
+        return;
+    }
+    out.fill(false);
     let window = 2 * r + 1;
-    let mut horiz = vec![false; w * h];
-    let mut prefix = vec![0usize; w + 1];
+    if w < window || h < window {
+        return;
+    }
+    if horiz.len() != n {
+        horiz.resize(n, false);
+    }
+    let need_prefix = (w + 1).max(w);
+    if prefix.len() < need_prefix {
+        prefix.resize(need_prefix, 0);
+    }
 
     for y in 0..h {
         let row = y * w;
         prefix[0] = 0;
         for x in 0..w {
-            prefix[x + 1] = prefix[x] + if mask[row + x] { 1 } else { 0 };
+            prefix[x + 1] = prefix[x] + (mask[row + x] as usize);
         }
-        for x in r..w.saturating_sub(r) {
-            if prefix[x + r + 1] - prefix[x - r] == window {
-                horiz[row + x] = true;
-            }
+        for x in r..(w - r) {
+            horiz[row + x] = prefix[x + r + 1] - prefix[x - r] == window;
         }
     }
 
-    let mut out = vec![false; w * h];
-    let mut col_prefix = vec![0usize; h + 1];
-    for x in r..w.saturating_sub(r) {
-        col_prefix[0] = 0;
-        for y in 0..h {
-            col_prefix[y + 1] = col_prefix[y] + if horiz[y * w + x] { 1 } else { 0 };
+    let col_cnt = &mut prefix[..w];
+    col_cnt.fill(0);
+    for y in 0..window {
+        let row = &horiz[y * w..(y + 1) * w];
+        for x in r..(w - r) {
+            col_cnt[x] += row[x] as usize;
         }
-        for y in r..h.saturating_sub(r) {
-            if col_prefix[y + r + 1] - col_prefix[y - r] == window {
-                out[y * w + x] = true;
+    }
+    for y in r..(h - r) {
+        let out_row = &mut out[y * w..(y + 1) * w];
+        for x in r..(w - r) {
+            out_row[x] = col_cnt[x] == window;
+        }
+        if y + r + 1 < h {
+            let sub_row = &horiz[(y - r) * w..(y - r + 1) * w];
+            let add_row = &horiz[(y + r + 1) * w..(y + r + 2) * w];
+            for x in r..(w - r) {
+                col_cnt[x] = col_cnt[x] + (add_row[x] as usize) - (sub_row[x] as usize);
             }
         }
     }
+}
+
+/// Fast O(W*H) separable square erosion of a binary mask by radius `r`.
+fn erode_mask_square(mask: &[bool], w: usize, h: usize, r: usize) -> Vec<bool> {
+    let mut horiz = Vec::new();
+    let mut prefix = Vec::new();
+    let mut out = Vec::new();
+    erode_mask_square_into(mask, w, h, r, &mut horiz, &mut prefix, &mut out);
     out
 }
 
@@ -666,15 +716,19 @@ fn resize_gray_triangle_fast(gray: &GrayImage, dst_w: u32, dst_h: u32) -> GrayIm
     }
 
     let mut out = vec![0u8; dw * dh];
+    let mut row_acc = vec![0u32; dw];
     for dy in 0..dh {
-        let drow = dy * dw;
-        let yt = &y_taps[dy];
-        for dx in 0..dw {
-            let mut acc = 0u32;
-            for &(sy, w) in yt {
-                acc += tmp[sy * dw + dx] as u32 * w as u32;
+        row_acc.fill(0);
+        for &(sy, w) in &y_taps[dy] {
+            let w32 = w as u32;
+            let srow = &tmp[sy * dw..(sy + 1) * dw];
+            for (acc, &v) in row_acc.iter_mut().zip(srow.iter()) {
+                *acc += v as u32 * w32;
             }
-            out[drow + dx] = ((acc + 512) >> 10).min(255) as u8;
+        }
+        let drow = &mut out[dy * dw..(dy + 1) * dw];
+        for (dst, &acc) in drow.iter_mut().zip(row_acc.iter()) {
+            *dst = ((acc + 512) >> 10).min(255) as u8;
         }
     }
 
@@ -687,7 +741,7 @@ fn build_thumbnail(gray: &GrayImage, mask: Option<&[bool]>) -> (u32, u32, Vec<u8
     let scale = (THUMB_MAX_DIM as f32 / w.max(h) as f32).min(1.0);
     let tw = ((w as f32 * scale).round() as u32).max(16);
     let th = ((h as f32 * scale).round() as u32).max(16);
-    let thumb_img = image::imageops::resize(gray, tw, th, FilterType::Triangle);
+    let thumb_img = resize_gray_triangle_fast(gray, tw, th);
     let thumb_mask = if let Some(m) = mask {
         let mask_img = GrayImage::from_raw(
             w,
@@ -695,7 +749,7 @@ fn build_thumbnail(gray: &GrayImage, mask: Option<&[bool]>) -> (u32, u32, Vec<u8
             m.iter().map(|&b| if b { 255u8 } else { 0u8 }).collect(),
         )
         .unwrap();
-        let rm = image::imageops::resize(&mask_img, tw, th, FilterType::Triangle);
+        let rm = resize_gray_triangle_fast(&mask_img, tw, th);
         rm.as_raw()
             .iter()
             .map(|&v| if v >= 200 { 255u8 } else { 0u8 })
@@ -713,7 +767,7 @@ fn compute_sobel_edge_map(gray: &GrayImage, target_scale: f32) -> EdgeGradientMa
     let resized = if (actual_scale - 1.0).abs() < 0.01 {
         gray.clone()
     } else {
-        image::imageops::resize(gray, w, h, FilterType::Triangle)
+        resize_gray_triangle_fast(gray, w, h)
     };
     let sm = smooth_3x3_slice(resized.as_raw(), w as usize, h as usize);
     let wu = w as usize;
@@ -1102,7 +1156,7 @@ fn build_target_index(
         let resized = if (actual_scale - 1.0).abs() < 0.005 {
             gray.clone()
         } else {
-            image::imageops::resize(gray, lw, lh, FilterType::Triangle)
+            resize_gray_triangle_fast(gray, lw, lh)
         };
 
         let cell_px = if is_indoor { 44 } else { 70 };
@@ -2356,7 +2410,7 @@ impl MapFeatureIndex {
         let work_img = if work_w == scr_w {
             screenshot.clone()
         } else {
-            image::imageops::resize(screenshot, work_w, work_h, FilterType::Triangle)
+            resize_gray_triangle_fast(screenshot, work_w, work_h)
         };
 
         // Ignore outer 10% border where game HUD bars, compass, and side buttons sit.
@@ -3066,7 +3120,7 @@ impl MapFeatureIndex {
         let work_img = if work_w == w && work_h == h {
             minimap_img.clone()
         } else {
-            image::imageops::resize(minimap_img, work_w, work_h, FilterType::Triangle)
+            resize_gray_triangle_fast(minimap_img, work_w, work_h)
         };
 
         let cx_work = work_w as f32 * 0.5;
@@ -4162,41 +4216,79 @@ fn angle_diff_deg(a: f32, b: f32) -> f32 {
     ((a - b + 540.0).rem_euclid(360.0) - 180.0).abs()
 }
 
-fn dilate_mask_square(mask: &[bool], w: usize, h: usize, r: usize) -> Vec<bool> {
-    if r == 0 || w == 0 || h == 0 {
-        return mask.to_vec();
+/// Cache-friendly O(W*H) separable square dilation reusing caller scratch buffers (row-major vertical sweep).
+fn dilate_mask_square_into(
+    mask: &[bool],
+    w: usize,
+    h: usize,
+    r: usize,
+    horiz: &mut Vec<bool>,
+    prefix: &mut Vec<usize>,
+    out: &mut Vec<bool>,
+) {
+    let n = w * h;
+    if out.len() != n {
+        out.resize(n, false);
     }
-    let mut horiz = vec![false; w * h];
-    let mut prefix = vec![0usize; w + 1];
+    if r == 0 || n == 0 {
+        out.copy_from_slice(mask);
+        return;
+    }
+    if horiz.len() != n {
+        horiz.resize(n, false);
+    }
+    let need_prefix = w + 1;
+    if prefix.len() < need_prefix {
+        prefix.resize(need_prefix, 0);
+    }
+
     for y in 0..h {
         let row = y * w;
         prefix[0] = 0;
         for x in 0..w {
-            prefix[x + 1] = prefix[x] + if mask[row + x] { 1 } else { 0 };
+            prefix[x + 1] = prefix[x] + (mask[row + x] as usize);
         }
         for x in 0..w {
             let x0 = x.saturating_sub(r);
             let x1 = (x + r + 1).min(w);
-            if prefix[x1] > prefix[x0] {
-                horiz[row + x] = true;
+            horiz[row + x] = prefix[x1] > prefix[x0];
+        }
+    }
+
+    let col_cnt = &mut prefix[..w];
+    col_cnt.fill(0);
+    let init_rows = (r + 1).min(h);
+    for y in 0..init_rows {
+        let row = &horiz[y * w..(y + 1) * w];
+        for x in 0..w {
+            col_cnt[x] += row[x] as usize;
+        }
+    }
+    for y in 0..h {
+        let out_row = &mut out[y * w..(y + 1) * w];
+        for x in 0..w {
+            out_row[x] = col_cnt[x] > 0;
+        }
+        if y >= r {
+            let sub_row = &horiz[(y - r) * w..(y - r + 1) * w];
+            for x in 0..w {
+                col_cnt[x] -= sub_row[x] as usize;
+            }
+        }
+        if y + r + 1 < h {
+            let add_row = &horiz[(y + r + 1) * w..(y + r + 2) * w];
+            for x in 0..w {
+                col_cnt[x] += add_row[x] as usize;
             }
         }
     }
-    let mut out = vec![false; w * h];
-    let mut col_prefix = vec![0usize; h + 1];
-    for x in 0..w {
-        col_prefix[0] = 0;
-        for y in 0..h {
-            col_prefix[y + 1] = col_prefix[y] + if horiz[y * w + x] { 1 } else { 0 };
-        }
-        for y in 0..h {
-            let y0 = y.saturating_sub(r);
-            let y1 = (y + r + 1).min(h);
-            if col_prefix[y1] > col_prefix[y0] {
-                out[y * w + x] = true;
-            }
-        }
-    }
+}
+
+fn dilate_mask_square(mask: &[bool], w: usize, h: usize, r: usize) -> Vec<bool> {
+    let mut horiz = Vec::new();
+    let mut prefix = Vec::new();
+    let mut out = Vec::new();
+    dilate_mask_square_into(mask, w, h, r, &mut horiz, &mut prefix, &mut out);
     out
 }
 
@@ -4293,11 +4385,88 @@ fn hud_geometry_luts() -> &'static HudGeometryLuts {
 /// pause menus, companion overlay, and desktop clutter), refines circle center, extracts the
 /// yellow player chevron screen heading, locks the 4-fold compass medallion phase, and produces
 /// an icon-masked canonical `160x160` patch ready for two-stage dense ZNCC matching.
+struct HudExtractScratch {
+    gold_pts: Vec<(f32, f32)>,
+    luma_raw: Vec<u8>,
+    icon_hit: Vec<bool>,
+    white_poi_raw: Vec<bool>,
+    visited_white: Vec<bool>,
+    comp_queue: Vec<usize>,
+    raw_valid: Vec<bool>,
+    morph_horiz: Vec<bool>,
+    morph_out: Vec<bool>,
+    morph_prefix: Vec<usize>,
+    smooth_tmp: Vec<u16>,
+}
+
+impl HudExtractScratch {
+    fn new(n_pixels: usize) -> Self {
+        let side = (CANONICAL_HUD_SIZE as usize).max(1);
+        Self {
+            gold_pts: Vec::with_capacity(256),
+            luma_raw: vec![0u8; n_pixels],
+            icon_hit: vec![false; n_pixels],
+            white_poi_raw: vec![false; n_pixels],
+            visited_white: vec![false; n_pixels],
+            comp_queue: Vec::with_capacity(256),
+            raw_valid: vec![false; n_pixels],
+            morph_horiz: vec![false; n_pixels],
+            morph_out: vec![false; n_pixels],
+            morph_prefix: vec![0usize; side + 1],
+            smooth_tmp: vec![0u16; n_pixels],
+        }
+    }
+
+    fn reset_stage_c(&mut self, n_pixels: usize) {
+        if self.luma_raw.len() != n_pixels {
+            self.luma_raw.resize(n_pixels, 0);
+            self.icon_hit.resize(n_pixels, false);
+            self.white_poi_raw.resize(n_pixels, false);
+            self.visited_white.resize(n_pixels, false);
+            self.raw_valid.resize(n_pixels, false);
+        }
+        self.luma_raw.fill(0);
+        self.icon_hit.fill(false);
+        self.white_poi_raw.fill(false);
+        self.visited_white.fill(false);
+        self.raw_valid.fill(false);
+        self.comp_queue.clear();
+    }
+}
+
+thread_local! {
+    static HUD_EXTRACT_SCRATCH: std::cell::RefCell<HudExtractScratch> =
+        std::cell::RefCell::new(HudExtractScratch::new(
+            (CANONICAL_HUD_SIZE as usize) * (CANONICAL_HUD_SIZE as usize),
+        ));
+}
+
+/// Validates and extracts a HUD circular minimap patch from a small desktop crop.
+/// Uses thread-local scratch buffers to eliminate per-tick heap allocations at 8 Hz.
 pub fn extract_hud_minimap_patch(
     crop_rgba: &RgbaImage,
     nominal_cx: f32,
     nominal_cy: f32,
     nominal_r_inner: f32,
+) -> Result<HudMinimapPatch, HudGateReject> {
+    HUD_EXTRACT_SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        extract_hud_minimap_patch_with_scratch(
+            crop_rgba,
+            nominal_cx,
+            nominal_cy,
+            nominal_r_inner,
+            &mut scratch,
+        )
+    })
+}
+
+fn extract_hud_minimap_patch_with_scratch(
+    crop_rgba: &RgbaImage,
+    nominal_cx: f32,
+    nominal_cy: f32,
+    nominal_r_inner: f32,
+    scratch: &mut HudExtractScratch,
 ) -> Result<HudMinimapPatch, HudGateReject> {
     let w = crop_rgba.width() as i32;
     let h = crop_rgba.height() as i32;
@@ -4313,7 +4482,7 @@ pub fn extract_hud_minimap_patch(
     let raw = crop_rgba.as_raw();
     let stride = crop_rgba.width() as usize * 4;
 
-    let mut gold_pts: Vec<(f32, f32)> = Vec::with_capacity(256);
+    scratch.gold_pts.clear();
     let (mut min_gx, mut max_gx, mut min_gy, mut max_gy) = (i32::MAX, i32::MIN, i32::MAX, i32::MIN);
 
     for dy in -search_r..=search_r {
@@ -4336,7 +4505,7 @@ pub fn extract_hud_minimap_patch(
             let g = raw[off + 1] as i32;
             let b = raw[off + 2] as i32;
             if r >= 212 && g >= 196 && b >= 120 && b <= 226 && (r - b) >= 28 && (g - b) >= 16 {
-                gold_pts.push((px as f32, py as f32));
+                scratch.gold_pts.push((px as f32, py as f32));
                 min_gx = min_gx.min(px);
                 max_gx = max_gx.max(px);
                 min_gy = min_gy.min(py);
@@ -4348,7 +4517,7 @@ pub fn extract_hud_minimap_patch(
     let area_s = (nominal_r_inner / 80.0).powi(2);
     let min_gold = ((22.0 * area_s) as usize).max(12);
     let max_gold = ((520.0 * area_s) as usize).max(200);
-    if gold_pts.len() < min_gold || gold_pts.len() > max_gold {
+    if scratch.gold_pts.len() < min_gold || scratch.gold_pts.len() > max_gold {
         return Err(HudGateReject::NoPlayerChevron);
     }
     let span_x = (max_gx - min_gx + 1) as f32;
@@ -4357,9 +4526,9 @@ pub fn extract_hud_minimap_patch(
         return Err(HudGateReject::NoPlayerChevron);
     }
 
-    let inv_n = 1.0 / gold_pts.len() as f32;
+    let inv_n = 1.0 / scratch.gold_pts.len() as f32;
     let (mut mx, mut my) = (0.0f32, 0.0f32);
-    for &(px, py) in &gold_pts {
+    for &(px, py) in &scratch.gold_pts {
         mx += px;
         my += py;
     }
@@ -4375,10 +4544,9 @@ pub fn extract_hud_minimap_patch(
     let cy = (0.75 * my + 0.25 * nominal_cy).clamp(nominal_cy - max_shift, nominal_cy + max_shift);
 
     // Verify actual V-chevron + tail diamond shape via rotated template bank:
-    // firmly rejects random golden sparkles / particles on gacha summon UIs while preserving
-    // tolerance for motion-blurred or partially shaded real chevrons.
+    // test canonical 1.0x span FIRST so high-confidence frames skip redundant scale passes (~3x faster).
     let base_span = nominal_r_inner * 0.42;
-    let tpl_spans = [base_span * 0.88, base_span, base_span * 1.15];
+    let tpl_spans = [base_span, base_span * 0.88, base_span * 1.15];
     let Some((tpl_zncc, tpl_deg)) = score_chevron_template_at(crop_rgba, mx, my, &tpl_spans) else {
         return Err(HudGateReject::NoPlayerChevron);
     };
@@ -4390,7 +4558,7 @@ pub fn extract_hud_minimap_patch(
         tpl_deg
     } else {
         let (mut sxx, mut syy, mut sxy) = (0.0f32, 0.0f32, 0.0f32);
-        for &(px, py) in &gold_pts {
+        for &(px, py) in &scratch.gold_pts {
             let ux = px - mx;
             let uy = py - my;
             sxx += ux * ux;
@@ -4400,7 +4568,7 @@ pub fn extract_hud_minimap_patch(
         let theta = 0.5 * (2.0 * sxy).atan2(sxx - syy);
         let (mut ax, mut ay) = (theta.cos(), theta.sin());
         let (mut skew, mut max_pos, mut max_neg) = (0.0f32, 0.0f32, 0.0f32);
-        for &(px, py) in &gold_pts {
+        for &(px, py) in &scratch.gold_pts {
             let proj = (px - mx) * ax + (py - my) * ay;
             skew += proj * proj * proj;
             if proj > max_pos {
@@ -4546,13 +4714,14 @@ pub fn extract_hud_minimap_patch(
         return Err(HudGateReject::NoCircularBezel);
     }
 
-    // Stage C: Resample into canonical 160x160 patch with dynamic HUD icon masking
+    // Stage C: Resample into canonical 160x160 patch with dynamic HUD icon masking (reusing scratch buffers)
     let side = CANONICAL_HUD_SIZE as usize;
     let half = CANONICAL_HUD_R_INNER;
     let src_per_can = nominal_r_inner / CANONICAL_HUD_R_INNER;
-    let mut luma_raw = vec![0u8; side * side];
-    let mut icon_hit = vec![false; side * side];
-    let mut white_poi_raw = vec![false; side * side];
+    scratch.reset_stage_c(side * side);
+    let luma_raw = &mut scratch.luma_raw;
+    let icon_hit = &mut scratch.icon_hit;
+    let white_poi_raw = &mut scratch.white_poi_raw;
 
     let active_r2 = (half + 3.0) * (half + 3.0);
     for y in 0..side {
@@ -4588,8 +4757,8 @@ pub fn extract_hud_minimap_patch(
 
     // Only mask compact neutral-white POI icons (area <= 260 px, bbox <= 26x26) so elongated
     // bright-white sewer corridor walls & structural outlines are preserved 100% intact.
-    let mut visited_white = vec![false; side * side];
-    let mut comp_queue: Vec<usize> = Vec::with_capacity(256);
+    let visited_white = &mut scratch.visited_white;
+    let comp_queue = &mut scratch.comp_queue;
     for start in 0..(side * side) {
         if !white_poi_raw[start] || visited_white[start] {
             continue;
@@ -4628,21 +4797,36 @@ pub fn extract_hud_minimap_patch(
         let bw = max_x.saturating_sub(min_x) + 1;
         let bh = max_y.saturating_sub(min_y) + 1;
         if comp_queue.len() <= 260 && bw <= 26 && bh <= 26 {
-            for &idx in &comp_queue {
+            for &idx in comp_queue.iter() {
                 icon_hit[idx] = true;
             }
         }
     }
 
-    let icon_dilated = dilate_mask_square(&icon_hit, side, side, 3);
-    let mut raw_valid = vec![false; side * side];
+    dilate_mask_square_into(
+        &scratch.icon_hit,
+        side,
+        side,
+        3,
+        &mut scratch.morph_horiz,
+        &mut scratch.morph_prefix,
+        &mut scratch.morph_out,
+    );
+    let raw_valid = &mut scratch.raw_valid;
     for idx in 0..(side * side) {
-        if luts.canonical_sig_cell[idx] != 255 && !icon_dilated[idx] {
+        if luts.canonical_sig_cell[idx] != 255 && !scratch.morph_out[idx] {
             raw_valid[idx] = true;
         }
     }
 
-    let canonical_luma = smooth_3x3_slice(&luma_raw, side, side);
+    let mut canonical_luma = Vec::with_capacity(side * side);
+    smooth_3x3_slice_into(
+        &scratch.luma_raw,
+        side,
+        side,
+        &mut scratch.smooth_tmp,
+        &mut canonical_luma,
+    );
     let mut canonical_grad = vec![0u8; side * side];
     for y in 1..(side - 1) {
         let r0 = (y - 1) * side;
@@ -4666,7 +4850,16 @@ pub fn extract_hud_minimap_patch(
         }
     }
 
-    let eroded_valid = erode_mask_square(&raw_valid, side, side, 2);
+    erode_mask_square_into(
+        &scratch.raw_valid,
+        side,
+        side,
+        2,
+        &mut scratch.morph_horiz,
+        &mut scratch.morph_prefix,
+        &mut scratch.morph_out,
+    );
+    let eroded_valid = &scratch.morph_out;
     let mut valid_mask = vec![0u8; side * side];
     let mut valid_cnt = 0usize;
     let mut sum_l = 0.0f64;
@@ -5099,14 +5292,88 @@ fn eval_dense_zncc_core(
             && cy >= table.margin_y
             && cy < mh - table.margin_y)
     {
-        // Branchless interleaved single-cache-line fast path
+        // Branchless 4-way unrolled interleaved fast path (breaks x86 FP dependency chains & enables SIMD)
         let base = (cy as usize * wu + cx as usize) as isize;
-        let offsets = &table.offsets;
-        let qg = &table.qg;
-        let ql = &table.ql;
-        for k in 0..n {
-            let idx = (base + offsets[k]) as usize;
-            let [mg_u8, ml_u8] = gl[idx];
+        let offsets = &table.offsets[..n];
+        let qg = &table.qg[..n];
+        let ql = &table.ql[..n];
+
+        let mut sg0 = 0.0f32;
+        let mut sg1 = 0.0f32;
+        let mut sg2 = 0.0f32;
+        let mut sg3 = 0.0f32;
+        let mut sl0 = 0.0f32;
+        let mut sl1 = 0.0f32;
+        let mut sl2 = 0.0f32;
+        let mut sl3 = 0.0f32;
+        let mut sg20 = 0.0f32;
+        let mut sg21 = 0.0f32;
+        let mut sg22 = 0.0f32;
+        let mut sg23 = 0.0f32;
+        let mut sl20 = 0.0f32;
+        let mut sl21 = 0.0f32;
+        let mut sl22 = 0.0f32;
+        let mut sl23 = 0.0f32;
+        let mut dg0 = 0.0f32;
+        let mut dg1 = 0.0f32;
+        let mut dg2 = 0.0f32;
+        let mut dg3 = 0.0f32;
+        let mut dl0 = 0.0f32;
+        let mut dl1 = 0.0f32;
+        let mut dl2 = 0.0f32;
+        let mut dl3 = 0.0f32;
+
+        let chunks = n / 4;
+        let mut k = 0usize;
+        for _ in 0..chunks {
+            let [mg0u, ml0u] = gl[(base + offsets[k]) as usize];
+            let [mg1u, ml1u] = gl[(base + offsets[k + 1]) as usize];
+            let [mg2u, ml2u] = gl[(base + offsets[k + 2]) as usize];
+            let [mg3u, ml3u] = gl[(base + offsets[k + 3]) as usize];
+
+            let mg0 = mg0u as f32;
+            let ml0 = ml0u as f32;
+            let mg1 = mg1u as f32;
+            let ml1 = ml1u as f32;
+            let mg2 = mg2u as f32;
+            let ml2 = ml2u as f32;
+            let mg3 = mg3u as f32;
+            let ml3 = ml3u as f32;
+
+            sg0 += mg0;
+            sg1 += mg1;
+            sg2 += mg2;
+            sg3 += mg3;
+            sl0 += ml0;
+            sl1 += ml1;
+            sl2 += ml2;
+            sl3 += ml3;
+            sg20 += mg0 * mg0;
+            sg21 += mg1 * mg1;
+            sg22 += mg2 * mg2;
+            sg23 += mg3 * mg3;
+            sl20 += ml0 * ml0;
+            sl21 += ml1 * ml1;
+            sl22 += ml2 * ml2;
+            sl23 += ml3 * ml3;
+            dg0 += qg[k] * mg0;
+            dg1 += qg[k + 1] * mg1;
+            dg2 += qg[k + 2] * mg2;
+            dg3 += qg[k + 3] * mg3;
+            dl0 += ql[k] * ml0;
+            dl1 += ql[k + 1] * ml1;
+            dl2 += ql[k + 2] * ml2;
+            dl3 += ql[k + 3] * ml3;
+            k += 4;
+        }
+        sum_g = (sg0 + sg1) + (sg2 + sg3);
+        sum_l = (sl0 + sl1) + (sl2 + sl3);
+        sum_g2 = (sg20 + sg21) + (sg22 + sg23);
+        sum_l2 = (sl20 + sl21) + (sl22 + sl23);
+        dot_g = (dg0 + dg1) + (dg2 + dg3);
+        dot_l = (dl0 + dl1) + (dl2 + dl3);
+        while k < n {
+            let [mg_u8, ml_u8] = gl[(base + offsets[k]) as usize];
             let mg = mg_u8 as f32;
             let ml = ml_u8 as f32;
             sum_g += mg;
@@ -5115,6 +5382,7 @@ fn eval_dense_zncc_core(
             sum_l2 += ml * ml;
             dot_g += qg[k] * mg;
             dot_l += ql[k] * ml;
+            k += 1;
         }
     } else {
         // Bounds-safe full-annulus path near compact sewer floor borders (out-of-image = dark void)
@@ -5564,16 +5832,29 @@ fn score_chevron_template_at(
     let bank = chevron_template_bank();
     let t_size = bank.size;
     let t_half = t_size as f32 * 0.5;
-    let mut patch = vec![0.0f32; t_size * t_size];
+    let n_pix = t_size * t_size;
+    // Stack-allocated patch buffer for canonical 32x32 bank (zero heap allocation at 8 Hz)
+    let mut stack_patch = [0.0f32; 1024];
+    let mut heap_patch: Vec<f32> = if n_pix <= stack_patch.len() {
+        Vec::new()
+    } else {
+        vec![0.0f32; n_pix]
+    };
+    let patch: &mut [f32] = if n_pix <= stack_patch.len() {
+        &mut stack_patch[..n_pix]
+    } else {
+        &mut heap_patch[..n_pix]
+    };
     let mut best_zncc = -1.0f32;
     let mut best_deg = 0.0f32;
 
-    for &span in patch_spans {
+    for (span_idx, &span) in patch_spans.iter().enumerate() {
         let src_per_tpl = span / t_size as f32;
         let mut sum = 0.0f32;
         let mut ok = true;
         for py in 0..t_size {
             let dy = (py as f32 + 0.5 - t_half) * src_per_tpl;
+            let row = py * t_size;
             for px in 0..t_size {
                 let dx = (px as f32 + 0.5 - t_half) * src_per_tpl;
                 let Some(rgb) = sample_rgba_bilinear(img, cx + dx, cy + dy) else {
@@ -5581,7 +5862,7 @@ fn score_chevron_template_at(
                     break;
                 };
                 let prom = warm_gold_prominence(rgb);
-                patch[py * t_size + px] = prom;
+                patch[row + px] = prom;
                 sum += prom;
             }
             if !ok {
@@ -5593,7 +5874,7 @@ fn score_chevron_template_at(
         }
         let mean = sum / patch.len() as f32;
         let mut var = 0.0f32;
-        for v in &mut patch {
+        for v in patch.iter_mut() {
             *v -= mean;
             var += *v * *v;
         }
@@ -5604,10 +5885,23 @@ fn score_chevron_template_at(
 
         let n_ang = bank.templates.len();
         let eval_tpl = |ti: usize| -> f32 {
-            let tpl = &bank.templates[ti];
-            let mut dot = 0.0f32;
-            for k in 0..patch.len() {
+            let tpl = &bank.templates[ti][..n_pix];
+            let mut d0 = 0.0f32;
+            let mut d1 = 0.0f32;
+            let mut d2 = 0.0f32;
+            let mut d3 = 0.0f32;
+            let mut k = 0usize;
+            while k + 4 <= n_pix {
+                d0 += patch[k] * tpl[k];
+                d1 += patch[k + 1] * tpl[k + 1];
+                d2 += patch[k + 2] * tpl[k + 2];
+                d3 += patch[k + 3] * tpl[k + 3];
+                k += 4;
+            }
+            let mut dot = (d0 + d1) + (d2 + d3);
+            while k < n_pix {
                 dot += patch[k] * tpl[k];
+                k += 1;
             }
             dot * inv_norm
         };
@@ -5665,6 +5959,10 @@ fn score_chevron_template_at(
             };
             let sub = parabolic_subpixel(zp, span_best, zn);
             best_deg = (bank.angles_deg[best_ti] + sub * 5.0).rem_euclid(360.0);
+        }
+        // Confident canonical-scale lock: skip redundant +/-12% scale scans on steady 8 Hz frames
+        if span_idx == 0 && best_zncc >= 0.72 {
+            break;
         }
     }
 
@@ -6543,5 +6841,261 @@ mod tests {
             det.r_inner, r_inner
         );
         assert!(det.patch.is_some(), "expected full valid patch");
+    }
+
+    #[test]
+    fn perf_fast_resize_zncc_unroll_and_hud_extract_benchmark() {
+        // 1. Verify resize_gray_triangle_fast accuracy & speedup vs image::imageops::resize
+        let src_w = 2048u32;
+        let src_h = 1365u32;
+        let mut src_raw = vec![0u8; (src_w * src_h) as usize];
+        for y in 0..src_h {
+            let row = (y * src_w) as usize;
+            for x in 0..src_w {
+                src_raw[row + x as usize] =
+                    (((x * 7 + y * 13) ^ ((x >> 3) * 29 + (y >> 3) * 41)) & 0xFF) as u8;
+            }
+        }
+        let src_img = GrayImage::from_raw(src_w, src_h, src_raw).expect("src gray");
+        let dst_w = 768u32;
+        let dst_h = 512u32;
+
+        let t_ref = Instant::now();
+        let ref_img = image::imageops::resize(&src_img, dst_w, dst_h, FilterType::Triangle);
+        let ref_ms = t_ref.elapsed().as_secs_f64() * 1000.0;
+
+        let t_fast = Instant::now();
+        let fast_img = resize_gray_triangle_fast(&src_img, dst_w, dst_h);
+        let fast_ms = t_fast.elapsed().as_secs_f64() * 1000.0;
+
+        let mut max_interior_diff = 0u8;
+        let mut sum_abs_diff = 0u64;
+        for y in 0..dst_h {
+            let row = (y * dst_w) as usize;
+            let is_interior_y = y > 0 && y + 1 < dst_h;
+            for x in 0..dst_w {
+                let idx = row + x as usize;
+                let d = ref_img.as_raw()[idx].abs_diff(fast_img.as_raw()[idx]);
+                if is_interior_y && x > 0 && x + 1 < dst_w && d > max_interior_diff {
+                    max_interior_diff = d;
+                }
+                sum_abs_diff += d as u64;
+            }
+        }
+        let mean_abs_diff = sum_abs_diff as f64 / (dst_w as f64 * dst_h as f64);
+        println!(
+            "BENCH resize_gray_triangle_fast ({}x{}->{}x{}): fast={:.2}ms vs imageops={:.2}ms (speedup={:.2}x, mean_diff={:.3}, max_interior_diff={})",
+            src_w,
+            src_h,
+            dst_w,
+            dst_h,
+            fast_ms,
+            ref_ms,
+            ref_ms / fast_ms.max(0.001),
+            mean_abs_diff,
+            max_interior_diff
+        );
+        assert!(
+            max_interior_diff <= 2 && mean_abs_diff < 0.35,
+            "Fast triangle resize drifted too far from reference: mean={:.3}, max_interior={}",
+            mean_abs_diff,
+            max_interior_diff
+        );
+
+        // 2. Verify 4-way unrolled eval_dense_zncc_core matches scalar reference to < 1e-5
+        let map_w = 320usize;
+        let map_h = 240usize;
+        let mut gl = vec![[0u8; 2]; map_w * map_h];
+        for y in 0..map_h {
+            for x in 0..map_w {
+                let g = (((x * 11 + y * 5) ^ (x * y / 17)) & 0xFF) as u8;
+                let l = (((x * 3 + y * 19 + 47) ^ ((x >> 2) * 13)) & 0xFF) as u8;
+                gl[y * map_w + x] = [g, l];
+            }
+        }
+        let dense = DensePyramidMap {
+            scale: 0.5,
+            w: map_w as u32,
+            h: map_h as u32,
+            gl,
+            center_mask: Vec::new(),
+            has_mask: false,
+            scan_coords_step2: Vec::new(),
+        };
+        let n_samples = 213usize; // non-multiple of 4 to exercise both unrolled and tail loops
+        let mut offsets = Vec::with_capacity(n_samples);
+        let mut dx_vec = Vec::with_capacity(n_samples);
+        let mut dy_vec = Vec::with_capacity(n_samples);
+        let mut qg = Vec::with_capacity(n_samples);
+        let mut ql = Vec::with_capacity(n_samples);
+        for i in 0..n_samples {
+            let dx = (i as i32 % 21) - 10;
+            let dy = (i as i32 / 21) - 5;
+            offsets.push(dy as isize * map_w as isize + dx as isize);
+            dx_vec.push(dx);
+            dy_vec.push(dy);
+            qg.push(((i * 17) % 100) as f32);
+            ql.push(((i * 23) % 100) as f32);
+        }
+        let inv_n = 1.0 / n_samples as f32;
+        let mean_qg: f32 = qg.iter().sum::<f32>() * inv_n;
+        let mean_ql: f32 = ql.iter().sum::<f32>() * inv_n;
+        for i in 0..n_samples {
+            qg[i] -= mean_qg;
+            ql[i] -= mean_ql;
+        }
+        let vg_q: f32 = qg.iter().map(|v| v * v).sum();
+        let vl_q: f32 = ql.iter().map(|v| v * v).sum();
+        let tbl = DenseSampleTable {
+            offsets,
+            dx: dx_vec,
+            dy: dy_vec,
+            qg,
+            ql,
+            inv_sqrt_vg: 1.0 / vg_q.sqrt(),
+            inv_sqrt_vl: 1.0 / vl_q.sqrt(),
+            margin_x: 12,
+            margin_y: 7,
+        };
+        let cx_t = 160i32;
+        let cy_t = 120i32;
+        let (_u_comb, ug, ul) =
+            eval_dense_zncc_core(&tbl, &dense, cx_t, cy_t).expect("unrolled zncc");
+        // Naive scalar reference
+        let base_idx = (cy_t as usize * map_w + cx_t as usize) as isize;
+        let mut sg = 0.0f32;
+        let mut sgg = 0.0f32;
+        let mut cg = 0.0f32;
+        let mut sl = 0.0f32;
+        let mut sll = 0.0f32;
+        let mut cl = 0.0f32;
+        for i in 0..n_samples {
+            let px = dense.gl[(base_idx + tbl.offsets[i]) as usize];
+            let mg = px[0] as f32;
+            let ml = px[1] as f32;
+            sg += mg;
+            sgg += mg * mg;
+            cg += tbl.qg[i] * mg;
+            sl += ml;
+            sll += ml * ml;
+            cl += tbl.ql[i] * ml;
+        }
+        let vg = sgg - sg * sg * inv_n;
+        let vl = sll - sl * sl * inv_n;
+        let ref_g = cg * tbl.inv_sqrt_vg / vg.sqrt();
+        let ref_l = cl * tbl.inv_sqrt_vl / vl.sqrt();
+        assert!((ug - ref_g).abs() < 1e-5, "zg mismatch: {} vs {}", ug, ref_g);
+        assert!((ul - ref_l).abs() < 1e-5, "zl mismatch: {} vs {}", ul, ref_l);
+
+        // 3. Benchmark extract_hud_minimap_patch steady-state throughput (reusing TLS buffers)
+        let crop_w = 256u32;
+        let crop_h = 256u32;
+        let cx = 128.0f32;
+        let cy = 128.0f32;
+        let r_inner = 76.8f32;
+        let mut hud_img = RgbaImage::from_pixel(crop_w, crop_h, image::Rgba([26, 32, 40, 255]));
+        for y in 0..crop_h {
+            for x in 0..crop_w {
+                let dx = x as f32 - cx;
+                let dy = y as f32 - cy;
+                let dist = dx.hypot(dy);
+                if dist < r_inner * 0.96 {
+                    let grid = if ((x / 10) + (y / 10)) % 2 == 0 { 96 } else { 54 };
+                    let road = if dx.abs() < 5.0 || dy.abs() < 5.0 { 148 } else { grid };
+                    hud_img.put_pixel(x, y, image::Rgba([road, road, road.saturating_add(8), 255]));
+                } else if (r_inner * 0.98..=r_inner * 1.07).contains(&dist) {
+                    hud_img.put_pixel(x, y, image::Rgba([196, 184, 154, 255]));
+                } else if (r_inner * 1.07..=r_inner * 1.13).contains(&dist) {
+                    hud_img.put_pixel(x, y, image::Rgba([16, 18, 22, 255]));
+                }
+            }
+        }
+        // Paint the exact analytical Silver Palace V-chevron + tail diamond facing North (0°)
+        let px_per_tpl = (r_inner * 0.42) / 32.0;
+        let rad_px = (12.5 * px_per_tpl).ceil() as i32;
+        for dy in -rad_px..=rad_px {
+            for dx in -rad_px..=rad_px {
+                let ux = dx as f32 / px_per_tpl;
+                let uy = dy as f32 / px_per_tpl;
+                let in_outer_v = uy >= -10.5
+                    && uy <= 6.8
+                    && ux.abs() <= (uy + 10.5) * 0.54
+                    && ux.abs() >= ((uy + 4.0).max(0.0)) * 0.56;
+                let in_diamond = (ux.abs() / 3.9 + (uy - 3.6).abs() / 4.3) <= 1.0;
+                if in_outer_v || in_diamond {
+                    let px = (cx + dx as f32).round() as u32;
+                    let py = (cy + dy as f32).round() as u32;
+                    hud_img.put_pixel(px, py, image::Rgba([244, 218, 134, 255]));
+                }
+            }
+        }
+        // Warm up TLS scratch buffers
+        let first_patch = extract_hud_minimap_patch(&hud_img, cx, cy, r_inner)
+            .expect("synthetic HUD crop should pass gate");
+        assert!(first_patch.arrow_screen_deg < 10.0 || first_patch.arrow_screen_deg > 350.0);
+
+        let iters = 100usize;
+        let t_hud = Instant::now();
+        for _ in 0..iters {
+            let p = extract_hud_minimap_patch(&hud_img, cx, cy, r_inner).expect("hud extract");
+            std::hint::black_box(p.arrow_screen_deg);
+        }
+        let avg_hud_ms = t_hud.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+        println!(
+            "BENCH extract_hud_minimap_patch ({}x{}, {} iters): avg={:.3} ms/frame",
+            crop_w, crop_h, iters, avg_hud_ms
+        );
+        assert!(
+            avg_hud_ms < 2.5,
+            "extract_hud_minimap_patch too slow: {:.3} ms/frame",
+            avg_hud_ms
+        );
+    }
+
+    #[test]
+    fn row_major_morph_and_smooth_match_brute_force_bit_exact() {
+        let mut seed: u64 = 0x1234_5678_9ABC_DEF0;
+        for &(w, h, r) in &[(1usize, 1usize, 2usize), (5, 5, 2), (17, 13, 3), (64, 48, 2), (160, 160, 3)] {
+            let mut mask = vec![false; w * h];
+            let mut luma = vec![0u8; w * h];
+            for i in 0..(w * h) {
+                let rnd = splitmix64(&mut seed);
+                mask[i] = (rnd & 3) != 0; // ~75% true so erosion has rich interior + boundaries
+                luma[i] = (rnd >> 8) as u8;
+            }
+
+            let fast_dil = dilate_mask_square(&mask, w, h, r);
+            let fast_ero = erode_mask_square(&mask, w, h, r);
+            for y in 0..h {
+                for x in 0..w {
+                    let y0 = y.saturating_sub(r);
+                    let y1 = (y + r + 1).min(h);
+                    let x0 = x.saturating_sub(r);
+                    let x1 = (x + r + 1).min(w);
+                    let mut any_true = false;
+                    let mut all_true = x >= r && x + r < w && y >= r && y + r < h;
+                    for yy in y0..y1 {
+                        for xx in x0..x1 {
+                            if mask[yy * w + xx] {
+                                any_true = true;
+                            } else {
+                                all_true = false;
+                            }
+                        }
+                    }
+                    assert_eq!(fast_dil[y * w + x], any_true, "dilate mismatch ({w}x{h} r={r} at {x},{y})");
+                    assert_eq!(fast_ero[y * w + x], all_true, "erode mismatch ({w}x{h} r={r} at {x},{y})");
+                }
+            }
+
+            // Reusing scratch buffers across repeated calls produces identical output
+            let mut tmp = Vec::new();
+            let mut out1 = Vec::new();
+            smooth_3x3_slice_into(&luma, w, h, &mut tmp, &mut out1);
+            let mut out2 = Vec::new();
+            smooth_3x3_slice_into(&luma, w, h, &mut tmp, &mut out2);
+            assert_eq!(out1, out2);
+            assert_eq!(out1, smooth_3x3_slice(&luma, w, h));
+        }
     }
 }

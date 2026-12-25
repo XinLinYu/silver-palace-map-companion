@@ -1,30 +1,23 @@
-import type { ResolvedElevation } from './elevation';
+import type { ResolvedElevation } from './elevationLabels';
+import {
+  getMarkerSearchAliases,
+  getResolvedLocale,
+  ITEM_GLOSSARY,
+  localizeObjectiveText,
+} from './i18n';
 import type { MarkerRecord } from './types';
 
 export const STACK_MERGE_RADIUS_PX = 3.5;
 
-const OBJECTIVE_LABELS: Record<string, string> = {
-  'challenge.rescue': '挑战目标：营救人质',
-  'challenge.clear': '挑战目标：肃清威胁',
-  'challenge.exercise': '挑战目标：实战演练',
-  'challenge.stealth': '挑战目标：潜行行动',
-  'challenge.light': '挑战目标：光影机关',
-  'challenge.stone': '挑战目标：石碑机关',
-  'challenge.cross': '挑战目标：越障挑战',
-  'challenge.cell': '挑战目标：牢笼解救',
-  'challenge.restore': '挑战目标：修复设施',
-};
-
 export function localizeObjective(objective: string | null | undefined): string {
-  const key = (objective ?? '').trim();
-  if (!key) return '';
-  return OBJECTIVE_LABELS[key] ?? `挑战目标：${key}`;
+  return localizeObjectiveText(objective, getResolvedLocale());
 }
 
 export function buildMarkerStaticHaystack(m: MarkerRecord): string {
   const rewardNames = m.rewards.map((r) => r.name).join(' ');
-  const objZh = localizeObjective(m.objective);
-  return `${m.id} ${m.name} ${m.title ?? ''} ${m.note ?? ''} ${m.rewardNote ?? ''} ${objZh} ${m.objective ?? ''} ${rewardNames} ${m.resolvedRegion} ${m.passwords.join(' ')}`.toLowerCase();
+  const objZh = localizeObjectiveText(m.objective, 'zh-CN');
+  const aliases = getMarkerSearchAliases(m);
+  return `${m.id} ${m.name} ${m.title ?? ''} ${m.note ?? ''} ${m.rewardNote ?? ''} ${objZh} ${m.objective ?? ''} ${rewardNames} ${m.resolvedRegion} ${m.passwords.join(' ')} ${aliases}`.toLowerCase();
 }
 
 export function markerMatchesSearchQuery(
@@ -59,6 +52,7 @@ export interface MarkerSearchIndexEntry {
   staticHaystack: string;
   idLower: string;
   nameLower: string;
+  aliasNamesLower: string[];
   titleLower: string;
   passcodes: string[];
 }
@@ -67,11 +61,16 @@ export function buildMarkerSearchIndex(markers: readonly MarkerRecord[]): Marker
   const entries = new Array<MarkerSearchIndexEntry>(markers.length);
   for (let i = 0; i < markers.length; i++) {
     const m = markers[i];
+    const itemGl = ITEM_GLOSSARY[m.itemId];
+    const aliasNamesLower = itemGl
+      ? [itemGl['en-US'].toLowerCase(), itemGl['zh-TW'].toLowerCase()]
+      : [];
     entries[i] = {
       marker: m,
       staticHaystack: buildMarkerStaticHaystack(m),
       idLower: m.id.toLowerCase(),
       nameLower: m.name.toLowerCase(),
+      aliasNamesLower,
       titleLower: (m.title ?? '').toLowerCase(),
       passcodes: m.passwords,
     };
@@ -135,9 +134,17 @@ export function queryMarkerSearchIndex(
     let rank = 3;
     if (entry.idLower === qLower || entry.passcodes.includes(qLower)) {
       rank = 0;
-    } else if (entry.nameLower.startsWith(qLower) || entry.titleLower.startsWith(qLower)) {
+    } else if (
+      entry.nameLower.startsWith(qLower) ||
+      entry.titleLower.startsWith(qLower) ||
+      entry.aliasNamesLower.some((a) => a.startsWith(qLower))
+    ) {
       rank = 1;
-    } else if (entry.nameLower.includes(qLower) || entry.titleLower.includes(qLower)) {
+    } else if (
+      entry.nameLower.includes(qLower) ||
+      entry.titleLower.includes(qLower) ||
+      entry.aliasNamesLower.some((a) => a.includes(qLower))
+    ) {
       rank = 2;
     }
     scored.push({ marker: m, rank, done: collectedIds.has(m.id) ? 1 : 0 });

@@ -2,7 +2,17 @@ import '../styles-radar.css';
 
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
+import { getElevationShortLabel } from '../elevationLabels';
+import {
+  getResolvedLocale,
+  loadLocalePreference,
+  localizeCompactMarkerName,
+  localizeFloor,
+  localizeSewerShortName,
+  t,
+} from '../i18n';
 import { getVisualSpec, ITEM_VISUALS, packAssetUrl, setPackAssetRevision } from '../markerVisuals';
+import { invokeWithRetry } from '../ipcRetry';
 import type {
   AccentPreset,
   NavigationStatePayload,
@@ -11,6 +21,7 @@ import type {
   RadarFloorInfo,
   RadarGeometry,
   RadarMarkerBrief,
+  RadarMarkersDeltaPayload,
   RadarSceneEntry,
   ThemeChangedPayload,
   ThemeMode,
@@ -129,6 +140,13 @@ export class FloatingMinimap {
   private iconBatchTimer: number | null = null;
   private iconsPreloaded = false;
   private radarVisible = false;
+  private cachedCssW = 220;
+  private cachedCssH = 220;
+  private cardResizeObs: ResizeObserver | null = null;
+  private trailBandBuckets: Array<Array<[number, number, number, number]>> = Array.from(
+    { length: 8 },
+    () => [],
+  );
   private smoothedHeadingDeg = 0;
   private targetHeadingDeg = 0;
   private hasHeadingInit = false;
@@ -152,9 +170,9 @@ export class FloatingMinimap {
         <div class="radar-card is-passthrough" id="radarCard">
           <canvas class="radar-canvas" id="radarCanvas"></canvas>
 
-          <div class="radar-passthrough-badge" id="radarPassthroughBadge">等待定位</div>
+          <div class="radar-passthrough-badge" id="radarPassthroughBadge">${escapeHtml(t('radar.waitingPose'))}</div>
 
-          <div class="radar-compass-dial" id="radarCompassDial" title="实时指北针（红尖始终指向正北）">
+          <div class="radar-compass-dial" id="radarCompassDial" title="${escapeHtml(t('radar.compassTip'))}">
             <svg width="32" height="32" viewBox="0 0 36 36" aria-hidden="true">
               <circle cx="18" cy="18" r="16" fill="none" stroke="rgba(148,163,184,0.28)" stroke-width="1"/>
               <g id="radarCompassNeedle" transform="rotate(0 18 18)">
@@ -167,11 +185,11 @@ export class FloatingMinimap {
           </div>
 
           <div class="radar-topbar" id="radarTopBar">
-            <span class="radar-topbar-title">悬浮小地图</span>
+            <span class="radar-topbar-title" id="radarTopBarTitle">${escapeHtml(t('radar.title'))}</span>
             <div class="radar-topbar-btns">
-              <button type="button" class="radar-mini-btn" id="btnRadarRot" title="切换固定朝北 / 随视角旋转">朝北</button>
-              <button type="button" class="radar-mini-btn" id="btnRadarAlpha" title="切换透明度">92%</button>
-              <button type="button" class="radar-mini-btn is-accent" id="btnRadarExpand" title="展开大地图">展开</button>
+              <button type="button" class="radar-mini-btn" id="btnRadarRot" title="${escapeHtml(t('radar.rotateTip'))}">${escapeHtml(t('radar.modeNorth'))}</button>
+              <button type="button" class="radar-mini-btn" id="btnRadarAlpha" title="${escapeHtml(t('radar.opacityTip'))}">92%</button>
+              <button type="button" class="radar-mini-btn is-accent" id="btnRadarExpand" title="${escapeHtml(t('radar.expandTip'))}">${escapeHtml(t('radar.expand'))}</button>
             </div>
           </div>
 
@@ -182,7 +200,7 @@ export class FloatingMinimap {
           <div class="radar-resize-edge is-left" data-resize="left"></div>
           <div class="radar-resize-edge is-right" data-resize="right"></div>
           <div class="radar-resize-edge is-bottom" data-resize="bottom"></div>
-          <div class="radar-resize-grip" data-resize="corner" title="拖拽调节小地图大小">
+          <div class="radar-resize-grip" data-resize="corner" title="${escapeHtml(t('radar.resizeTip'))}">
             <svg width="10" height="10" viewBox="0 0 10 10" stroke="currentColor" stroke-width="1.35" stroke-linecap="round">
               <path d="M9 3L3 9M9 6.5L6.5 9"/>
             </svg>
@@ -218,7 +236,30 @@ export class FloatingMinimap {
       this.scheduleDraw();
     });
 
+    const initRect = this.cardEl.getBoundingClientRect();
+    if (initRect.width > 0 && initRect.height > 0) {
+      this.cachedCssW = Math.max(120, Math.round(initRect.width));
+      this.cachedCssH = Math.max(120, Math.round(initRect.height));
+    }
+
+    if (typeof ResizeObserver !== 'undefined') {
+      this.cardResizeObs = new ResizeObserver((entries) => {
+        const cr = entries[0]?.contentRect;
+        if (cr && cr.width > 0 && cr.height > 0) {
+          this.cachedCssW = Math.max(120, Math.round(cr.width));
+          this.cachedCssH = Math.max(120, Math.round(cr.height));
+          this.scheduleDraw();
+        }
+      });
+      this.cardResizeObs.observe(this.cardEl);
+    }
+
     window.addEventListener('resize', () => {
+      const rect = this.cardEl.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) {
+        this.cachedCssW = Math.max(120, Math.round(rect.width));
+        this.cachedCssH = Math.max(120, Math.round(rect.height));
+      }
       this.scheduleDraw();
     });
 
@@ -297,6 +338,15 @@ export class FloatingMinimap {
       this.scheduleDraw();
     });
 
+    await listen<string>('locale-changed', async (ev) => {
+      await loadLocalePreference(ev.payload);
+      this.applyLocaleChrome();
+      this.applyInteractiveUi();
+      this.updateStatusStrip();
+      this.renderHoverTip();
+      this.scheduleDraw();
+    });
+
     await listen<RadarGeometry>('radar-geometry-reset', (ev) => {
       this.geom = ev.payload;
       this.scheduleDraw();
@@ -304,6 +354,11 @@ export class FloatingMinimap {
 
     await listen<RadarDataUpdatePayload>('radar-data-updated', (ev) => {
       this.applyDataUpdate(ev.payload);
+      this.scheduleDraw();
+    });
+
+    await listen<RadarMarkersDeltaPayload>('radar-markers-delta', (ev) => {
+      this.applyMarkersDelta(ev.payload);
       this.scheduleDraw();
     });
 
@@ -336,8 +391,16 @@ export class FloatingMinimap {
     });
 
     try {
-      const boot = await invoke<RadarBootstrapPayload>('get_radar_initial_state');
+      const boot = await invokeWithRetry<RadarBootstrapPayload>('get_radar_initial_state');
       this.applyTheme(boot.themeMode, boot.accentPreset);
+      if (boot.locale) {
+        await loadLocalePreference(boot.locale);
+      }
+      this.applyLocaleChrome();
+      this.radarVisible = Boolean(boot.visible);
+      if (this.radarVisible) {
+        this.ensureIconsPreloaded();
+      }
       this.interactive = boot.interactive;
       this.geom = boot.geometry;
       this.applyDataUpdate({
@@ -360,8 +423,8 @@ export class FloatingMinimap {
       this.applyInteractiveUi();
       this.updateStatusStrip();
       this.scheduleDraw();
-    } catch {
-      // Wait for next backend push
+    } catch (err) {
+      console.error('[FloatingMinimap] bootstrap failed:', err);
     }
   }
 
@@ -408,6 +471,39 @@ export class FloatingMinimap {
     this.surfaceMarkers = surface;
     this.indoorMarkersByKey = indoorMap;
     this.applyInteractiveUi();
+  }
+
+  private applyMarkersDelta(delta: RadarMarkersDeltaPayload): void {
+    const touchIds = new Set<string>(delta.removeIds);
+    for (const m of delta.upsert) {
+      touchIds.add(m.id);
+    }
+    if (touchIds.size > 0) {
+      this.surfaceMarkers = this.surfaceMarkers.filter((m) => !touchIds.has(m.id));
+      for (const [k, list] of this.indoorMarkersByKey) {
+        const filtered = list.filter((m) => !touchIds.has(m.id));
+        if (filtered.length !== list.length) {
+          this.indoorMarkersByKey.set(k, filtered);
+        }
+      }
+      if (this.hoveredMarker && touchIds.has(this.hoveredMarker.id)) {
+        this.hoveredMarker = delta.upsert.find((m) => m.id === this.hoveredMarker?.id) ?? null;
+        this.renderHoverTip();
+      }
+    }
+    for (const m of delta.upsert) {
+      if (m.sceneId === null) {
+        this.surfaceMarkers.push(m);
+      } else {
+        const key = `${m.sceneId}::${m.floorId ?? ''}`;
+        let list = this.indoorMarkersByKey.get(key);
+        if (!list) {
+          list = [];
+          this.indoorMarkersByKey.set(key, list);
+        }
+        list.push(m);
+      }
+    }
   }
 
   private applyPoseUpdate(next: PlayerPosePayload): void {
@@ -462,11 +558,23 @@ export class FloatingMinimap {
     this.updateStatusStrip();
   }
 
+  private applyLocaleChrome(): void {
+    const titleEl = this.host.querySelector('#radarTopBarTitle');
+    if (titleEl) titleEl.textContent = t('radar.title');
+    this.compassEl.title = t('radar.compassTip');
+    this.btnRotEl.title = t('radar.rotateTip');
+    this.btnAlphaEl.title = t('radar.opacityTip');
+    this.btnExpandEl.textContent = t('radar.expand');
+    this.btnExpandEl.title = t('radar.expandTip');
+    const grip = this.host.querySelector<HTMLElement>('.radar-resize-grip');
+    if (grip) grip.title = t('radar.resizeTip');
+  }
+
   private applyInteractiveUi(): void {
     this.cardEl.classList.toggle('is-interactive', this.interactive);
     this.cardEl.classList.toggle('is-passthrough', !this.interactive);
     this.cardEl.style.opacity = String(this.opacity);
-    this.btnRotEl.textContent = this.rotateWithHeading ? '随视角' : '朝北';
+    this.btnRotEl.textContent = this.rotateWithHeading ? t('radar.modeRotate') : t('radar.modeNorth');
     this.btnAlphaEl.textContent = `${Math.round(this.opacity * 100)}%`;
     this.compassEl.classList.toggle('is-shifted', this.interactive);
     this.updateBadgeText();
@@ -474,9 +582,10 @@ export class FloatingMinimap {
   }
 
   private updateBadgeText(): void {
-    const modeLabel = this.rotateWithHeading ? '随视角' : '朝北';
+    const loc = getResolvedLocale();
+    const modeLabel = this.rotateWithHeading ? t('radar.modeRotate') : t('radar.modeNorth');
     if (!this.playerPose?.matched) {
-      this.badgeEl.textContent = `小地图 · ${modeLabel}`;
+      this.badgeEl.textContent = `${t('toolbar.collapseRadar')} · ${modeLabel}`;
       return;
     }
     if (this.playerPose.targetKind === 'indoor' && this.playerPose.sceneId && this.playerPose.floorId) {
@@ -484,12 +593,13 @@ export class FloatingMinimap {
         (f) => f.sceneId === this.playerPose?.sceneId && f.floorId === this.playerPose?.floorId,
       );
       if (fl) {
-        const shortScene = fl.sceneName.replace(/·下水道$/, '');
-        this.badgeEl.textContent = `${shortScene} ${fl.floorLabel} · ${modeLabel}`;
+        const shortScene = localizeSewerShortName(fl.sceneId, fl.sceneName, loc);
+        const locFl = localizeFloor(fl.floorLabel, loc);
+        this.badgeEl.textContent = `${shortScene} ${locFl} · ${modeLabel}`;
         return;
       }
     }
-    this.badgeEl.textContent = `地表 · ${modeLabel}`;
+    this.badgeEl.textContent = `${t('toolbar.surfaceMap')} · ${modeLabel}`;
   }
 
   private updateCompassDial(): void {
@@ -549,13 +659,13 @@ export class FloatingMinimap {
 
   private updateStatusStrip(): void {
     if (this.availability.status === 'unavailable') {
-      this.statusStripEl.textContent = '非跑图画面 · 暂停定位';
+      this.statusStripEl.textContent = t('radar.trackingPaused');
       this.statusStripEl.hidden = false;
     } else if (this.availability.status === 'in_room') {
-      this.statusStripEl.textContent = '普通室内 · 保持上次位置';
+      this.statusStripEl.textContent = t('radar.inRoom');
       this.statusStripEl.hidden = false;
     } else if (!this.playerPose?.matched) {
-      this.statusStripEl.textContent = '等待游戏内定位...';
+      this.statusStripEl.textContent = t('radar.waitingPose');
       this.statusStripEl.hidden = false;
     } else {
       this.statusStripEl.hidden = true;
@@ -598,9 +708,8 @@ export class FloatingMinimap {
         this.updateCompassDial();
       }
     }
-    const rect = this.cardEl.getBoundingClientRect();
-    const cssW = Math.max(120, Math.round(rect.width));
-    const cssH = Math.max(120, Math.round(rect.height));
+    const cssW = this.cachedCssW;
+    const cssH = this.cachedCssH;
     const dpr = Math.min(MAX_DPR, window.devicePixelRatio || 1);
     const targetW = Math.round(cssW * dpr);
     const targetH = Math.round(cssH * dpr);
@@ -702,11 +811,11 @@ export class FloatingMinimap {
       const nowMs = Date.now();
       const windowMs = Math.max(60_000, this.trailWindowMinutes * 60_000);
       const activeKind = activeFloor ? 'indoor' : 'surface';
-      const BANDS = 8;
-      const bandBuckets: Array<Array<[number, number, number, number]>> = Array.from(
-        { length: BANDS },
-        () => [],
-      );
+      const BANDS = this.trailBandBuckets.length;
+      const bandBuckets = this.trailBandBuckets;
+      for (let b = 0; b < BANDS; b++) {
+        bandBuckets[b].length = 0;
+      }
       const halfDiagWorld = Math.hypot(cssW, cssH) * 0.5 / basePxScale + 24;
       const minX = playerImgX - halfDiagWorld;
       const maxX = playerImgX + halfDiagWorld;
@@ -883,17 +992,26 @@ export class FloatingMinimap {
       const drawSize = sprite.width / 2;
       ctx.drawImage(sprite, sx - drawSize / 2, sy - drawSize / 2, drawSize, drawSize);
 
-      // Elevation mini corner pill (top-right, when non-ground)
+      // Elevation mini corner pill (top-right, when non-ground; localized for en-US vs CJK)
       if (this.showElevationBadges && m.elevationLevel !== 'ground') {
+        const isEn = getResolvedLocale() === 'en-US';
         const badgeChar =
           m.elevationLevel === 'air'
-            ? '空'
+            ? isEn
+              ? 'A'
+              : '空'
             : m.elevationLevel === 'high'
-              ? '高'
+              ? isEn
+                ? 'H'
+                : '高'
               : m.elevationLevel === 'indoor'
-                ? '室'
+                ? isEn
+                  ? 'I'
+                  : '室'
                 : m.elevationLevel === 'low'
-                  ? '低'
+                  ? isEn
+                    ? 'L'
+                    : '低'
                   : '?';
         const badgeBg =
           m.elevationLevel === 'air'
@@ -988,7 +1106,7 @@ export class FloatingMinimap {
         ctx.font = 'bold 9.5px sans-serif';
         ctx.textAlign = 'center';
         ctx.textBaseline = 'middle';
-        ctx.fillText('入', tx, ty + 0.5);
+        ctx.fillText(getResolvedLocale() === 'en-US' ? 'E' : '入', tx, ty + 0.5);
       }
     }
 
@@ -1051,15 +1169,19 @@ export class FloatingMinimap {
       this.hoverTipEl.hidden = true;
       return;
     }
+    const loc = getResolvedLocale();
+    const displayName = localizeCompactMarkerName(m.name, m.itemId, loc);
     const pwdPart = m.passwords.length > 0 ? ` · ${m.passwords[0]}` : '';
-    const elevPart = m.elevationLevel !== 'ground' ? m.elevationShortLabel : '';
+    const elevPart =
+      m.elevationLevel !== 'ground' ? getElevationShortLabel(m.elevationLevel) : '';
+    const deferHint = m.isDeferred ? t('radar.hoverShiftUndefer') : t('radar.hoverShiftDefer');
     this.hoverTipEl.hidden = false;
     this.hoverTipEl.innerHTML = `
       <div class="radar-tip-row">
-        <span class="radar-tip-name">${escapeHtml(m.name)}${escapeHtml(pwdPart)}</span>
+        <span class="radar-tip-name">${escapeHtml(displayName)}${escapeHtml(pwdPart)}</span>
         ${elevPart ? `<span class="radar-tip-elev is-${escapeHtml(m.elevationLevel)}">${escapeHtml(elevPart)}</span>` : ''}
       </div>
-      <div class="radar-tip-hint">左键追踪 · 右键收集 · Shift+右稍后再拿</div>
+      <div class="radar-tip-hint">${escapeHtml(`${t('radar.hoverLeftTrack')} · ${t('radar.hoverRightCollect')} · ${deferHint}`)}</div>
     `;
   }
 
@@ -1101,7 +1223,7 @@ export class FloatingMinimap {
           this.geom = res;
         }
         if (req.persist && res.avoidedMinimap) {
-          this.showInlineNotice('已自动避让左上角小地图');
+          this.showInlineNotice(t('radar.avoidedMinimap'));
         }
       })
       .catch(() => {});
@@ -1181,7 +1303,8 @@ export class FloatingMinimap {
         void invoke('hud_open_marker_in_main', { markerId: hit.id });
       } else {
         void invoke('pin_navigation_target', { markerId: hit.id }).then(() => {
-          this.showInlineNotice(`正在追踪收集：${hit.name}`);
+          const nm = localizeCompactMarkerName(hit.name, hit.itemId, getResolvedLocale());
+          this.showInlineNotice(`${t('radar.toastPinned')}: ${nm}`);
         });
       }
     });
@@ -1215,7 +1338,7 @@ export class FloatingMinimap {
           width: this.geom.width,
           height: this.geom.height,
           persist: false,
-          resizing: false,
+          resizing: true,
         });
       };
       const onUp = (ev: PointerEvent) => {
@@ -1260,11 +1383,12 @@ export class FloatingMinimap {
           deferred: nextDef,
           reason: null,
         }).then(() => {
-          this.showInlineNotice(nextDef ? '已标记「稍后再拿」' : '已取消「稍后再拿」');
+          this.showInlineNotice(nextDef ? t('radar.toastDeferred') : t('radar.toastUndeferred'));
         });
       } else {
         void invoke('hud_quick_mark_marker', { markerId: hit.id }).then(() => {
-          this.showInlineNotice(`已收集：${hit.name}`);
+          const nm = localizeCompactMarkerName(hit.name, hit.itemId, getResolvedLocale());
+          this.showInlineNotice(`${t('radar.toastMarked')}: ${nm}`);
         });
       }
     });

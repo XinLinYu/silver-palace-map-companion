@@ -1,10 +1,18 @@
 import {
   ELEVATION_LEVELS,
-  ELEVATION_SHORT_LABELS,
   elevationBadgeSvg,
   formatElevationShortTag,
+  getElevationShortLabel,
   resolveMarkerElevation,
 } from '../elevation';
+import {
+  getResolvedLocale,
+  localizeDeferredReason,
+  localizeDistrict,
+  localizeItem,
+  localizeMarkerName,
+  t,
+} from '../i18n';
 import { iconHtml } from '../icons';
 import { packAssetUrl, renderNativeMedallionHtml } from '../markerVisuals';
 import { localizeObjective } from '../searchMatch';
@@ -105,7 +113,9 @@ export class DetailPopover {
     const sibKey = siblings
       .map((s) => `${s.id}:${collectedSet.has(s.id) ? 1 : 0}:${elevationOverrides[s.id] ?? ''}`)
       .join(',');
+    const loc = getResolvedLocale();
     const renderKey = [
+      loc,
       marker.id,
       collected ? '1' : '0',
       elev.level,
@@ -161,14 +171,20 @@ export class DetailPopover {
       siblings.length > 1
         ? `
         <div class="sibling-bar">
-          <div class="sibling-bar-label">同位置 ${siblings.length} 处收集物（从高到低）</div>
+          <div class="sibling-bar-label">${escapeHtml(t('detail.siblingsHeader', { count: siblings.length }))}</div>
           <div class="sibling-tabs">
             ${siblings
               .map((s, idx) => {
                 const isAct = s.id === marker.id;
                 const isDone = collectedSet.has(s.id);
                 const sibElev = resolveMarkerElevation(s, elevationOverrides);
-                const shortLabel = s.title || s.name.split('-')[0];
+                const shortLabel = localizeMarkerName(
+                  s.title || s.name.split('-')[0],
+                  s.itemId,
+                  '',
+                  loc,
+                  s.title,
+                );
                 return `<button type="button" class="sibling-tab ${isAct ? 'active' : ''} ${isDone ? 'done' : ''}" data-sibling-id="${escapeHtml(s.id)}">${idx + 1}. <span class="sibling-elev is-${sibElev.level}">[${escapeHtml(formatElevationShortTag(sibElev))}]</span> ${escapeHtml(shortLabel)}</button>`;
               })
               .join('')}
@@ -184,16 +200,17 @@ export class DetailPopover {
           ? elev.detailTag
           : `${elev.shortLabel} · ${elev.detailTag}`;
 
+    const locDeferredReason = deferredReason ? localizeDeferredReason(deferredReason, loc) : '';
     const elevRowHtml = `
       <div class="detail-elev-row">
         <span class="elev-semantic-pill is-${elev.level}">
           ${elevationBadgeSvg(elev.level, 13)}
           <span>${escapeHtml(elevPillText)}</span>
         </span>
-        ${elev.isOverridden ? '<span class="elev-custom-tag">已手动校准</span>' : ''}
+        ${elev.isOverridden ? `<span class="elev-custom-tag">${escapeHtml(t('detail.elevCustomTag'))}</span>` : ''}
         ${
           !collected && isDeferred
-            ? `<span class="detail-deferred-pill">${iconHtml('clock', 11)}<span>稍后再拿${deferredReason ? ` · ${escapeHtml(deferredReason)}` : ''}</span></span>`
+            ? `<span class="detail-deferred-pill">${iconHtml('clock', 11)}<span>${escapeHtml(t('detail.deferredTag'))}${locDeferredReason ? ` · ${escapeHtml(locDeferredReason)}` : ''}</span></span>`
             : ''
         }
       </div>
@@ -202,13 +219,13 @@ export class DetailPopover {
     const elevEditorHtml = `
       <div class="elev-editor-block">
         <div class="elev-editor-head">
-          <span>高度校准</span>
-          ${elev.isOverridden ? '<button type="button" class="elev-reset-btn" id="btnResetElev">恢复默认</button>' : ''}
+          <span>${escapeHtml(t('detail.elevEditorTitle'))}</span>
+          ${elev.isOverridden ? `<button type="button" class="elev-reset-btn" id="btnResetElev">${escapeHtml(t('detail.elevReset'))}</button>` : ''}
         </div>
         <div class="elev-editor-grid">
           ${ELEVATION_LEVELS.map((lvl) => {
             const isAct = elev.level === lvl;
-            const lbl = lvl === 'unknown' ? '存疑?' : ELEVATION_SHORT_LABELS[lvl];
+            const lbl = lvl === 'unknown' ? `${getElevationShortLabel('unknown')}?` : getElevationShortLabel(lvl);
             return `<button type="button" class="elev-opt-btn is-${lvl} ${isAct ? 'active' : ''}" data-elev-level="${lvl}">${escapeHtml(lbl)}</button>`;
           }).join('')}
         </div>
@@ -220,12 +237,12 @@ export class DetailPopover {
         (pwd) => `
         <div class="pwd-callout">
           <div>
-            <div class="pwd-label">解谜 / 保险箱密码</div>
+            <div class="pwd-label">${escapeHtml(t('detail.pwdLabel'))}</div>
             <div class="pwd-code">${escapeHtml(pwd)}</div>
           </div>
           <button type="button" class="tb-btn primary" data-copy-pwd="${escapeHtml(pwd)}">
             ${iconHtml('copy', 14)}
-            <span>复制</span>
+            <span>${escapeHtml(t('detail.copy'))}</span>
           </button>
         </div>
       `,
@@ -243,12 +260,12 @@ export class DetailPopover {
     const rewardNoteText = (marker.rewardNote ?? '').trim();
     const rewardNoteHtml =
       rewardNoteText && rewardNoteText !== origNote
-        ? `<div class="detail-reward-note"><span class="detail-reward-note-label">开启条件 / 补充说明：</span>${escapeHtml(rewardNoteText)}</div>`
+        ? `<div class="detail-reward-note"><span class="detail-reward-note-label">${escapeHtml(t('detail.rewardNoteLabel'))}</span>${escapeHtml(rewardNoteText)}</div>`
         : '';
 
     const imgUrl = marker.image ? packAssetUrl(marker.image) : null;
     const imgHtml = imgUrl
-      ? `<div class="detail-screenshot-wrap"><img class="detail-screenshot" id="detailShotImg" src="${escapeHtml(imgUrl)}" alt="${escapeHtml(marker.name)}" loading="lazy" /></div>`
+      ? `<div class="detail-screenshot-wrap" title="${escapeHtml(t('detail.zoomImageTip'))}"><img class="detail-screenshot" id="detailShotImg" src="${escapeHtml(imgUrl)}" alt="${escapeHtml(marker.name)}" loading="lazy" /></div>`
       : '';
 
     const rewardsHtml =
@@ -263,21 +280,21 @@ export class DetailPopover {
       <div class="detail-quick-actions">
         <button type="button" class="tb-btn detail-qa-btn ${isPinned ? 'active' : ''}" id="btnDetailPinNav">
           ${iconHtml('navigation', 14)}
-          <span>${isPinned ? '正在追踪收集' : '追踪收集'}</span>
+          <span>${escapeHtml(isPinned ? t('detail.trackingCancel') : t('detail.trackThis'))}</span>
         </button>
         <button type="button" class="tb-btn detail-qa-btn ${isDeferred ? 'is-deferred-active' : ''}" id="btnDetailToggleDefer">
           ${iconHtml('clock', 14)}
-          <span>${isDeferred ? '已标稍后再拿' : '稍后再拿'}</span>
+          <span>${escapeHtml(isDeferred ? t('detail.deferActiveBtn') : t('detail.deferBtn'))}</span>
         </button>
       </div>
       ${
         isDeferred
           ? `<div class="detail-reason-box">
-               <span class="detail-reason-label">可选原因：</span>
+               <span class="detail-reason-label">${escapeHtml(t('detail.deferReasonTitle'))}:</span>
                <div class="detail-reason-pills">
                  ${DEFERRED_REASONS.map(
                    (r) =>
-                     `<button type="button" class="detail-reason-pill ${deferredReason === r ? 'active' : ''}" data-defer-reason="${r}">${r}</button>`,
+                     `<button type="button" class="detail-reason-pill ${deferredReason === r ? 'active' : ''}" data-defer-reason="${r}">${escapeHtml(localizeDeferredReason(r, loc))}</button>`,
                  ).join('')}
                </div>
              </div>`
@@ -286,20 +303,30 @@ export class DetailPopover {
     `
       : '';
 
+    const displayTitle = localizeMarkerName(
+      marker.title ? `${marker.name} · ${marker.title}` : marker.name,
+      marker.itemId,
+      marker.resolvedRegion,
+      loc,
+      marker.title,
+    );
+    const displayRegion = localizeDistrict(marker.resolvedRegion, loc);
+    const displayItemType = localizeItem(marker.itemId, itemLabel ?? marker.itemId, loc);
+
     this.el.innerHTML = `
       ${siblingsHtml}
       <div class="detail-head">
         ${medallionHtml}
         <div class="detail-title-wrap">
-          <div class="detail-title">${escapeHtml(marker.title ? `${marker.name} · ${marker.title}` : marker.name)}</div>
+          <div class="detail-title">${escapeHtml(displayTitle)}</div>
           <div class="detail-sub">
-            ${escapeHtml(marker.resolvedRegion)} · ${escapeHtml(itemLabel ?? marker.itemId)} · #${escapeHtml(marker.id)}${
-              marker.provisional ? ' · 待核实' : ''
+            ${escapeHtml(displayRegion)} · ${escapeHtml(displayItemType)} · #${escapeHtml(marker.id)}${
+              marker.provisional ? ` · ${escapeHtml(t('detail.provisionalTag'))}` : ''
             }
           </div>
           ${elevRowHtml}
         </div>
-        <button type="button" class="tb-btn icon-only" id="btnCloseDetail" title="关闭">${iconHtml('x', 16)}</button>
+        <button type="button" class="tb-btn icon-only" id="btnCloseDetail" title="${escapeHtml(t('app.close'))}">${iconHtml('x', 16)}</button>
       </div>
       ${passwordsHtml}
       ${quickNavDeferHtml}
@@ -310,13 +337,13 @@ export class DetailPopover {
       ${rewardsHtml}
       ${elevEditorHtml}
       <div class="note-editor-row">
-        <input class="tb-input" id="inpCustomNote" type="text" placeholder="写点个人备忘..." value="${escapeHtml(preservedDraft ?? customNote ?? '')}" />
-        <button type="button" class="tb-btn" id="btnSaveNote">保存</button>
+        <input class="tb-input" id="inpCustomNote" type="text" placeholder="${escapeHtml(t('detail.notePlaceholder'))}" value="${escapeHtml(preservedDraft ?? customNote ?? '')}" />
+        <button type="button" class="tb-btn" id="btnSaveNote">${escapeHtml(t('detail.noteSave'))}</button>
       </div>
       <div class="detail-footer">
         <button type="button" class="tb-btn ${collected ? '' : 'primary'}" id="btnToggleMarkerDone">
           ${iconHtml(collected ? 'rotateCcw' : 'check', 16)}
-          <span>${collected ? '恢复未收集' : '标为已收集（右键）'}</span>
+          <span>${escapeHtml(collected ? t('detail.markUncollected') : t('detail.markCollected'))}</span>
         </button>
       </div>
     `;
@@ -396,16 +423,16 @@ export class DetailPopover {
         if (!pwd) return;
         try {
           await navigator.clipboard.writeText(pwd);
-          this.callbacks.onCopyFeedback(`已复制密码 ${pwd}`);
+          this.callbacks.onCopyFeedback(t('detail.copiedPwd', { pwd }));
         } catch {
-          this.callbacks.onCopyFeedback(`密码：${pwd}`);
+          this.callbacks.onCopyFeedback(t('detail.copyFailed'));
         }
         btn.classList.add('active');
         const label = btn.querySelector('span');
-        if (label) label.textContent = '已复制';
+        if (label) label.textContent = '✓';
         window.setTimeout(() => {
           btn.classList.remove('active');
-          if (label) label.textContent = '复制';
+          if (label) label.textContent = t('detail.copy');
         }, 1100);
       });
     });

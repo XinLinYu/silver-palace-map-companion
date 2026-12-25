@@ -1,5 +1,12 @@
 import { invoke } from '@tauri-apps/api/core';
-import { activeBackendLabel, backendConfigLabel, roiSourceLabel } from '../diagnosticLabels';
+import {
+  activeBackendLabel,
+  backendConfigLabel,
+  diagnosticStageDetail,
+  diagnosticStageLabel,
+  roiSourceLabel,
+} from '../diagnosticLabels';
+import { getResolvedLocale, t } from '../i18n';
 import { iconHtml } from '../icons';
 import type {
   AppConfig,
@@ -126,6 +133,12 @@ export class DiagnosticCalibrationModal {
     }
   }
 
+  public refreshLocale(): void {
+    if (this.visible) {
+      this.render(false);
+    }
+  }
+
   private stopAutoRefresh(): void {
     if (this.autoRefreshTimer !== null) {
       window.clearInterval(this.autoRefreshTimer);
@@ -193,7 +206,7 @@ export class DiagnosticCalibrationModal {
       }
     } catch (err) {
       if (!this.visible || this.openEpoch !== epoch) return;
-      this.statusMessage = `刷新诊断预览失败：${String(err)}`;
+      this.statusMessage = t('diag.errRefreshPreview', { err: String(err) });
       this.render(false);
     } finally {
       this.busy = false;
@@ -295,7 +308,7 @@ export class DiagnosticCalibrationModal {
       if (this.callbacks.onCalibrationSaved) {
         this.callbacks.onCalibrationSaved(nextCfg, bucket);
       } else {
-        this.callbacks.onNotice(`已保存 ${bucket} 小地图校准并立即生效`);
+        this.callbacks.onNotice(t('diag.savedNotice', { bucket }));
       }
       if (!this.visible || this.openEpoch !== epoch) return;
       await this.runTestDraftQuiet();
@@ -303,7 +316,7 @@ export class DiagnosticCalibrationModal {
       this.render(false);
     } catch (err) {
       if (!this.visible || this.openEpoch !== epoch) return;
-      this.statusMessage = `保存校准失败：${String(err)}`;
+      this.statusMessage = t('diag.errSaveCalib', { err: String(err) });
       this.render(false);
     } finally {
       this.busy = false;
@@ -344,11 +357,11 @@ export class DiagnosticCalibrationModal {
       if (this.diagnostic) {
         this.diagnostic.roiSource = 'default';
       }
-      this.callbacks.onNotice(`已将 ${bucket} 小地图恢复为默认公式`);
+      this.callbacks.onNotice(t('diag.resetNotice', { bucket }));
       await this.runTestDraftQuiet();
       this.render(false);
     } catch (err) {
-      this.statusMessage = `重置校准失败：${String(err)}`;
+      this.statusMessage = t('diag.errResetCalib', { err: String(err) });
       this.render(false);
     } finally {
       this.busy = false;
@@ -359,22 +372,35 @@ export class DiagnosticCalibrationModal {
   private async copyDiagnosticSummary(): Promise<void> {
     const d = this.diagnostic;
     if (!d) return;
+    const hdrText = d.hdrEnabled
+      ? t('diag.hdrOn', { nits: d.sdrWhiteNits })
+      : d.hdrSupported
+        ? t('diag.hdrSupportedOff')
+        : t('diag.hdrOff');
+    const wgcText = d.wgcSupported
+      ? d.wgcBorderlessSupported
+        ? t('diag.wgcBorderless')
+        : t('diag.wgcYellowBorder')
+      : t('diag.wgcUnsupported');
+    const gameText = d.gameDetected
+      ? `${d.gameTitle ?? t('diag.metricRecognized')} (${d.clientWidth}x${d.clientHeight}, ${d.aspectBucket})`
+      : t('diag.metricNotDetected');
     const lines = [
-      '=== 白银之城 · 寻迹图鉴 定位诊断摘要 ===',
-      `定位状态: ${d.stageLabel} (${d.stage})`,
-      `截屏策略: ${backendConfigLabel(d.captureBackendConfig)} -> 实际运行: ${activeBackendLabel(d.activeBackend)}`,
-      d.autoFallbackReason ? `自动切换说明: ${d.autoFallbackReason}` : null,
-      `显示器 HDR: ${d.hdrEnabled ? `开启 (SDR 亮度 ${d.sdrWhiteNits} nits)` : d.hdrSupported ? '已支持但未开启' : '未开启 (SDR)'}`,
-      `WGC 能力: ${d.wgcSupported ? (d.wgcBorderlessSupported ? '支持（可隐藏黄框）' : '支持（旧版系统可能显示黄框）') : '不支持'}`,
-      `游戏窗口: ${d.gameDetected ? `${d.gameTitle ?? '已识别'} (${d.clientWidth}x${d.clientHeight}, ${d.aspectBucket})` : '未检测到'}`,
-      `小地图校准: ${roiSourceLabel(d.roiSource)} (cx=${(d.activeRoi.cxRatio * 100).toFixed(2)}%, cy=${(d.activeRoi.cyRatio * 100).toFixed(2)}%, r=${(d.activeRoi.rRatio * 100).toFixed(2)}%)`,
-      `匹配指标: 置信度 ${(d.confidence * 100).toFixed(0)}%, 抓帧 ${d.captureMs.toFixed(1)}ms, 匹配 ${d.matchMs.toFixed(1)}ms`,
+      `=== ${t('app.title')} · ${t('diag.modalTitle')} ===`,
+      `${t('settings.diagStatus')}: ${diagnosticStageLabel(d.stage, d.stageLabel)} (${d.stage})`,
+      `${t('settings.captureBackend')}: ${backendConfigLabel(d.captureBackendConfig)} -> ${activeBackendLabel(d.activeBackend)}`,
+      d.autoFallbackReason ? `Fallback: ${d.autoFallbackReason}` : null,
+      `${t('diag.metricHdr')}: ${hdrText}`,
+      `${t('diag.metricWgc')}: ${wgcText}`,
+      `${t('diag.metricGameWindow')}: ${gameText}`,
+      `${t('diag.metricRoiSource')}: ${roiSourceLabel(d.roiSource)} (cx=${(d.activeRoi.cxRatio * 100).toFixed(2)}%, cy=${(d.activeRoi.cyRatio * 100).toFixed(2)}%, r=${(d.activeRoi.rRatio * 100).toFixed(2)}%)`,
+      `${t('diag.metricLatency')}: conf ${(d.confidence * 100).toFixed(0)}%, cap ${d.captureMs.toFixed(1)}ms, match ${d.matchMs.toFixed(1)}ms`,
     ].filter(Boolean);
     try {
       await navigator.clipboard.writeText(lines.join('\n'));
-      this.callbacks.onNotice('已复制定位诊断摘要，可直接粘贴反馈');
+      this.callbacks.onNotice(t('diag.copiedSummary'));
     } catch {
-      this.callbacks.onNotice('复制失败，请检查剪贴板权限');
+      this.callbacks.onNotice(t('diag.copySummaryFail'));
     }
   }
 
@@ -517,40 +543,98 @@ export class DiagnosticCalibrationModal {
     const roiSrcEl = this.el.querySelector('#valDiagRoiSrc');
     if (roiSrcEl) {
       const roiSrc = this.preview?.roiSource ?? this.diagnostic?.roiSource ?? 'default';
-      roiSrcEl.textContent = `${roiSourceLabel(roiSrc)}${this.dirty ? '（未保存）' : ''}`;
+      roiSrcEl.textContent = `${roiSourceLabel(roiSrc)}${this.dirty ? t('diag.unsavedTag') : ''}`;
     }
     if (!this.busy) {
       this.updateBusyState();
     }
   }
 
+  private resolveLocalizedVerdictMessage(): string {
+    const tr = this.testResult;
+    if (getResolvedLocale() === 'zh-CN') {
+      return this.statusMessage ?? tr?.message ?? '';
+    }
+    if (tr) {
+      if (tr.mapMatched) {
+        return t('diag.verdictMatched', { pct: Math.round(tr.confidence * 100) });
+      }
+      if (tr.stage === 'in_room') {
+        return t('diag.verdictInRoom');
+      }
+      if (!tr.chevronOk) {
+        return t('diag.verdictNoChevron');
+      }
+      if (!tr.bezelOk) {
+        return t('diag.verdictNoBezel');
+      }
+      return t('diag.verdictUnmatched');
+    }
+    if (this.preview?.ok) {
+      return t('diag.verdictPreviewReady');
+    }
+    const stage = this.diagnostic?.stage;
+    if (stage) {
+      return diagnosticStageDetail(stage, this.statusMessage ?? undefined);
+    }
+    return this.statusMessage ?? '';
+  }
+
   private renderVerdictHtml(): string {
+    const verdictMsg = this.resolveLocalizedVerdictMessage();
     if (this.testResult) {
+      const mapChipText = this.testResult.mapMatched
+        ? t('diag.chipMapMatched', { pct: Math.round(this.testResult.confidence * 100) })
+        : this.testResult.stage === 'in_room'
+          ? t('diag.chipInRoom')
+          : t('diag.chipUnmatched');
       return `
       <div class="diag-verdict-card">
         <div class="diag-verdict-chips">
-          <span class="diag-chip ${this.testResult.chevronOk ? 'is-ok' : 'is-fail'}">${iconHtml(this.testResult.chevronOk ? 'check' : 'x', 12)}<span>人物箭头</span></span>
-          <span class="diag-chip ${this.testResult.bezelOk ? 'is-ok' : 'is-fail'}">${iconHtml(this.testResult.bezelOk ? 'check' : 'x', 12)}<span>金属外圈</span></span>
-          <span class="diag-chip ${this.testResult.mapMatched ? 'is-ok' : this.testResult.stage === 'in_room' ? 'is-warn' : 'is-fail'}">${iconHtml(this.testResult.mapMatched ? 'check' : 'alertTriangle', 12)}<span>${this.testResult.mapMatched ? `底图匹配 ${Math.round(this.testResult.confidence * 100)}%` : this.testResult.stage === 'in_room' ? '室内无底图' : '底图未匹配'}</span></span>
+          <span class="diag-chip ${this.testResult.chevronOk ? 'is-ok' : 'is-fail'}">${iconHtml(this.testResult.chevronOk ? 'check' : 'x', 12)}<span>${escapeHtml(t('diag.chipArrow'))}</span></span>
+          <span class="diag-chip ${this.testResult.bezelOk ? 'is-ok' : 'is-fail'}">${iconHtml(this.testResult.bezelOk ? 'check' : 'x', 12)}<span>${escapeHtml(t('diag.chipBezel'))}</span></span>
+          <span class="diag-chip ${this.testResult.mapMatched ? 'is-ok' : this.testResult.stage === 'in_room' ? 'is-warn' : 'is-fail'}">${iconHtml(this.testResult.mapMatched ? 'check' : 'alertTriangle', 12)}<span>${escapeHtml(mapChipText)}</span></span>
         </div>
-        <div class="diag-verdict-msg">${escapeHtml(this.statusMessage ?? this.testResult.message)}</div>
+        <div class="diag-verdict-msg">${escapeHtml(verdictMsg)}</div>
       </div>
     `;
     }
-    if (this.statusMessage) {
-      return `<div class="diag-verdict-card"><div class="diag-verdict-msg">${escapeHtml(this.statusMessage)}</div></div>`;
+    if (verdictMsg) {
+      return `<div class="diag-verdict-card"><div class="diag-verdict-msg">${escapeHtml(verdictMsg)}</div></div>`;
     }
     return '';
   }
 
   private renderStatusAndMetricsHtml(d: TrackingDiagnosticSnapshot | null, roiSrc: string): string {
     const stageTone = getStageTone(d?.stage ?? 'idle');
+    const stageTitle = d ? diagnosticStageLabel(d.stage, d.stageLabel) : t('diag.detectingStatus');
+    const gameWinText = d?.gameDetected
+      ? `${d.gameTitle ?? t('diag.metricRecognized')} (${d.clientWidth}×${d.clientHeight})`
+      : t('diag.metricNotDetected');
+    const hdrText = d?.hdrEnabled
+      ? t('diag.hdrOn', { nits: d.sdrWhiteNits })
+      : d?.hdrSupported
+        ? t('diag.hdrSupportedOff')
+        : t('diag.hdrOff');
+    const wgcText = d?.wgcSupported
+      ? d.wgcBorderlessSupported
+        ? t('diag.wgcBorderless')
+        : t('diag.wgcYellowBorder')
+      : t('diag.wgcUnsupported');
+    const roiText = `${roiSourceLabel(roiSrc)}${this.dirty ? t('diag.unsavedTag') : ''}`;
+    const modeText =
+      d?.northUp === true
+        ? t('diag.modeNorthUp')
+        : d?.northUp === false
+          ? t('diag.modeRotating')
+          : t('diag.modePending');
+
     return `
       <div class="diag-status-banner is-${stageTone}">
         <span class="diag-status-dot"></span>
         <div class="diag-status-body">
-          <div class="diag-status-title">${escapeHtml(d?.stageLabel ?? '正在检测状态...')}</div>
-          <div class="diag-status-detail">${escapeHtml(d?.stageDetail ?? '')}</div>
+          <div class="diag-status-title">${escapeHtml(stageTitle)}</div>
+          <div class="diag-status-detail">${escapeHtml(d ? diagnosticStageDetail(d.stage, d.stageDetail) : '')}</div>
         </div>
       </div>
 
@@ -558,19 +642,11 @@ export class DiagnosticCalibrationModal {
 
       <div class="diag-metrics-card">
         <div class="diag-metric-row">
-          <span class="diag-metric-k">游戏窗口</span>
-          <span class="diag-metric-v" title="${
-            d?.gameDetected
-              ? `${escapeHtml(d.gameTitle ?? '已识别')} (${d.clientWidth}×${d.clientHeight})`
-              : '未检测到'
-          }">${
-            d?.gameDetected
-              ? `${escapeHtml(d.gameTitle ?? '已识别')} (${d.clientWidth}×${d.clientHeight})`
-              : '未检测到'
-          }</span>
+          <span class="diag-metric-k">${escapeHtml(t('diag.metricGameWindow'))}</span>
+          <span class="diag-metric-v" title="${escapeHtml(gameWinText)}">${escapeHtml(gameWinText)}</span>
         </div>
         <div class="diag-metric-row">
-          <span class="diag-metric-k">实际截屏后端</span>
+          <span class="diag-metric-k">${escapeHtml(t('diag.metricActiveBackend'))}</span>
           <span class="diag-metric-v" title="${escapeHtml(activeBackendLabel(d?.activeBackend ?? 'gdi'))}">${escapeHtml(activeBackendLabel(d?.activeBackend ?? 'gdi'))}</span>
         </div>
         ${
@@ -579,52 +655,26 @@ export class DiagnosticCalibrationModal {
             : ''
         }
         <div class="diag-metric-row">
-          <span class="diag-metric-k">显示器 HDR</span>
-          <span class="diag-metric-v" title="${
-            d?.hdrEnabled
-              ? `已开启（SDR ${d.sdrWhiteNits} nits）`
-              : d?.hdrSupported
-                ? '支持 · 未开启'
-                : '未开启 (SDR)'
-          }">${
-            d?.hdrEnabled
-              ? `已开启（SDR ${d.sdrWhiteNits} nits）`
-              : d?.hdrSupported
-                ? '支持 · 未开启'
-                : '未开启 (SDR)'
-          }</span>
+          <span class="diag-metric-k">${escapeHtml(t('diag.metricHdr'))}</span>
+          <span class="diag-metric-v" title="${escapeHtml(hdrText)}">${escapeHtml(hdrText)}</span>
         </div>
         <div class="diag-metric-row">
-          <span class="diag-metric-k">WGC 特性</span>
-          <span class="diag-metric-v" title="${
-            d?.wgcSupported
-              ? d.wgcBorderlessSupported
-                ? '支持 · 无黄框'
-                : '支持（旧版系统可能带黄框）'
-              : '当前系统不支持'
-          }">${
-            d?.wgcSupported
-              ? d.wgcBorderlessSupported
-                ? '支持 · 无黄框'
-                : '支持（旧版系统可能带黄框）'
-              : '当前系统不支持'
-          }</span>
+          <span class="diag-metric-k">${escapeHtml(t('diag.metricWgc'))}</span>
+          <span class="diag-metric-v" title="${escapeHtml(wgcText)}">${escapeHtml(wgcText)}</span>
         </div>
         <div class="diag-metric-row">
-          <span class="diag-metric-k">当前校准来源</span>
-          <span class="diag-metric-v" id="valDiagRoiSrc" title="${escapeHtml(roiSourceLabel(roiSrc))}${this.dirty ? '（未保存）' : ''}">${escapeHtml(roiSourceLabel(roiSrc))}${this.dirty ? '（未保存）' : ''}</span>
+          <span class="diag-metric-k">${escapeHtml(t('diag.metricRoiSource'))}</span>
+          <span class="diag-metric-v" id="valDiagRoiSrc" title="${escapeHtml(roiText)}">${escapeHtml(roiText)}</span>
         </div>
         <div class="diag-metric-row">
-          <span class="diag-metric-k">抓帧 / 匹配耗时</span>
+          <span class="diag-metric-k">${escapeHtml(t('diag.metricLatency'))}</span>
           <span class="diag-metric-v">${
             d ? `${d.captureMs.toFixed(1)} ms / ${d.matchMs.toFixed(1)} ms` : '--'
           }</span>
         </div>
         <div class="diag-metric-row">
-          <span class="diag-metric-k">小地图模式</span>
-          <span class="diag-metric-v">${
-            d?.northUp === true ? '固定朝北' : d?.northUp === false ? '随视角旋转' : '待锁定'
-          }</span>
+          <span class="diag-metric-k">${escapeHtml(t('diag.metricMinimapMode'))}</span>
+          <span class="diag-metric-v">${escapeHtml(modeText)}</span>
         </div>
       </div>
     `;
@@ -639,12 +689,18 @@ export class DiagnosticCalibrationModal {
     const roiSrc = p?.roiSource ?? d?.roiSource ?? 'default';
     const isWgcActive = d?.activeBackend === 'wgc_sdr' || d?.activeBackend === 'wgc_hdr';
 
+    const emptyTitle = p?.occludedBySelf
+      ? t('diag.emptyOccludedTitle')
+      : d?.gameDetected
+        ? t('diag.emptyNoPreviewTitle')
+        : t('diag.emptyNoGameTitle');
+
     const previewStageHtml =
       p?.ok && p.imageDataUrl
         ? `
         <div class="diag-canvas-wrap" id="diagCanvasWrap">
           <div class="diag-canvas-stage" id="diagCanvasStage" style="aspect-ratio:${g.wideW}/${g.wideH};">
-            <img class="diag-preview-img" id="diagPreviewImg" src="${p.imageDataUrl}" alt="游戏左上角小地图宽域预览" draggable="false" />
+            <img class="diag-preview-img" id="diagPreviewImg" src="${p.imageDataUrl}" alt="${escapeHtml(t('diag.modalTitle'))}" draggable="false" />
             <svg class="diag-roi-svg" id="diagRoiSvg" viewBox="0 0 ${g.wideW} ${g.wideH}" preserveAspectRatio="none">
               <rect id="diagRoiBox" class="diag-roi-box" x="${(g.cxLocal - g.rPx * 1.44).toFixed(1)}" y="${(g.cyLocal - g.rPx * 1.44).toFixed(1)}" width="${(g.rPx * 2.88).toFixed(1)}" height="${(g.rPx * 2.88).toFixed(1)}" rx="6" />
               <circle id="diagRoiCircle" class="diag-roi-circle" cx="${g.cxLocal.toFixed(1)}" cy="${g.cyLocal.toFixed(1)}" r="${g.rPx.toFixed(1)}" />
@@ -654,28 +710,20 @@ export class DiagnosticCalibrationModal {
               <circle id="diagResizeHandle" class="diag-roi-handle" cx="${(g.cxLocal + g.rPx * 0.7071).toFixed(1)}" cy="${(g.cyLocal + g.rPx * 0.7071).toFixed(1)}" r="8" />
             </svg>
           </div>
-          <div class="diag-canvas-tip">拖拽绿圈对齐小地图中心 · 拖动右下圆点或滚轮缩放半径</div>
+          <div class="diag-canvas-tip">${escapeHtml(t('diag.canvasTip'))}</div>
         </div>
       `
         : `
         <div class="diag-empty-stage">
           <div class="diag-empty-icon">${iconHtml(p?.occludedBySelf ? 'eyeOff' : 'monitor', 28)}</div>
-          <div class="diag-empty-title">${
-            p?.occludedBySelf
-              ? 'GDI 模式下当前窗口遮挡了游戏左上角'
-              : d?.gameDetected
-                ? '尚未获取到预览画面'
-                : '未检测到运行中的游戏窗口'
-          }</div>
-          <div class="diag-empty-desc">${escapeHtml(
-            p?.message ?? '请确保《白银之城》处于无边框窗口化或窗口化，并点击下方按钮抓帧校准。',
-          )}</div>
+          <div class="diag-empty-title">${escapeHtml(emptyTitle)}</div>
+          <div class="diag-empty-desc">${escapeHtml(p?.message ?? t('diag.emptyDefaultDesc'))}</div>
           <div class="diag-empty-actions">
             ${
               p?.occludedBySelf
-                ? `<button type="button" class="tb-btn primary" id="btnDiagSnapHide" data-diag-action="1">${iconHtml('scanEye', 15)}<span>暂隐本窗 0.2 秒抓取游戏画面</span></button>
-                   ${d?.wgcSupported ? `<button type="button" class="tb-btn" id="btnDiagSwitchWgc" data-diag-action="1">${iconHtml('sparkles', 15)}<span>切为 WGC 实时穿透预览</span></button>` : ''}`
-                : `<button type="button" class="tb-btn primary" id="btnDiagRefreshEmpty" data-diag-action="1">${iconHtml('refreshCw', 15)}<span>重新检测并抓图</span></button>`
+                ? `<button type="button" class="tb-btn primary" id="btnDiagSnapHide" data-diag-action="1">${iconHtml('scanEye', 15)}<span>${escapeHtml(t('diag.btnSnapHideLong'))}</span></button>
+                   ${d?.wgcSupported ? `<button type="button" class="tb-btn" id="btnDiagSwitchWgc" data-diag-action="1">${iconHtml('sparkles', 15)}<span>${escapeHtml(t('diag.btnSwitchWgcLong'))}</span></button>` : ''}`
+                : `<button type="button" class="tb-btn primary" id="btnDiagRefreshEmpty" data-diag-action="1">${iconHtml('refreshCw', 15)}<span>${escapeHtml(t('diag.btnRefreshEmpty'))}</span></button>`
             }
           </div>
         </div>
@@ -688,21 +736,21 @@ export class DiagnosticCalibrationModal {
             <div class="diag-header-left">
               <div class="modal-title with-icon">
                 ${iconHtml('activity', 17)}
-                <span>定位诊断与小地图校准</span>
+                <span>${escapeHtml(t('diag.modalTitle'))}</span>
               </div>
               <span class="diag-aspect-pill">${escapeHtml(bucket)}</span>
             </div>
             <div class="diag-header-right">
-              <div class="diag-backend-seg" title="切换画面捕获后端">
+              <div class="diag-backend-seg" title="${escapeHtml(t('diag.backendSwitchTip'))}">
                 ${(['auto', 'gdi', 'wgc'] as CaptureBackendMode[])
                   .map((m) => {
                     const disabled = m === 'wgc' && d !== null && !d.wgcSupported;
-                    return `<button type="button" class="dp-seg-btn ${this.captureBackend === m ? 'active' : ''}" data-diag-backend="${m}" ${disabled ? 'disabled' : ''}>${backendConfigLabel(m)}</button>`;
+                    return `<button type="button" class="dp-seg-btn ${this.captureBackend === m ? 'active' : ''}" data-diag-backend="${m}" ${disabled ? 'disabled' : ''}>${escapeHtml(backendConfigLabel(m))}</button>`;
                   })
                   .join('')}
               </div>
-              <button type="button" class="tb-btn icon-only" id="btnDiagGuide" title="查看小地图校准引导">${iconHtml('helpCircle', 15)}</button>
-              <button type="button" class="tb-btn icon-only" id="btnCloseDiag" title="关闭">${iconHtml('x', 16)}</button>
+              <button type="button" class="tb-btn icon-only" id="btnDiagGuide" title="${escapeHtml(t('diag.modalGuide'))}">${iconHtml('helpCircle', 15)}</button>
+              <button type="button" class="tb-btn icon-only" id="btnCloseDiag" title="${escapeHtml(t('app.close'))}">${iconHtml('x', 16)}</button>
             </div>
           </div>
 
@@ -711,22 +759,22 @@ export class DiagnosticCalibrationModal {
               <div class="diag-toolbar-row">
                 <button type="button" class="tb-btn ${p?.occludedBySelf ? '' : 'primary'}" id="btnDiagRefresh" data-diag-action="1">
                   ${iconHtml('refreshCw', 14)}
-                  <span>${isWgcActive ? '实时刷新' : '刷新画面'}</span>
+                  <span>${escapeHtml(isWgcActive ? t('diag.btnRefreshLive') : t('diag.btnRefreshFrame'))}</span>
                 </button>
                 ${
                   !isWgcActive
-                    ? `<button type="button" class="tb-btn ${p?.occludedBySelf ? 'primary' : ''}" id="btnDiagHideSnap" data-diag-action="1" title="短暂隐藏主窗约 0.2 秒抓取游戏画面">
+                    ? `<button type="button" class="tb-btn ${p?.occludedBySelf ? 'primary' : ''}" id="btnDiagHideSnap" data-diag-action="1" title="${escapeHtml(t('diag.btnHideSnapTip'))}">
                          ${iconHtml('scanEye', 14)}
-                         <span>暂隐抓帧</span>
+                         <span>${escapeHtml(t('diag.hideRefreshBtn'))}</span>
                        </button>`
                     : `<label class="diag-auto-toggle">
                          <input type="checkbox" class="sp-switch" id="chkDiagAutoRefresh" ${this.autoRefreshEnabled ? 'checked' : ''} />
-                         <span>实时预览</span>
+                         <span>${escapeHtml(t('diag.autoRefresh'))}</span>
                        </label>`
                 }
-                <button type="button" class="tb-btn" id="btnDiagAutoDetect" data-diag-action="1" title="在左上角宽域内自动扫描小地图圆环与人物箭头">
+                <button type="button" class="tb-btn" id="btnDiagAutoDetect" data-diag-action="1" title="${escapeHtml(t('diag.btnAutoDetectTip'))}">
                   ${iconHtml('sparkles', 14)}
-                  <span>一键自动侦测</span>
+                  <span>${escapeHtml(t('diag.autoDetectBtn'))}</span>
                 </button>
               </div>
 
@@ -735,21 +783,21 @@ export class DiagnosticCalibrationModal {
               <div class="diag-slider-grid">
                 <div class="diag-slider-item">
                   <div class="diag-slider-head">
-                    <span>中心 X</span>
+                    <span>${escapeHtml(t('diag.sliderCx'))}</span>
                     <span id="valDiagCx">${Math.round(g.cxClient)}px (${(this.draftRoi.cxRatio * 100).toFixed(1)}%)</span>
                   </div>
                   <input type="range" class="dp-range" id="rngDiagCx" min="200" max="5500" step="5" value="${Math.round(this.draftRoi.cxRatio * 10000)}" />
                 </div>
                 <div class="diag-slider-item">
                   <div class="diag-slider-head">
-                    <span>中心 Y</span>
+                    <span>${escapeHtml(t('diag.sliderCy'))}</span>
                     <span id="valDiagCy">${Math.round(g.cyClient)}px (${(this.draftRoi.cyRatio * 100).toFixed(1)}%)</span>
                   </div>
                   <input type="range" class="dp-range" id="rngDiagCy" min="200" max="5000" step="5" value="${Math.round(this.draftRoi.cyRatio * 10000)}" />
                 </div>
                 <div class="diag-slider-item">
                   <div class="diag-slider-head">
-                    <span>半径 R</span>
+                    <span>${escapeHtml(t('diag.sliderR'))}</span>
                     <span id="valDiagR">${Math.round(g.rPx)}px (${(this.draftRoi.rRatio * 100).toFixed(1)}%)</span>
                   </div>
                   <input type="range" class="dp-range" id="rngDiagR" min="300" max="1800" step="5" value="${Math.round(this.draftRoi.rRatio * 10000)}" />
@@ -759,15 +807,15 @@ export class DiagnosticCalibrationModal {
               <div class="diag-calib-actions">
                 <button type="button" class="tb-btn" id="btnDiagTest" data-diag-action="1" ${p?.ok ? '' : 'disabled'}>
                   ${iconHtml('crosshair', 14)}
-                  <span>测试当前圆环</span>
+                  <span>${escapeHtml(t('diag.btnTestRing'))}</span>
                 </button>
                 <button type="button" class="tb-btn primary" id="btnDiagSave" data-diag-action="1" ${p?.ok || this.dirty ? '' : 'disabled'}>
                   ${iconHtml('check', 14)}
-                  <span>保存 ${escapeHtml(bucket)} 校准</span>
+                  <span>${escapeHtml(t('diag.btnSaveBucket', { bucket }))}</span>
                 </button>
                 <button type="button" class="tb-btn" id="btnDiagReset" data-diag-action="1" ${roiSrc === 'default' && !this.dirty ? 'disabled' : ''}>
                   ${iconHtml('rotateCcw', 14)}
-                  <span>恢复默认</span>
+                  <span>${escapeHtml(t('diag.resetBtn'))}</span>
                 </button>
               </div>
             </div>
@@ -780,7 +828,7 @@ export class DiagnosticCalibrationModal {
               <div class="diag-right-foot">
                 <button type="button" class="tb-btn" id="btnCopyDiagSummary">
                   ${iconHtml('copy', 14)}
-                  <span>复制诊断摘要</span>
+                  <span>${escapeHtml(t('diag.btnCopySummary'))}</span>
                 </button>
               </div>
             </div>

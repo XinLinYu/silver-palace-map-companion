@@ -643,13 +643,25 @@ pub fn is_self_window_title(title: &str) -> bool {
 
 #[cfg(windows)]
 fn is_self_title(title: &str) -> bool {
+    let lower = title.to_ascii_lowercase();
     title.contains("寻迹图鉴")
+        || title.contains("尋跡圖鑑")
         || title.contains("地图悬浮助手")
         || title.contains("悬浮小地图")
+        || title.contains("懸浮小地圖")
         || title.contains("寻迹浮球")
+        || title.contains("尋跡浮球")
         || title.contains("寻迹感应")
+        || title.contains("尋跡感應")
+        || title.contains("攻略大图快览")
+        || title.contains("攻略大圖快覽")
         || title.contains("地图浮球")
-        || title.contains("SilverPalaceMapCompanion")
+        || lower.contains("silverpalacemapcompanion")
+        || lower.contains("map companion")
+        || lower.contains("silver palace companion")
+        || lower.contains("floating minimap")
+        || lower.contains("quick peek")
+        || lower.contains("proximity hud")
 }
 
 #[cfg(windows)]
@@ -664,7 +676,9 @@ fn is_game_title(title: &str) -> bool {
     }
     let lower = title.to_ascii_lowercase();
     if title.contains("启动器")
+        || title.contains("啟動器")
         || title.contains("卸载")
+        || title.contains("卸載")
         || lower.contains("launcher")
         || lower.contains("monitor")
         || lower.contains("crash")
@@ -673,6 +687,7 @@ fn is_game_title(title: &str) -> bool {
         return false;
     }
     title.contains("白银之城")
+        || title.contains("白銀之城")
         || lower.contains("silver palace")
         || lower.contains("silverpalace")
 }
@@ -1580,5 +1595,32 @@ mod tests {
         assert!(!is_game_title("白银之城寻迹感应HUD"));
         assert!(!is_game_title("白银之城悬浮小地图"));
         assert!(is_self_window_title("白银之城悬浮小地图"));
+        // zh-TW & en-US localized companion window titles must never be mistaken for the game
+        assert!(is_game_title("白銀之城"));
+        assert!(!is_game_title("白銀之城啟動器"));
+        assert!(!is_game_title("白銀之城卸載"));
+        for self_title in [
+            "Silver Palace · Map Companion",
+            "Silver Palace Quick Peek",
+            "Silver Palace Floating Minimap",
+            "Silver Palace Proximity HUD",
+            "白銀之城 · 尋跡圖鑑",
+            "白銀之城攻略大圖快覽",
+            "白銀之城懸浮小地圖",
+            "白銀之城尋跡感應",
+            "白銀之城尋跡浮球",
+            "白银之城攻略大图快览",
+        ] {
+            assert!(
+                is_self_window_title(self_title),
+                "Expected self window title to be recognized: {}",
+                self_title
+            );
+            assert!(
+                !is_game_title(self_title),
+                "Self window title must never match is_game_title: {}",
+                self_title
+            );
+        }
     }
 }

@@ -1,6 +1,8 @@
 import { invoke } from '@tauri-apps/api/core';
 import { open, save } from '@tauri-apps/plugin-dialog';
-import { iconHtml, type UiIconName } from '../icons';
+import { activeBackendLabel, diagnosticStageLabel, roiSourceLabel } from '../diagnosticLabels';
+import { getResolvedLocale, t, type MessageKey } from '../i18n';
+import { githubMarkSvg, iconHtml, type UiIconName } from '../icons';
 import type {
   AccentPreset,
   AppConfig,
@@ -11,14 +13,15 @@ import type {
   HotkeyProbeResult,
   HudDeferredMode,
   HudHotkeyModifier,
+  LocalePreference,
   PackData,
   PackUpdateStatusPayload,
   ProgressSummary,
+  QuickPeekMode,
   ThemeMode,
   TrackingDiagnosticSnapshot,
   UpdateStatusPayload,
 } from '../types';
-import { activeBackendLabel, roiSourceLabel } from '../diagnosticLabels';
 
 export type SettingsTabId = 'overlay' | 'display' | 'tracking' | 'keys' | 'data';
 
@@ -38,8 +41,12 @@ export interface DataSetupModalCallbacks {
     hotkeyToggle: string,
     hotkeySync: string,
     hotkeyFindNearest: string,
+    hotkeyQuickPeek: string,
     alwaysOnTop: boolean,
   ) => Promise<void>;
+  onChangeQuickPeekMode: (mode: QuickPeekMode) => void;
+  onChangeLocale: (locale: LocalePreference) => void;
+  onOpenProjectGithub: () => void;
   onToggleAlwaysOnTop: (alwaysOnTop: boolean) => void;
   onChangeCollapseMode: (mode: CollapseMode) => void;
   onToggleRadarRotate: (rotate: boolean) => void;
@@ -87,23 +94,23 @@ export interface DataSetupModalRenderOpts {
   instant?: boolean;
 }
 
-type HotkeyRole = 'toggle' | 'sync' | 'findNearest';
+type HotkeyRole = 'toggle' | 'sync' | 'findNearest' | 'quickPeek';
 
-const ACCENT_PRESETS: Array<{ id: AccentPreset; label: string; swatch: string }> = [
-  { id: 'cobalt', label: '冷钴蓝', swatch: '#3b82f6' },
-  { id: 'silver-teal', label: '白银青', swatch: '#14b8a6' },
-  { id: 'amber', label: '琥珀金', swatch: '#c98a2c' },
-  { id: 'emerald', label: '翡翠绿', swatch: '#10a37f' },
-  { id: 'violet', label: '暮光紫', swatch: '#7c6df0' },
-  { id: 'rose', label: '绯樱红', swatch: '#d95872' },
+const ACCENT_PRESETS: Array<{ id: AccentPreset; labelKey: MessageKey; swatch: string }> = [
+  { id: 'cobalt', labelKey: 'settings.accentCobalt', swatch: '#3b82f6' },
+  { id: 'silver-teal', labelKey: 'settings.accentSilverTeal', swatch: '#14b8a6' },
+  { id: 'amber', labelKey: 'settings.accentAmber', swatch: '#c98a2c' },
+  { id: 'emerald', labelKey: 'settings.accentEmerald', swatch: '#10a37f' },
+  { id: 'violet', labelKey: 'settings.accentViolet', swatch: '#7c6df0' },
+  { id: 'rose', labelKey: 'settings.accentRose', swatch: '#d95872' },
 ];
 
-const SETTINGS_TABS: Array<{ id: SettingsTabId; label: string; icon: UiIconName; tone: string }> = [
-  { id: 'overlay', label: '小地图与 HUD', icon: 'map', tone: 'blue' },
-  { id: 'display', label: '显示与轨迹', icon: 'layers', tone: 'teal' },
-  { id: 'tracking', label: '定位与校准', icon: 'crosshair', tone: 'emerald' },
-  { id: 'keys', label: '快捷键与外观', icon: 'keyboard', tone: 'violet' },
-  { id: 'data', label: '数据与更新', icon: 'download', tone: 'amber' },
+const SETTINGS_TABS: Array<{ id: SettingsTabId; labelKey: MessageKey; icon: UiIconName; tone: string }> = [
+  { id: 'overlay', labelKey: 'settings.tabOverlay', icon: 'map', tone: 'blue' },
+  { id: 'display', labelKey: 'settings.tabDisplay', icon: 'layers', tone: 'teal' },
+  { id: 'tracking', labelKey: 'settings.tabTracking', icon: 'crosshair', tone: 'emerald' },
+  { id: 'keys', labelKey: 'settings.tabKeys', icon: 'keyboard', tone: 'violet' },
+  { id: 'data', labelKey: 'settings.tabData', icon: 'download', tone: 'amber' },
 ];
 
 export class DataSetupModal {
@@ -202,7 +209,7 @@ export class DataSetupModal {
       }
 
       if (ev.metaKey || ev.key === 'Meta' || ev.code === 'MetaLeft' || ev.code === 'MetaRight') {
-        this.recorderError = '暂不支持 Win 键组合，请改用 Ctrl / Alt / Shift 或 F1~F12';
+        this.recorderError = t('settings.hkErrWin');
         this.recorderConflictRole = this.recordingRole;
         this.recordingPreview = null;
         if (this.lastOpts) this.render(this.lastOpts);
@@ -218,7 +225,7 @@ export class DataSetupModal {
 
       const mainKey = extractCanonicalMainKey(ev);
       if (!mainKey) {
-        this.recorderError = '暂不支持该按键，请使用字母、数字、F1~F12 或常用功能键';
+        this.recorderError = t('settings.hkErrUnsupported');
         this.recorderConflictRole = this.recordingRole;
         if (this.lastOpts) this.render(this.lastOpts);
         return;
@@ -226,7 +233,7 @@ export class DataSetupModal {
 
       const isFnKey = /^F([1-9]|1[0-2])$/.test(mainKey);
       if (modPrefix.length === 0 && !isFnKey) {
-        this.recorderError = '普通按键需搭配 Ctrl / Alt / Shift 组合，或直接单按 F1~F12';
+        this.recorderError = t('settings.hkErrNeedMod');
         this.recorderConflictRole = this.recordingRole;
         this.recordingPreview = null;
         if (this.lastOpts) this.render(this.lastOpts);
@@ -240,7 +247,7 @@ export class DataSetupModal {
         candidateSpec === 'Alt+Space' ||
         candidateSpec === 'Shift+Alt+Tab'
       ) {
-        this.recorderError = '该组合键为 Windows 系统保留快捷键，请改用其他组合';
+        this.recorderError = t('settings.hkErrReserved');
         this.recorderConflictRole = this.recordingRole;
         this.recordingPreview = null;
         if (this.lastOpts) this.render(this.lastOpts);
@@ -268,7 +275,7 @@ export class DataSetupModal {
     if (!role) return;
     const btn = this.el.querySelector<HTMLElement>(`[data-hotkey-recorder="${role}"] .hk-rec-key`);
     if (btn) {
-      btn.textContent = this.recordingPreview ?? '按下组合键...';
+      btn.textContent = this.recordingPreview ?? t('settings.hkPressPrompt');
     }
   }
 
@@ -287,7 +294,7 @@ export class DataSetupModal {
     } catch (err) {
       this.recordingProbing = false;
       if (!this.wasOpen || this.recordingRole !== role) return;
-      this.recorderError = `快捷键校验失败：${String(err)}`;
+      this.recorderError = t('settings.hkErrProbe', { err: String(err) });
       this.recorderConflictRole = role;
       this.recordingPreview = null;
       this.render(this.lastOpts ?? opts);
@@ -301,7 +308,7 @@ export class DataSetupModal {
 
     if (!probe.ok || !probe.canonical) {
       this.recordingProbing = false;
-      this.recorderError = probe.error ?? '该快捷键不可用，请更换其他组合键';
+      this.recorderError = probe.error ?? t('settings.hkErrUnavailable');
       this.recorderConflictRole = role;
       this.recordingPreview = null;
       this.render(this.lastOpts ?? opts);
@@ -320,16 +327,17 @@ export class DataSetupModal {
     const nextToggle = role === 'toggle' ? canonical : opts.config.hotkeyToggle;
     const nextSync = role === 'sync' ? canonical : opts.config.hotkeySync;
     const nextFind = role === 'findNearest' ? canonical : opts.config.hotkeyFindNearest;
+    const nextPeek = role === 'quickPeek' ? canonical : (opts.config.hotkeyQuickPeek || 'Alt+Q');
 
     try {
-      await this.callbacks.onSaveHotkeys(nextToggle, nextSync, nextFind, opts.config.alwaysOnTop);
-      const roleName =
-        role === 'toggle'
-          ? '展开 / 收起地图'
-          : role === 'sync'
-            ? '对齐游戏大地图'
-            : '寻找最近收集品';
-      this.recorderSuccessMsg = `已生效：${roleName} → ${canonical}`;
+      await this.callbacks.onSaveHotkeys(
+        nextToggle,
+        nextSync,
+        nextFind,
+        nextPeek,
+        opts.config.alwaysOnTop,
+      );
+      this.recorderSuccessMsg = t('settings.hkSaved', { key: canonical });
       if (this.lastOpts && this.wasOpen) {
         this.render(this.lastOpts);
       }
@@ -351,8 +359,8 @@ export class DataSetupModal {
     this.recorderError = null;
     this.recorderConflictRole = null;
     try {
-      await this.callbacks.onSaveHotkeys('Alt+M', 'Alt+S', 'Alt+N', opts.config.alwaysOnTop);
-      this.recorderSuccessMsg = '已恢复默认快捷键（Alt+M / Alt+S / Alt+N）';
+      await this.callbacks.onSaveHotkeys('Alt+M', 'Alt+S', 'Alt+N', 'Alt+Q', opts.config.alwaysOnTop);
+      this.recorderSuccessMsg = t('settings.hkRestored');
       if (this.lastOpts && this.wasOpen) {
         this.render(this.lastOpts);
       }
@@ -383,8 +391,11 @@ export class DataSetupModal {
     const pctEl = this.el.querySelector<HTMLElement>('#appUpdDlPct');
     const fillEl = this.el.querySelector<HTMLElement>('#appUpdDlFill');
     if (!metaEl || !pctEl || !fillEl) return false;
-    const ver = status.latestVersion ? `v${status.latestVersion.replace(/^v/i, '')}` : '新版本';
-    metaEl.textContent = `正在后台下载 ${ver}...`;
+    const ver = status.latestVersion ? `v${status.latestVersion.replace(/^v/i, '')}` : '';
+    metaEl.textContent = t('settings.appVersionDownloading', {
+      ver: ver || 'v1.3.1',
+      pct: status.progressPct,
+    });
     pctEl.textContent = `${status.progressPct}%`;
     fillEl.style.width = `${status.progressPct}%`;
     return true;
@@ -396,7 +407,6 @@ export class DataSetupModal {
       visible,
       config,
       pack,
-      downloading,
       updateStatus,
       instant = false,
     } = opts;
@@ -457,57 +467,68 @@ export class DataSetupModal {
     this.el.hidden = false;
 
     const curVer = `v${updateStatus.currentVersion.replace(/^v/i, '')}`;
-    const navHtml = SETTINGS_TABS.map((t) => {
-      const active = this.activeTab === t.id;
+    const navHtml = SETTINGS_TABS.map((tab) => {
+      const active = this.activeTab === tab.id;
+      const lbl = t(tab.labelKey);
       return `
-        <button type="button" class="ios-nav-item ${active ? 'active' : ''}" data-settings-tab="${t.id}">
-          <span class="ios-nav-icon is-${t.tone}">${iconHtml(t.icon, 14)}</span>
-          <span class="ios-nav-label">${t.label}</span>
+        <button type="button" class="ios-nav-item ${active ? 'active' : ''}" data-settings-tab="${tab.id}">
+          <span class="ios-nav-icon is-${tab.tone}">${iconHtml(tab.icon, 14)}</span>
+          <span class="ios-nav-label">${escapeHtml(lbl)}</span>
         </button>
       `;
     }).join('');
 
+    const activeTabDef = SETTINGS_TABS.find((tab) => tab.id === this.activeTab);
+    const activeTabTitle = activeTabDef ? t(activeTabDef.labelKey) : t('settings.title');
     const paneHtml = this.renderActiveTabPane(opts);
 
     this.el.innerHTML = `
       <div class="modal-backdrop ${justOpened ? 'is-open' : ''}" id="modalBackdrop">
         <div class="modal-card ios-settings-modal">
-          <aside class="ios-settings-rail">
-            <div class="ios-rail-head">
-              <span class="ios-rail-title">${pack ? '设置' : '首次配置'}</span>
-              <span class="ios-rail-ver">${escapeHtml(curVer)}</span>
-            </div>
-            <nav class="ios-rail-nav">${navHtml}</nav>
-            ${
-              pack
-                ? `<div class="ios-rail-actions">
-                     <button type="button" class="ios-rail-guide-btn" id="btnSettingsRailGuide">
-                       ${iconHtml('helpCircle', 14)}
-                       <span>新功能引导</span>
-                     </button>
-                   </div>`
-                : ''
-            }
-            <div class="ios-rail-foot">修改后自动保存</div>
-          </aside>
-          <section class="ios-settings-main">
-            <div class="ios-pane-topbar">
-              <div class="ios-pane-title">${escapeHtml(SETTINGS_TABS.find((t) => t.id === this.activeTab)?.label ?? '设置')}</div>
+          <div class="ios-settings-body">
+            <aside class="ios-settings-rail">
+              <div class="ios-rail-head">
+                <span class="ios-rail-title">${escapeHtml(pack ? t('settings.title') : t('settings.firstSetup'))}</span>
+                <span class="ios-rail-ver">${escapeHtml(curVer)}</span>
+              </div>
+              <nav class="ios-rail-nav">${navHtml}</nav>
               ${
                 pack
-                  ? `<button type="button" class="tb-btn icon-only" id="btnCloseModal" title="关闭">${iconHtml('x', 16)}</button>`
+                  ? `<div class="ios-rail-actions">
+                       <button type="button" class="ios-rail-guide-btn" id="btnSettingsRailGuide">
+                         ${iconHtml('helpCircle', 14)}
+                         <span>${escapeHtml(t('toolbar.featureGuide'))}</span>
+                       </button>
+                     </div>`
                   : ''
               }
+            </aside>
+            <section class="ios-settings-main">
+              <div class="ios-pane-topbar">
+                <div class="ios-pane-title">${escapeHtml(activeTabTitle)}</div>
+                <button type="button" class="tb-btn icon-only" id="btnCloseModal" title="${escapeHtml(t('app.close'))}">${iconHtml('x', 16)}</button>
+              </div>
+              <div class="ios-settings-pane" id="iosSettingsPane">
+                ${paneHtml}
+              </div>
+            </section>
+          </div>
+          <footer class="ios-settings-footer">
+            <div class="ios-footer-left">${escapeHtml(t('settings.footerLeft'))}</div>
+            <div class="ios-footer-right">
+              <span class="ios-footer-author">${escapeHtml(t('settings.footerMadeBy'))} <strong>XinLinYu</strong></span>
+              <button type="button" class="ios-footer-gh-btn" id="btnOpenGithubRepo" title="${escapeHtml(t('settings.footerGithubTip'))}">
+                ${githubMarkSvg(13)}
+                <span>${escapeHtml(t('settings.footerGithub'))}</span>
+                ${iconHtml('externalLink', 11)}
+              </button>
             </div>
-            <div class="ios-settings-pane" id="iosSettingsPane">
-              ${paneHtml}
-            </div>
-          </section>
+          </footer>
         </div>
       </div>
     `;
 
-    this.bindEvents(opts, config, pack, downloading);
+    this.bindEvents(opts, config, pack);
 
     if (!justOpened && savedScrollTop > 0) {
       const paneEl = this.el.querySelector('.ios-settings-pane');
@@ -545,29 +566,29 @@ export class DataSetupModal {
 
       return `
         <div class="ios-group-block">
-          <div class="ios-group-title">收起窗口后</div>
+          <div class="ios-group-title">${escapeHtml(t('settings.collapseGroup'))}</div>
           <div class="ios-group-card">
             <div class="ios-row">
               <div class="ios-row-text">
-                <div class="ios-row-label">收起形态</div>
+                <div class="ios-row-label">${escapeHtml(t('settings.collapseModeLabel'))}</div>
               </div>
               <div class="ios-seg">
-                <button type="button" class="ios-seg-btn ${config.collapseMode === 'radar' ? 'active' : ''}" data-collapse-mode="radar">悬浮小地图</button>
-                <button type="button" class="ios-seg-btn ${config.collapseMode === 'pill' ? 'active' : ''}" data-collapse-mode="pill">小浮球</button>
+                <button type="button" class="ios-seg-btn ${config.collapseMode === 'radar' ? 'active' : ''}" data-collapse-mode="radar">${escapeHtml(t('settings.collapseModeRadar'))}</button>
+                <button type="button" class="ios-seg-btn ${config.collapseMode === 'pill' ? 'active' : ''}" data-collapse-mode="pill">${escapeHtml(t('settings.collapseModePill'))}</button>
               </div>
             </div>
             <div class="ios-row">
               <div class="ios-row-text">
-                <div class="ios-row-label">小地图朝向</div>
+                <div class="ios-row-label">${escapeHtml(t('settings.radarOrientation'))}</div>
               </div>
               <select class="ios-select" id="selRadarRotate">
-                <option value="false" ${!config.radarRotateWithHeading ? 'selected' : ''}>固定朝北</option>
-                <option value="true" ${config.radarRotateWithHeading ? 'selected' : ''}>随视角旋转（带指北针）</option>
+                <option value="false" ${!config.radarRotateWithHeading ? 'selected' : ''}>${escapeHtml(t('settings.radarNorthUp'))}</option>
+                <option value="true" ${config.radarRotateWithHeading ? 'selected' : ''}>${escapeHtml(t('settings.radarHeadingUp'))}</option>
               </select>
             </div>
             <div class="ios-row">
               <div class="ios-row-text">
-                <div class="ios-row-label">小地图透明度</div>
+                <div class="ios-row-label">${escapeHtml(t('settings.radarOpacity'))}</div>
               </div>
               <div class="ios-slider-wrap">
                 <input type="range" class="dp-range ios-range" id="rngRadarOpacity" min="45" max="100" value="${radarOpacityPct}" />
@@ -576,27 +597,25 @@ export class DataSetupModal {
             </div>
             <div class="ios-row">
               <div class="ios-row-text">
-                <div class="ios-row-label">小地图位置与大小</div>
+                <div class="ios-row-label">${escapeHtml(t('settings.radarGeom'))}</div>
               </div>
-              <button type="button" class="tb-btn" id="btnResetRadarGeom">恢复默认位置</button>
+              <button type="button" class="tb-btn" id="btnResetRadarGeom">${escapeHtml(t('settings.resetDefaultGeom'))}</button>
             </div>
           </div>
-          <div class="ios-group-foot">按 ${escapeHtml(config.hotkeyToggle)} 收起大地图时生效。悬浮小地图与靠近提醒 HUD 默认上下错位共存。</div>
         </div>
 
         <div class="ios-group-block">
-          <div class="ios-group-title">靠近提醒（HUD）与追踪收集</div>
+          <div class="ios-group-title">${escapeHtml(t('settings.hudGroup'))}</div>
           <div class="ios-group-card">
             <label class="ios-row">
               <div class="ios-row-text">
-                <div class="ios-row-label">靠近未收集时自动提醒</div>
+                <div class="ios-row-label">${escapeHtml(t('settings.hudEnable'))}</div>
               </div>
               <input type="checkbox" class="sp-switch" id="chkHudEnabled" ${config.hudEnabled ? 'checked' : ''} />
             </label>
             <div class="ios-row">
               <div class="ios-row-text">
-                <div class="ios-row-label">提醒距离</div>
-                <div class="ios-row-sub">向左贴近才提醒，向右提前更远提醒</div>
+                <div class="ios-row-label">${escapeHtml(t('settings.hudRadius'))}</div>
               </div>
               <div class="ios-slider-wrap">
                 <input type="range" class="dp-range ios-range" id="rngHudRadius" min="20" max="80" step="2" value="${hudPct}" />
@@ -605,41 +624,50 @@ export class DataSetupModal {
             </div>
             <div class="ios-row">
               <div class="ios-row-text">
-                <div class="ios-row-label">最多同时显示条数</div>
+                <div class="ios-row-label">${escapeHtml(t('settings.hudMaxItems'))}</div>
               </div>
               <select class="ios-select" id="selHudMaxItems">
                 ${[1, 2, 3, 4, 5]
                   .map(
                     (n) =>
-                      `<option value="${n}" ${config.hudMaxItems === n ? 'selected' : ''}>${n} 条</option>`,
+                      `<option value="${n}" ${config.hudMaxItems === n ? 'selected' : ''}>${escapeHtml(t('settings.hudItemsUnit', { n }))}</option>`,
                   )
                   .join('')}
               </select>
             </div>
             <label class="ios-row">
               <div class="ios-row-text">
-                <div class="ios-row-label">标完追踪目标后自动找下一个</div>
+                <div class="ios-row-label">${escapeHtml(t('settings.navAutoNext'))}</div>
               </div>
               <input type="checkbox" class="sp-switch" id="chkNavAutoNext" ${config.navAutoNext ? 'checked' : ''} />
             </label>
             <div class="ios-row">
               <div class="ios-row-text">
-                <div class="ios-row-label">「稍后再拿」点位在 HUD 中</div>
+                <div class="ios-row-label">${escapeHtml(t('settings.hudDeferredLabel'))}</div>
               </div>
               <select class="ios-select" id="selHudDeferredMode">
-                <option value="hide" ${config.hudDeferredMode === 'hide' ? 'selected' : ''}>不提醒（推荐）</option>
-                <option value="demote" ${config.hudDeferredMode === 'demote' ? 'selected' : ''}>排到最底部</option>
+                <option value="hide" ${config.hudDeferredMode === 'hide' ? 'selected' : ''}>${escapeHtml(t('settings.hudDeferredHide'))}</option>
+                <option value="demote" ${config.hudDeferredMode === 'demote' ? 'selected' : ''}>${escapeHtml(t('settings.hudDeferredDemote'))}</option>
+              </select>
+            </div>
+            <div class="ios-row">
+              <div class="ios-row-text">
+                <div class="ios-row-label">${escapeHtml(t('settings.quickPeekModeLabel'))}</div>
+              </div>
+              <select class="ios-select" id="selQuickPeekMode">
+                <option value="hold" ${(config.quickPeekMode ?? 'hold') === 'hold' ? 'selected' : ''}>${escapeHtml(t('settings.quickPeekHold'))}</option>
+                <option value="toggle" ${config.quickPeekMode === 'toggle' ? 'selected' : ''}>${escapeHtml(t('settings.quickPeekToggle'))}</option>
               </select>
             </div>
             <label class="ios-row">
               <div class="ios-row-text">
-                <div class="ios-row-label">快捷标点热键</div>
+                <div class="ios-row-label">${escapeHtml(t('settings.hudHotkeyEnable'))}</div>
               </div>
               <input type="checkbox" class="sp-switch" id="chkHudHotkeyEnabled" ${config.hudHotkeyEnabled ? 'checked' : ''} />
             </label>
             <div class="ios-row">
               <div class="ios-row-text">
-                <div class="ios-row-label">快捷标点修饰键</div>
+                <div class="ios-row-label">${escapeHtml(t('settings.hudHotkeyMod'))}</div>
               </div>
               <select class="ios-select" id="selHudHotkeyMod" ${config.hudHotkeyEnabled ? '' : 'disabled'}>
                 <option value="Alt" ${config.hudHotkeyModifier === 'Alt' ? 'selected' : ''}>Alt + 1~5 / X</option>
@@ -649,15 +677,15 @@ export class DataSetupModal {
             </div>
             <label class="ios-row">
               <div class="ios-row-text">
-                <div class="ios-row-label">双屏展开主窗时保持 HUD 显示</div>
+                <div class="ios-row-label">${escapeHtml(t('settings.hudDualScreen'))}</div>
               </div>
               <input type="checkbox" class="sp-switch" id="chkHudDualScreen" ${config.hudAlwaysShowDualScreen ? 'checked' : ''} />
             </label>
             <div class="ios-row">
               <div class="ios-row-text">
-                <div class="ios-row-label">HUD 位置与大小</div>
+                <div class="ios-row-label">${escapeHtml(t('settings.hudGeom'))}</div>
               </div>
-              <button type="button" class="tb-btn" id="btnResetHudGeom">恢复默认位置</button>
+              <button type="button" class="tb-btn" id="btnResetHudGeom">${escapeHtml(t('settings.resetDefaultGeom'))}</button>
             </div>
           </div>
           ${hudHkErrHtml}
@@ -670,30 +698,30 @@ export class DataSetupModal {
       const winOpacityPct = Math.round(config.windowOpacity * 100);
       return `
         <div class="ios-group-block">
-          <div class="ios-group-title">地图显示</div>
+          <div class="ios-group-title">${escapeHtml(t('settings.displayGroup'))}</div>
           <div class="ios-group-card">
             <label class="ios-row">
               <div class="ios-row-text">
-                <div class="ios-row-label">显示高度角标</div>
+                <div class="ios-row-label">${escapeHtml(t('settings.showElevBadges'))}</div>
               </div>
               <input type="checkbox" class="sp-switch" id="chkShowElevBadges" ${config.showElevationBadges ? 'checked' : ''} />
             </label>
             <div class="ios-row">
               <div class="ios-row-text">
-                <div class="ios-row-label">按高度筛选点位</div>
+                <div class="ios-row-label">${escapeHtml(t('settings.elevFilterLabel'))}</div>
               </div>
               <select class="ios-select" id="selElevationFilter">
-                <option value="all" ${elevationFilter === 'all' ? 'selected' : ''}>全部高度</option>
-                <option value="elevated" ${elevationFilter === 'elevated' ? 'selected' : ''}>${isUndergroundView ? '只看上层 / 悬吊' : '只看高处 / 空中'}</option>
-                <option value="indoor" ${elevationFilter === 'indoor' ? 'selected' : ''}>${isUndergroundView ? '只看独立密室' : '只看建筑室内'}</option>
-                <option value="ground" ${elevationFilter === 'ground' ? 'selected' : ''}>只看本层平地</option>
-                <option value="low" ${elevationFilter === 'low' ? 'selected' : ''}>${isUndergroundView ? '只看下层水渠' : '只看低处下沉'}</option>
-                <option value="unknown" ${elevationFilter === 'unknown' ? 'selected' : ''}>只看高度存疑</option>
+                <option value="all" ${elevationFilter === 'all' ? 'selected' : ''}>${escapeHtml(t('settings.elevAll'))}</option>
+                <option value="elevated" ${elevationFilter === 'elevated' ? 'selected' : ''}>${escapeHtml(isUndergroundView ? t('settings.elevHighSewer') : t('settings.elevHighSurface'))}</option>
+                <option value="indoor" ${elevationFilter === 'indoor' ? 'selected' : ''}>${escapeHtml(isUndergroundView ? t('settings.elevIndoorSewer') : t('settings.elevIndoorSurface'))}</option>
+                <option value="ground" ${elevationFilter === 'ground' ? 'selected' : ''}>${escapeHtml(t('settings.elevGround'))}</option>
+                <option value="low" ${elevationFilter === 'low' ? 'selected' : ''}>${escapeHtml(isUndergroundView ? t('settings.elevLowSewer') : t('settings.elevLowSurface'))}</option>
+                <option value="unknown" ${elevationFilter === 'unknown' ? 'selected' : ''}>${escapeHtml(t('settings.elevUnknown'))}</option>
               </select>
             </div>
             <div class="ios-row">
               <div class="ios-row-text">
-                <div class="ios-row-label">主窗口不透明度</div>
+                <div class="ios-row-label">${escapeHtml(t('settings.windowOpacity'))}</div>
               </div>
               <div class="ios-slider-wrap">
                 <input type="range" class="dp-range ios-range" id="rngWindowOpacity" min="35" max="100" value="${winOpacityPct}" />
@@ -704,44 +732,44 @@ export class DataSetupModal {
         </div>
 
         <div class="ios-group-block">
-          <div class="ios-group-title">走过轨迹</div>
+          <div class="ios-group-title">${escapeHtml(t('settings.trailGroup'))}</div>
           <div class="ios-group-card">
             <label class="ios-row">
               <div class="ios-row-text">
-                <div class="ios-row-label">显示人物走过的轨迹</div>
+                <div class="ios-row-label">${escapeHtml(t('settings.showTrail'))}</div>
               </div>
               <input type="checkbox" class="sp-switch" id="chkShowTrail" ${config.showPlayerTrail ? 'checked' : ''} />
             </label>
             <div class="ios-row">
               <div class="ios-row-text">
-                <div class="ios-row-label">轨迹保留时长</div>
+                <div class="ios-row-label">${escapeHtml(t('settings.trailDuration'))}</div>
               </div>
               <select class="ios-select" id="selTrailMinutes">
                 ${[5, 8, 10, 15]
                   .map(
                     (m) =>
-                      `<option value="${m}" ${config.trailWindowMinutes === m ? 'selected' : ''}>最近 ${m} 分钟</option>`,
+                      `<option value="${m}" ${config.trailWindowMinutes === m ? 'selected' : ''}>${escapeHtml(t('settings.trailMinutes', { m }))}</option>`,
                   )
                   .join('')}
               </select>
             </div>
             <div class="ios-row">
               <div class="ios-row-text">
-                <div class="ios-row-label">清除当前轨迹</div>
+                <div class="ios-row-label">${escapeHtml(t('settings.clearTrail'))}</div>
               </div>
-              <button type="button" class="tb-btn" id="btnClearTrail">立即清空</button>
+              <button type="button" class="tb-btn" id="btnClearTrail">${escapeHtml(t('settings.clearTrailBtn'))}</button>
             </div>
           </div>
         </div>
 
         <div class="ios-group-block">
-          <div class="ios-group-title">窗口行为</div>
+          <div class="ios-group-title">${escapeHtml(t('settings.windowBehavior'))}</div>
           <div class="ios-group-card">
             <div class="ios-row">
               <div class="ios-row-text">
-                <div class="ios-row-label">隐藏到系统托盘</div>
+                <div class="ios-row-label">${escapeHtml(t('settings.hideToTray'))}</div>
               </div>
-              <button type="button" class="tb-btn" id="btnHideToTray">藏至托盘</button>
+              <button type="button" class="tb-btn" id="btnHideToTray">${escapeHtml(t('settings.hideToTrayBtn'))}</button>
             </div>
           </div>
         </div>
@@ -749,7 +777,7 @@ export class DataSetupModal {
     }
 
     if (this.activeTab === 'tracking') {
-      const diagStageLabel = diagnostic?.stageLabel ?? '等待检测';
+      const diagStageLabel = diagnosticStageLabel(diagnostic?.stage, diagnostic?.stageLabel);
       const diagTone =
         diagnostic?.stage === 'tracking'
           ? 'ok'
@@ -763,7 +791,7 @@ export class DataSetupModal {
               : 'warn';
       const diagBackendText = diagnostic
         ? activeBackendLabel(diagnostic.activeBackend)
-        : 'GDI（标准）';
+        : activeBackendLabel('gdi');
       const diagHdrTag = diagnostic?.hdrEnabled
         ? `HDR (${diagnostic.sdrWhiteNits} nits)`
         : 'SDR';
@@ -771,54 +799,56 @@ export class DataSetupModal {
         diagnostic && diagnostic.clientWidth > 0
           ? `${diagnostic.aspectBucket} · ${diagnostic.clientWidth}×${diagnostic.clientHeight} · ${roiSourceLabel(diagnostic.roiSource)}`
           : Object.keys(config.minimapRoiProfiles ?? {}).length > 0
-            ? `已保存 ${Object.keys(config.minimapRoiProfiles).length} 组异形屏校准`
-            : '默认 16:9 适配';
+            ? t('settings.diagSavedProfiles', {
+                count: Object.keys(config.minimapRoiProfiles).length,
+              })
+            : t('settings.diagDefault169');
 
       return `
         <div class="ios-group-block">
-          <div class="ios-group-title">实时定位</div>
+          <div class="ios-group-title">${escapeHtml(t('settings.trackingGroup'))}</div>
           <div class="ios-group-card">
             <label class="ios-row">
               <div class="ios-row-text">
-                <div class="ios-row-label">后台自动定位人物</div>
+                <div class="ios-row-label">${escapeHtml(t('settings.liveTrack'))}</div>
               </div>
               <input type="checkbox" class="sp-switch" id="chkLiveTrack" ${config.liveTrackPlayer ? 'checked' : ''} />
             </label>
             <label class="ios-row">
               <div class="ios-row-text">
-                <div class="ios-row-label">呼出时自动对齐游戏大地图</div>
+                <div class="ios-row-label">${escapeHtml(t('settings.autoSync'))}</div>
               </div>
               <input type="checkbox" class="sp-switch" id="chkAutoSyncM" ${config.autoSyncViewport ? 'checked' : ''} />
             </label>
             <div class="ios-row">
               <div class="ios-row-text">
-                <div class="ios-row-label">画面捕获方式</div>
+                <div class="ios-row-label">${escapeHtml(t('settings.captureBackend'))}</div>
               </div>
               <select class="ios-select" id="selCaptureBackend">
-                <option value="auto" ${config.captureBackend === 'auto' ? 'selected' : ''}>自动（兼容 HDR）</option>
-                <option value="gdi" ${config.captureBackend === 'gdi' ? 'selected' : ''}>仅 GDI（低开销）</option>
-                <option value="wgc" ${config.captureBackend === 'wgc' ? 'selected' : ''} ${diagnostic !== null && !diagnostic.wgcSupported ? 'disabled' : ''}>强制 WGC（Win11 HDR）</option>
+                <option value="auto" ${config.captureBackend === 'auto' ? 'selected' : ''}>${escapeHtml(t('settings.captureAuto'))}</option>
+                <option value="gdi" ${config.captureBackend === 'gdi' ? 'selected' : ''}>${escapeHtml(t('settings.captureGdi'))}</option>
+                <option value="wgc" ${config.captureBackend === 'wgc' ? 'selected' : ''} ${diagnostic !== null && !diagnostic.wgcSupported ? 'disabled' : ''}>${escapeHtml(t('settings.captureWgc'))}</option>
               </select>
             </div>
           </div>
         </div>
 
         <div class="ios-group-block">
-          <div class="ios-group-title">诊断与小地图校准</div>
+          <div class="ios-group-title">${escapeHtml(t('settings.diagGroup'))}</div>
           <div class="ios-group-card">
             <div class="ios-row">
               <div class="ios-row-text">
-                <div class="ios-row-label">当前状态</div>
+                <div class="ios-row-label">${escapeHtml(t('settings.diagStatus'))}</div>
                 <div class="ios-row-sub">${escapeHtml(diagResTag)} · ${escapeHtml(diagBackendText)} · ${escapeHtml(diagHdrTag)}</div>
               </div>
               <span class="diag-summary-badge is-${diagTone}" title="${escapeHtml(`${diagStageLabel} · ${diagBackendText} · ${diagHdrTag}`)}"><span class="diag-status-dot"></span><span>${escapeHtml(diagStageLabel)}</span></span>
             </div>
             <div class="ios-row">
               <div class="ios-row-text">
-                <div class="ios-row-label">异形屏与 HDR 诊断校准</div>
-                <div class="ios-row-sub">21:9 / 16:10 宽屏或定位异常时实时预览微调</div>
+                <div class="ios-row-label">${escapeHtml(t('settings.diagOpenLabel'))}</div>
+                <div class="ios-row-sub">${escapeHtml(t('settings.diagOpenSub'))}</div>
               </div>
-              <button type="button" class="tb-btn primary" id="btnOpenDiagnosticModal">打开校准界面</button>
+              <button type="button" class="tb-btn primary" id="btnOpenDiagnosticModal">${escapeHtml(t('settings.diagOpenBtn'))}</button>
             </div>
           </div>
         </div>
@@ -826,10 +856,12 @@ export class DataSetupModal {
     }
 
     if (this.activeTab === 'keys') {
+      const curQuickPeekHk = config.hotkeyQuickPeek || 'Alt+Q';
       const isDefaultHotkeys =
         config.hotkeyToggle === 'Alt+M' &&
         config.hotkeySync === 'Alt+S' &&
-        config.hotkeyFindNearest === 'Alt+N';
+        config.hotkeyFindNearest === 'Alt+N' &&
+        curQuickPeekHk === 'Alt+Q';
       const hkWarnHtml = hotkeyWarning
         ? `<div class="modal-alert warn">${escapeHtml(hotkeyWarning)}</div>`
         : '';
@@ -844,15 +876,24 @@ export class DataSetupModal {
       const renderRecRow = (role: HotkeyRole, label: string, curVal: string) => {
         const isRec = this.recordingRole === role;
         const isErr = this.recorderConflictRole === role;
-        const displayVal = isRec ? (this.recordingPreview ?? '按下组合键...') : curVal;
+        const displayVal = isRec ? (this.recordingPreview ?? t('settings.hkPressPrompt')) : curVal;
+        const recHint = isRec
+          ? getResolvedLocale() === 'en-US'
+            ? 'Esc'
+            : 'Esc 取消'
+          : getResolvedLocale() === 'en-US'
+            ? 'Record'
+            : getResolvedLocale() === 'zh-TW'
+              ? '錄製'
+              : '录制';
         return `
           <div class="ios-row">
             <div class="ios-row-text">
-              <div class="ios-row-label">${label}</div>
+              <div class="ios-row-label">${escapeHtml(label)}</div>
             </div>
-            <button type="button" class="ios-hk-btn ${isRec ? 'is-recording' : ''} ${isErr ? 'is-error' : ''}" data-hotkey-recorder="${role}" title="点击后直接按下目标组合键">
+            <button type="button" class="ios-hk-btn ${isRec ? 'is-recording' : ''} ${isErr ? 'is-error' : ''}" data-hotkey-recorder="${role}">
               <span class="hk-rec-key">${escapeHtml(displayVal)}</span>
-              <span class="hk-rec-hint">${isRec ? 'Esc 取消' : '录制'}</span>
+              <span class="hk-rec-hint">${escapeHtml(recHint)}</span>
             </button>
           </div>
         `;
@@ -861,24 +902,26 @@ export class DataSetupModal {
       const accentDotsHtml = ACCENT_PRESETS.map((p) => {
         const active = config.accentPreset === p.id;
         return `
-          <button type="button" class="ios-accent-dot ${active ? 'active' : ''}" data-accent-preset="${p.id}" title="${p.label}" style="--dot-color:${p.swatch};"></button>
+          <button type="button" class="ios-accent-dot ${active ? 'active' : ''}" data-accent-preset="${p.id}" title="${escapeHtml(t(p.labelKey))}" style="--dot-color:${p.swatch};"></button>
         `;
       }).join('');
+
+      const curLocale = config.locale ?? 'auto';
 
       return `
         <div class="ios-group-block">
           <div class="ios-group-title-row">
-            <span class="ios-group-title">全局快捷键</span>
-            <button type="button" class="hk-reset-link" id="btnResetHotkeys" ${isDefaultHotkeys ? 'disabled' : ''}>恢复默认</button>
+            <span class="ios-group-title">${escapeHtml(t('settings.hotkeysGroup'))}</span>
+            <button type="button" class="hk-reset-link" id="btnResetHotkeys" ${isDefaultHotkeys ? 'disabled' : ''}>${escapeHtml(t('settings.hkResetBtn'))}</button>
           </div>
           <div class="ios-group-card">
-            ${renderRecRow('toggle', '展开 / 收起地图', config.hotkeyToggle)}
-            ${renderRecRow('sync', '对齐游戏大地图', config.hotkeySync)}
-            ${renderRecRow('findNearest', '寻找最近收集品', config.hotkeyFindNearest)}
+            ${renderRecRow('toggle', t('settings.hkToggleLabel'), config.hotkeyToggle)}
+            ${renderRecRow('sync', t('settings.hkSyncLabel'), config.hotkeySync)}
+            ${renderRecRow('findNearest', t('settings.hkFindNearestLabel'), config.hotkeyFindNearest)}
+            ${renderRecRow('quickPeek', t('settings.hkQuickPeekLabel'), curQuickPeekHk)}
             <label class="ios-row">
               <div class="ios-row-text">
-                <div class="ios-row-label">置顶于游戏画面上方</div>
-                <div class="ios-row-sub">游戏画面需设为无边框或窗口化</div>
+                <div class="ios-row-label">${escapeHtml(t('settings.hkAlwaysOnTop'))}</div>
               </div>
               <input type="checkbox" class="sp-switch" id="chkAlwaysOnTop" ${config.alwaysOnTop ? 'checked' : ''} />
             </label>
@@ -889,20 +932,31 @@ export class DataSetupModal {
         </div>
 
         <div class="ios-group-block">
-          <div class="ios-group-title">外观与配色</div>
+          <div class="ios-group-title">${escapeHtml(t('settings.appearanceGroup'))}</div>
           <div class="ios-group-card">
             <div class="ios-row">
               <div class="ios-row-text">
-                <div class="ios-row-label">主题模式</div>
+                <div class="ios-row-label">${escapeHtml(t('settings.languageLabel'))}</div>
+              </div>
+              <select class="ios-select" id="selAppLocale">
+                <option value="auto" ${curLocale === 'auto' ? 'selected' : ''}>${escapeHtml(t('settings.languageAuto'))}</option>
+                <option value="zh-CN" ${curLocale === 'zh-CN' ? 'selected' : ''}>简体中文</option>
+                <option value="zh-TW" ${curLocale === 'zh-TW' ? 'selected' : ''}>繁體中文</option>
+                <option value="en-US" ${curLocale === 'en-US' ? 'selected' : ''}>English</option>
+              </select>
+            </div>
+            <div class="ios-row">
+              <div class="ios-row-text">
+                <div class="ios-row-label">${escapeHtml(t('settings.themeLabel'))}</div>
               </div>
               <div class="ios-seg">
-                <button type="button" class="ios-seg-btn ${config.themeMode === 'dark' ? 'active' : ''}" data-theme-mode="dark">暗色</button>
-                <button type="button" class="ios-seg-btn ${config.themeMode === 'light' ? 'active' : ''}" data-theme-mode="light">亮色</button>
+                <button type="button" class="ios-seg-btn ${config.themeMode === 'dark' ? 'active' : ''}" data-theme-mode="dark">${escapeHtml(t('settings.themeDark'))}</button>
+                <button type="button" class="ios-seg-btn ${config.themeMode === 'light' ? 'active' : ''}" data-theme-mode="light">${escapeHtml(t('settings.themeLight'))}</button>
               </div>
             </div>
             <div class="ios-row">
               <div class="ios-row-text">
-                <div class="ios-row-label">界面强调色</div>
+                <div class="ios-row-label">${escapeHtml(t('settings.accentLabel'))}</div>
               </div>
               <div class="ios-accent-row">${accentDotsHtml}</div>
             </div>
@@ -911,7 +965,7 @@ export class DataSetupModal {
       `;
     }
 
-    // Tab: 'data' (地图数据、程序更新、进度存档与备份)
+    // Tab: 'data'
     const packBusy =
       downloading ||
       packUpdateStatus.state === 'checking' ||
@@ -927,7 +981,7 @@ export class DataSetupModal {
         ? `
         <div class="dl-progress-wrap ios-inline-prog">
           <div class="dl-progress-meta">
-            <span id="packDlStageText">${escapeHtml(downloadProgress?.stage ?? packUpdateStatus.stage ?? '正在同步...')} · ${escapeHtml(downloadProgress?.file ?? packUpdateStatus.file ?? '')}</span>
+            <span id="packDlStageText">${escapeHtml(downloadProgress?.stage ?? packUpdateStatus.stage ?? t('settings.syncingBtn'))} · ${escapeHtml(downloadProgress?.file ?? packUpdateStatus.file ?? '')}</span>
             <span id="packDlPctText">${pct}%</span>
           </div>
           <div class="progress-track"><div class="progress-fill" id="packDlProgressFill" style="width:${pct}%"></div></div>
@@ -935,33 +989,41 @@ export class DataSetupModal {
       `
         : '';
 
+    const hasValidPack = Boolean(pack && pack.totalMarkers > 0);
     const packShortRef = packUpdateStatus.currentRef ? packUpdateStatus.currentRef.slice(0, 7) : null;
-    let packSub = pack
-      ? `已载入 ${pack.totalMarkers} 处点位${packShortRef ? `（${packShortRef}）` : ''}`
-      : '首次使用请先下载离线地图数据（约 7 MB）';
-    if (packUpdateStatus.state === 'checking') packSub = '正在检测地图数据更新...';
-    else if (packUpdateStatus.state === 'upToDate') packSub = `已是最新地图数据（${pack?.totalMarkers ?? 0} 处）`;
-    else if (packUpdateStatus.state === 'updated') packSub = '已自动更新至最新地图数据';
-    else if (packUpdateStatus.state === 'error') packSub = packUpdateStatus.error ?? '检查更新失败';
+    let packSub = hasValidPack
+      ? `${t('settings.mapDataReady', { count: pack!.totalMarkers })}${packShortRef ? ` (${packShortRef})` : ''}`
+      : t('settings.mapDataMissing');
+    if (packUpdateStatus.state === 'checking') packSub = t('settings.packChecking');
+    else if (downloading || packUpdateStatus.state === 'downloading')
+      packSub = downloadProgress?.stage ?? packUpdateStatus.stage ?? t('settings.syncingBtn');
+    else if (packUpdateStatus.state === 'upToDate' && hasValidPack)
+      packSub = t('settings.packUpToDate', { count: pack!.totalMarkers });
+    else if (packUpdateStatus.state === 'updated' && hasValidPack)
+      packSub = t('settings.packUpdated', { count: pack!.totalMarkers });
+    else if (packUpdateStatus.state === 'error')
+      packSub = t('settings.packError', { err: packUpdateStatus.error ?? '' });
 
     const curVer = `v${updateStatus.currentVersion.replace(/^v/i, '')}`;
     const latestVer = updateStatus.latestVersion
       ? `v${updateStatus.latestVersion.replace(/^v/i, '')}`
       : '';
     const updBusy = updateStatus.state === 'checking' || updateStatus.state === 'downloading';
-    let updSub = `当前版本 ${curVer}`;
-    if (updateStatus.state === 'checking') updSub = `当前版本 ${curVer} · 检测中...`;
-    else if (updateStatus.state === 'upToDate') updSub = `当前版本 ${curVer} · 已是最新`;
-    else if (updateStatus.state === 'downloading') updSub = `正在下载 ${latestVer}...`;
-    else if (updateStatus.state === 'ready') updSub = `${latestVer} 已就绪，重启或下次打开自动升级`;
-    else if (updateStatus.state === 'error') updSub = updateStatus.error ?? '检查更新失败';
+    let updSub = t('settings.appVersionIdle', { ver: curVer });
+    if (updateStatus.state === 'checking') updSub = t('settings.appVersionChecking', { ver: curVer });
+    else if (updateStatus.state === 'upToDate') updSub = t('settings.appVersionUpToDate', { ver: curVer });
+    else if (updateStatus.state === 'downloading')
+      updSub = t('settings.appVersionDownloading', { ver: latestVer, pct: updateStatus.progressPct });
+    else if (updateStatus.state === 'ready') updSub = t('settings.appVersionReady', { ver: latestVer });
+    else if (updateStatus.state === 'error')
+      updSub = t('settings.appVersionError', { ver: curVer, err: updateStatus.error ?? '' });
 
     const updDlBarHtml =
       updateStatus.state === 'downloading'
         ? `
         <div class="dl-progress-wrap ios-inline-prog">
           <div class="dl-progress-meta">
-            <span id="appUpdDlText">正在后台下载 ${escapeHtml(latestVer)}...</span>
+            <span id="appUpdDlText">${escapeHtml(t('settings.appVersionDownloading', { ver: latestVer, pct: updateStatus.progressPct }))}</span>
             <span id="appUpdDlPct">${updateStatus.progressPct}%</span>
           </div>
           <div class="progress-track"><div class="progress-fill" id="appUpdDlFill" style="width:${updateStatus.progressPct}%"></div></div>
@@ -975,11 +1037,12 @@ export class DataSetupModal {
       ? `<div class="modal-alert danger">${escapeHtml(effectivePackError)}</div>`
       : '';
 
+    const dateLocale = getResolvedLocale();
     const historyRowsHtml =
       progress.history.length > 0
         ? progress.history
             .map((h) => {
-              const dt = new Date(h.timestampMs).toLocaleString('zh-CN', {
+              const dt = new Date(h.timestampMs).toLocaleString(dateLocale, {
                 month: '2-digit',
                 day: '2-digit',
                 hour: '2-digit',
@@ -988,42 +1051,42 @@ export class DataSetupModal {
               return `
                 <div class="ios-row">
                   <div class="ios-row-text">
-                    <div class="ios-row-label">${escapeHtml(reasonLabel(h.reason))} · 已收集 ${h.count} 项</div>
+                    <div class="ios-row-label">${escapeHtml(t('settings.backupCollected', { reason: reasonLabel(h.reason), count: h.count }))}</div>
                     <div class="ios-row-sub">${dt}</div>
                   </div>
-                  <button type="button" class="tb-btn" data-restore-idx="${h.index}">恢复</button>
+                  <button type="button" class="tb-btn" data-restore-idx="${h.index}">${escapeHtml(t('settings.backupRestore'))}</button>
                 </div>
               `;
             })
             .join('')
-        : `<div class="ios-row"><div class="ios-row-sub">导入、重置或批量操作前会自动保留最近 5 份备份。</div></div>`;
+        : `<div class="ios-row"><div class="ios-row-sub">${escapeHtml(t('settings.backupEmpty'))}</div></div>`;
 
     return `
       <div class="ios-group-block">
-        <div class="ios-group-title">地图数据与软件更新</div>
+        <div class="ios-group-title">${escapeHtml(t('settings.dataGroup'))}</div>
         <div class="ios-group-card">
           <div class="ios-row">
             <div class="ios-row-text">
-              <div class="ios-row-label">地图数据</div>
+              <div class="ios-row-label">${escapeHtml(t('settings.mapDataLabel'))}</div>
               <div class="ios-row-sub">${escapeHtml(packSub)}</div>
             </div>
             <div class="ios-btn-pair">
               <button type="button" class="tb-btn primary" id="btnDownloadOnline" ${packBusy ? 'disabled' : ''}>
-                ${packBusy ? '同步中...' : pack ? '检查更新' : '下载数据'}
+                ${escapeHtml(packBusy ? t('settings.syncingBtn') : hasValidPack ? t('settings.checkUpdateBtn') : t('settings.downloadDataBtn'))}
               </button>
-              <button type="button" class="tb-btn" id="btnPickLocalDir" ${packBusy ? 'disabled' : ''}>本地目录</button>
+              <button type="button" class="tb-btn" id="btnPickLocalDir" ${packBusy ? 'disabled' : ''}>${escapeHtml(t('settings.localDirBtn'))}</button>
             </div>
           </div>
           ${dlProgressHtml}
           <div class="ios-row">
             <div class="ios-row-text">
-              <div class="ios-row-label">程序版本</div>
+              <div class="ios-row-label">${escapeHtml(t('settings.appVersionLabel'))}</div>
               <div class="ios-row-sub ${updateStatus.state === 'error' ? 'is-error-text' : ''}">${escapeHtml(updSub)}</div>
             </div>
             ${
               updateStatus.state === 'ready'
-                ? `<button type="button" class="tb-btn primary" id="btnInstallAppUpdate">立即重启更新</button>`
-                : `<button type="button" class="tb-btn" id="btnCheckAppUpdate" ${updBusy ? 'disabled' : ''}>${updBusy ? '处理中...' : '检查更新'}</button>`
+                ? `<button type="button" class="tb-btn primary" id="btnInstallAppUpdate">${escapeHtml(t('toolbar.updateInstallNow'))}</button>`
+                : `<button type="button" class="tb-btn" id="btnCheckAppUpdate" ${updBusy ? 'disabled' : ''}>${escapeHtml(updBusy ? t('settings.appVersionBusy') : t('settings.checkUpdateBtn'))}</button>`
             }
           </div>
           ${updDlBarHtml}
@@ -1032,46 +1095,46 @@ export class DataSetupModal {
       </div>
 
       <div class="ios-group-block">
-        <div class="ios-group-title">进度存档（兼容 Gucia Library）</div>
+        <div class="ios-group-title">${escapeHtml(t('settings.progressGroup'))}</div>
         <div class="ios-group-card">
           <div class="ios-row">
             <div class="ios-row-text">
-              <div class="ios-row-label">导出 / 导入进度</div>
-              <div class="ios-row-sub">包含已收集、个人备忘、高度校准与「稍后再拿」</div>
+              <div class="ios-row-label">${escapeHtml(t('settings.exportImportLabel'))}</div>
+              <div class="ios-row-sub">${escapeHtml(t('settings.exportImportSub'))}</div>
             </div>
             <div class="ios-btn-pair">
-              <button type="button" class="tb-btn" id="btnExportJson">导出</button>
-              <button type="button" class="tb-btn" id="btnImportJson">导入</button>
+              <button type="button" class="tb-btn" id="btnExportJson">${escapeHtml(t('settings.exportBtn'))}</button>
+              <button type="button" class="tb-btn" id="btnImportJson">${escapeHtml(t('settings.importBtn'))}</button>
             </div>
           </div>
           <div class="ios-row">
             <div class="ios-row-text">
-              <div class="ios-row-label">清空收集进度</div>
-              <div class="ios-row-sub">重置前自动留存历史备份</div>
+              <div class="ios-row-label">${escapeHtml(t('settings.resetProgressLabel'))}</div>
+              <div class="ios-row-sub">${escapeHtml(t('settings.resetProgressSub'))}</div>
             </div>
             <button type="button" class="tb-btn danger-outline" id="btnResetProgress">
-              ${this.confirmReset ? '再点确认清空' : '重置进度'}
+              ${escapeHtml(this.confirmReset ? t('settings.resetProgressConfirm') : t('settings.resetProgressBtn'))}
             </button>
           </div>
         </div>
       </div>
 
       <div class="ios-group-block">
-        <div class="ios-group-title">自动备份</div>
+        <div class="ios-group-title">${escapeHtml(t('settings.backupGroup'))}</div>
         <div class="ios-group-card">${historyRowsHtml}</div>
       </div>
 
       ${
         pack
           ? `<div class="ios-group-block">
-               <div class="ios-group-title">帮助</div>
+               <div class="ios-group-title">${escapeHtml(t('settings.helpGroup'))}</div>
                <div class="ios-group-card">
                  <div class="ios-row">
                    <div class="ios-row-text">
-                     <div class="ios-row-label">新功能引导</div>
-                     <div class="ios-row-sub">重新查看右键收集、高度标记、悬浮小地图与 HUD 等核心功能</div>
+                     <div class="ios-row-label">${escapeHtml(t('toolbar.featureGuide'))}</div>
+                     <div class="ios-row-sub">${escapeHtml(t('settings.helpGuideSub'))}</div>
                    </div>
-                   <button type="button" class="tb-btn" id="btnSettingsDataGuide">查看引导</button>
+                   <button type="button" class="tb-btn" id="btnSettingsDataGuide">${escapeHtml(t('settings.helpGuideBtn'))}</button>
                  </div>
                </div>
              </div>`
@@ -1079,7 +1142,7 @@ export class DataSetupModal {
       }
 
       <div class="attribution-box">
-        纯画面识别运行，0 注入 · 0 读内存。地图数据与攻略截图源自社区项目 <b>Gucia Library (Hyperlayer)</b>，本工具永久免费。
+        ${t('settings.attribution')}
       </div>
     `;
   }
@@ -1088,7 +1151,6 @@ export class DataSetupModal {
     opts: DataSetupModalRenderOpts,
     config: AppConfig,
     pack: PackData | null,
-    downloading: boolean,
   ): void {
     this.el.querySelectorAll<HTMLButtonElement>('[data-settings-tab]').forEach((btn) => {
       btn.addEventListener('click', () => {
@@ -1117,7 +1179,7 @@ export class DataSetupModal {
     this.el.querySelector('#btnSettingsDataGuide')?.addEventListener('click', openGuideFromSettings);
 
     this.el.querySelector('#modalBackdrop')?.addEventListener('click', (e) => {
-      if (e.target === e.currentTarget && pack && !downloading) {
+      if (e.target === e.currentTarget) {
         this.confirmReset = false;
         this.cancelRecording(true);
         this.callbacks.onClose();
@@ -1176,6 +1238,20 @@ export class DataSetupModal {
 
     this.el.querySelector('#chkHudHotkeyEnabled')?.addEventListener('change', (e) => {
       this.callbacks.onToggleHudHotkeyEnabled(Boolean((e.currentTarget as HTMLInputElement).checked));
+    });
+
+    this.el.querySelector('#btnOpenGithubRepo')?.addEventListener('click', () => {
+      this.callbacks.onOpenProjectGithub();
+    });
+
+    this.el.querySelector('#selQuickPeekMode')?.addEventListener('change', (e) => {
+      const mode = (e.currentTarget as HTMLSelectElement).value as QuickPeekMode;
+      this.callbacks.onChangeQuickPeekMode(mode);
+    });
+
+    this.el.querySelector('#selAppLocale')?.addEventListener('change', (e) => {
+      const loc = (e.currentTarget as HTMLSelectElement).value as LocalePreference;
+      this.callbacks.onChangeLocale(loc);
     });
 
     this.el.querySelector('#selHudHotkeyMod')?.addEventListener('change', (e) => {
@@ -1277,7 +1353,7 @@ export class DataSetupModal {
 
     // Tab: data
     this.el.querySelector('#btnDownloadOnline')?.addEventListener('click', () => {
-      if (pack) void this.callbacks.onCheckPackUpdate();
+      if (pack && pack.totalMarkers > 0) void this.callbacks.onCheckPackUpdate();
       else void this.callbacks.onDownloadOnlinePack();
     });
 
@@ -1285,7 +1361,7 @@ export class DataSetupModal {
       const selected = await open({
         directory: true,
         multiple: false,
-        title: '选择本地 Gucia Library 玩家包根目录',
+        title: t('settings.dialogSelectPackDir'),
       });
       if (typeof selected === 'string' && selected.length > 0) {
         await this.callbacks.onSelectLocalPackDir(selected);
@@ -1302,9 +1378,9 @@ export class DataSetupModal {
 
     this.el.querySelector('#btnExportJson')?.addEventListener('click', async () => {
       const target = await save({
-        title: '导出《白银之城》收集进度 JSON',
+        title: t('settings.dialogExportTitle'),
         defaultPath: `silver_palace_progress_${new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')}.json`,
-        filters: [{ name: 'JSON 进度文件', extensions: ['json'] }],
+        filters: [{ name: 'JSON', extensions: ['json'] }],
       });
       if (target) {
         await this.callbacks.onExportProgressToFile(target);
@@ -1314,8 +1390,8 @@ export class DataSetupModal {
     this.el.querySelector('#btnImportJson')?.addEventListener('click', async () => {
       const selected = await open({
         multiple: false,
-        title: '选择收集进度 JSON 文件',
-        filters: [{ name: 'JSON 进度文件', extensions: ['json'] }],
+        title: t('settings.dialogImportTitle'),
+        filters: [{ name: 'JSON', extensions: ['json'] }],
       });
       if (typeof selected === 'string' && selected.length > 0) {
         await this.callbacks.onImportProgressFromFile(selected);
@@ -1406,10 +1482,8 @@ export class DataSetupModal {
 }
 
 function formatHudRadiusLabel(pct: number): string {
-  if (pct <= 28) return `${pct}% · 近`;
-  if (pct <= 44) return `${pct}% · 适中`;
-  if (pct <= 62) return `${pct}% · 远`;
-  return `${pct}% · 超远`;
+  const meters = Math.round((pct / 100) * 90);
+  return t('settings.hudRadiusVal', { pct, meters });
 }
 
 function buildModifierParts(e: KeyboardEvent): string[] {
@@ -1473,17 +1547,17 @@ function extractCanonicalMainKey(e: KeyboardEvent): string | null {
 function reasonLabel(reason: string): string {
   switch (reason) {
     case 'import':
-      return '导入前备份';
+      return t('settings.reasonImport');
     case 'reset':
-      return '重置前备份';
+      return t('settings.reasonReset');
     case 'restore':
-      return '恢复前备份';
+      return t('settings.reasonRestore');
     case 'batch_region':
-      return '城区标完前备份';
+      return t('settings.reasonDistrict');
     case 'batch_box':
-      return '框选标完前备份';
+      return t('settings.reasonBox');
     default:
-      return '历史备份';
+      return t('settings.reasonOther');
   }
 }
 

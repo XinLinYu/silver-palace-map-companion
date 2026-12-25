@@ -271,7 +271,6 @@ pub struct PackRuntimeIndex {
     pub built: bool,
     pub generation: u64,
     pub marker_by_id: HashMap<String, usize>,
-    pub floor_height_map: HashMap<(String, String), f64>,
     pub surface_indices: Vec<usize>,
     pub indoor_indices: HashMap<(String, String), Vec<usize>>,
 }
@@ -307,18 +306,11 @@ impl PackData {
                 surface_indices.push(idx);
             }
         }
-        let mut floor_height_map = HashMap::new();
-        for sc in &self.indoor.scenes {
-            for fl in &sc.floors {
-                floor_height_map.insert((sc.id.clone(), fl.id.clone()), fl.h as f64);
-            }
-        }
         let generation = PACK_RUNTIME_GEN.fetch_add(1, Ordering::Relaxed);
         self.runtime_index = PackRuntimeIndex {
             built: true,
             generation,
             marker_by_id,
-            floor_height_map,
             surface_indices,
             indoor_indices,
         };
@@ -750,6 +742,9 @@ pub fn parse_pack_from_dir(pack_dir: &Path) -> Result<PackData, String> {
         .collect();
 
     let total_markers = markers.len();
+    if total_markers == 0 {
+        return Err("地图数据包中未解析到任何有效点位，请检查数据文件是否完整".to_string());
+    }
     let mut pack = PackData {
         pack_dir: pack_dir.to_string_lossy().to_string(),
         map_width: MAP_WIDTH,
@@ -1649,6 +1644,27 @@ const DEFAULT_REGIONS = [{"id":"r1","name":"临河区","points":[[0,0],[0,4000],
         let sha = "abcdef0123456789abcdef0123456789abcdef01";
         write_file_atomic(&dir.join(PACK_REF_FILE_NAME), sha.as_bytes()).unwrap();
         assert_eq!(read_installed_pack_ref(&dir).as_deref(), Some(sha));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_pack_from_dir_rejects_empty_zero_marker_pack() {
+        let dir = std::env::temp_dir().join(format!(
+            "sp_pack_loader_empty_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("assets")).unwrap();
+        fs::write(
+            dir.join("data.js"),
+            "const REWARD_TEMPLATES = {};\nconst categories = [];\nconst markersData = [];\nconst DEFAULT_REGIONS = [];\n",
+        )
+        .unwrap();
+        fs::write(dir.join("assets").join("map.webp"), b"RIFF").unwrap();
+
+        let err = parse_pack_from_dir(&dir).expect_err("0-marker pack must be rejected");
+        assert!(err.contains("有效点位") || err.contains("点位"), "unexpected error: {}", err);
 
         let _ = fs::remove_dir_all(&dir);
     }
