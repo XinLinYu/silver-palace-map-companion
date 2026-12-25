@@ -11,6 +11,9 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/Version-v1.3.1-3b82f6?style=flat-square" alt="Version v1.3.1" />
+  <a href="https://github.com/XinLinYu/silver-palace-map-companion/releases">
+    <img src="https://img.shields.io/github/downloads/XinLinYu/silver-palace-map-companion/total?style=flat-square&label=Downloads&color=f59e0b" alt="Total Downloads" />
+  </a>
   <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11-00a6ee?style=flat-square" alt="Windows 10/11" />
   <img src="https://img.shields.io/badge/Safety-0%20injection%20%C2%B7%200%20memory%20access%20%C2%B7%200%20decompilation-10b981?style=flat-square" alt="0 injection · 0 memory access · 0 decompilation" />
   <a href="LICENSE">

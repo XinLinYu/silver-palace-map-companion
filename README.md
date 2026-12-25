@@ -11,6 +11,9 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/%E5%BD%93%E5%89%8D%E7%89%88%E6%9C%AC-v1.3.1-3b82f6?style=flat-square" alt="当前版本 v1.3.1" />
+  <a href="https://github.com/XinLinYu/silver-palace-map-companion/releases">
+    <img src="https://img.shields.io/github/downloads/XinLinYu/silver-palace-map-companion/total?style=flat-square&label=%E6%80%BB%E4%B8%8B%E8%BD%BD%E9%87%8F&color=f59e0b" alt="总下载量" />
+  </a>
   <img src="https://img.shields.io/badge/%E6%94%AF%E6%8C%81%E7%B3%BB%E7%BB%9F-Windows%2010%2F11-00a6ee?style=flat-square" alt="支持系统 Windows 10/11" />
   <img src="https://img.shields.io/badge/%E5%AE%89%E5%85%A8%E6%9C%BA%E5%88%B6-0%E6%B3%A8%E5%85%A5%20%C2%B7%200%E8%AF%BB%E5%86%85%E5%AD%98%20%C2%B7%200%E5%8F%8D%E7%BC%96%E8%AF%91-10b981?style=flat-square" alt="0注入 · 0读内存 · 0反编译" />
   <a href="LICENSE">
