@@ -68,6 +68,18 @@ function checkLayout(name: string): string[] {
 }
 
 void listen<string>('selftest-check-overlay', async ({ payload: name }) => {
+  // The portable package fetches guide photos on first use. Let the image and
+  // native window resize settle within the main window's existing timeout.
+  const photo = document.querySelector<HTMLImageElement>('#peekImg');
+  if (photo) {
+    try {
+      await photo.decode();
+    } catch {
+      await emitTo('main', `selftest-result-${name}`, ['preview photo failed to load']);
+      return;
+    }
+    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+  }
   const issues = checkLayout(name);
   // Hovering changes the rendered canvas and tooltip. Capture only after that paint.
   if (name.includes('hover_passcode')) {

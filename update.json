@@ -3,7 +3,7 @@
   "pubDate": "2026-12-25",
   "notes": "1. 修复中心环塔下水道相似走廊的楼层误判，减少浏览器和资源管理器被误识别为游戏的情况。\n2. 修复窄窗口、HUD 和悬浮小地图的遮挡与截断，调整北向标记、追踪箭头和密码提示。\n3. 撤销收集时恢复「稍后再拿」及原因；修复快速切换语言时显示回退的问题。\n4. 优化密集点位重绘、搜索和长轨迹同步，减少跑图时重复传输的数据。",
   "assetName": "SilverPalaceMapCompanion.exe",
-  "sha256": "e9da3b5b7d188c615dc04ca82c285d97405f6337bd3b20e5f528bf3b0de2bbab",
+  "sha256": "34c87f8d571203fd8a214c00d7e474f81ac95f458db5e2637eee419150cfed27",
   "size": 18735104,
   "githubUrl": "https://github.com/XinLinYu/silver-palace-map-companion/releases/download/v1.3.2/SilverPalaceMapCompanion.exe",
   "mirrorUrls": [],
