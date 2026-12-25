@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Version-v1.3.0-3b82f6?style=flat-square" alt="Version v1.3.0" />
+  <img src="https://img.shields.io/badge/Version-v1.3.1-3b82f6?style=flat-square" alt="Version v1.3.1" />
   <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11-00a6ee?style=flat-square" alt="Windows 10/11" />
   <img src="https://img.shields.io/badge/Safety-0%20injection%20%C2%B7%200%20memory%20access%20%C2%B7%200%20decompilation-10b981?style=flat-square" alt="0 injection · 0 memory access · 0 decompilation" />
   <a href="LICENSE">
@@ -23,6 +23,7 @@
 </p>
 
 <p align="center">
+  <a href="#whats-new-in-v131">v1.3.1 New</a> ·
   <a href="#highlights">Highlights</a> ·
   <a href="#screenshots">Screenshots</a> ·
   <a href="#features">Features</a> ·
@@ -34,14 +35,23 @@
 
 ---
 
+## What's New in v1.3.1
+
+- **Quick Peek Guide Photo Overlay (default `Alt + Q`)**: hold `Alt + Q` in-game without alt-tabbing to instantly preview the location photo, height tag, 4-digit safe passcode, and prerequisite hints for your tracked target or nearby uncollected item — hides on release and never steals game focus. When tracking an underground item from the surface, shows the nearest sewer entrance photo first. Switch between hold and press-to-toggle in **Settings → Minimap & HUD**, or rebind the hotkey in **Hotkeys & Theme**.
+- **Map Quick Filter Bar & Custom Filter Presets**: a collapsible **Quick Filter Bar** at the top-left of the map lets you filter by height (High / Indoor / Ground / Low / Unknown — switching to Upper / Secret Room / Canal underground) or **Password Only** in one click, synced across the main map, Floating Minimap, Proximity HUD, and `Alt + N` Find Nearest. Save up to **8 custom presets** in the left sidebar to switch filter combos anytime.
+- **Sewer Entrance Photo Preview**: hover any sewer entrance badge on the surface map to preview its real in-game entrance photo (left-click to enter the sewer layer, right-click to open the full-size image). While tracking an underground collectible from the surface, hold `Alt` and hover the Proximity HUD target card — or press `Alt + Q` — to see the nearest entrance photo.
+- **Live Multi-Language UI & Bilingual Search**: switch instantly between **Follow System**, **简体中文**, **繁體中文**, and **English** under **Settings → Hotkeys & Theme → Language** with no restart — updating the main map, Floating Minimap, Proximity HUD, Quick Peek overlay, mini orb, and system tray together. The search bar also supports mixed Chinese and English keywords.
+
+---
+
 ## Highlights
 
 - **Screen-only tracking, safe for your account**: strictly **0 injection, 0 memory access, 0 decompilation**. It never touches game files or processes and needs **no admin rights**. Free, open source, and works with Windows 11 HDR and ultrawide screens.
-- **Live position & movement trail**: follows your character and facing direction automatically, switches underground sewer floors as you enter them (4 areas, 7 floors), and draws a trail of where you've walked so you never miss a corner.
-- **Floating Minimap (or mini orb)**: press `Alt + M` to collapse the big map into a floating minimap over your game showing nearby uncollected spots, height tags, your trail, and a live compass. Click-through while playing; hold `Alt` to drag, zoom, track, or right-click to mark collected.
+- **Live position, movement trail & sewer previews**: follows your character and facing direction automatically, switches underground sewer floors as you enter them (4 areas, 7 floors), draws your movement trail, and lets you hover surface sewer badges to preview real entrance photos.
+- **Floating Minimap & Quick Peek (`Alt + M` / `Alt + Q`)**: press `Alt + M` to collapse into a click-through Floating Minimap (or mini orb) showing nearby spots, height tags, your trail, and a live compass; hold `Alt + Q` anytime in-game to Quick Peek the target's location photo and passcode without leaving the game.
 - **Track Collectible & Find Nearest (`Alt + N`)**: not sure what to grab next? Press `Alt + N` to lock onto the nearest uncollected item in your current district, with live guidance across the main map, floating minimap, and alert bar. Auto-advances when collected, and guides you to the nearest sewer entrance first for underground items.
 - **Proximity alerts & "Collect Later"**: walking near uncollected chests or safes pops up a compact alert with direction, height, and 4-digit passcodes — mark done with `Alt + 1~5` or undo with `Alt + X`. Mark blocked or timed spots as **Collect Later** to come back and sweep them later.
-- **Height tags & automatic updates**: all **1,629 collectibles** come with height tags and location screenshots. Both map data and app updates download automatically in the background, and your progress stays local with export/import compatible with **Gucia Library**.
+- **Quick filters, custom presets & multi-language**: all **1,629 collectibles** come with height tags and location screenshots. Filter by height or Password Only right on the map, save custom filter presets in the sidebar, switch languages live (Simplified Chinese / Traditional Chinese / English), and enjoy background map & app updates with local saves compatible with **Gucia Library**.
 
 ---
 
@@ -60,7 +70,7 @@
   <br />
   <strong>Full-city collectibles overview</strong>
   <br />
-  <sub>All 12 districts and 1,629 collectibles (respawning gathering nodes hidden by default), with a sidebar checklist to filter and track progress</sub>
+  <sub>All 12 districts and 1,629 collectibles, with the Quick Filter Bar at the top-left and a sidebar checklist to filter, save custom presets, and track progress</sub>
 </p>
 
 <p align="center">
@@ -72,6 +82,38 @@
 </p>
 
 <table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/assets/screenshots/quick-peek.jpg" alt="Quick Peek Guide Photo Overlay (Alt + Q) for tracked item and sewer entrance" />
+      <br />
+      <strong>Quick Peek Guide Photo Overlay (Alt + Q)</strong>
+      <br />
+      <sub>Hold Alt + Q in-game for an instant overlay with location photo, height tag, and 4-digit passcode (left), or nearest sewer entrance photo when tracking underground items (right) — hides on release without stealing focus</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/assets/screenshots/quick-filter-presets.jpg" alt="Map Quick Filter Bar and Sidebar Custom Filter Presets" />
+      <br />
+      <strong>Quick Filter Bar & Custom Presets</strong>
+      <br />
+      <sub>Filter by height or "Password Only" right on the map (synced to Floating Minimap, Proximity HUD, and Alt + N), and save up to 8 custom filter presets in the sidebar</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/assets/screenshots/sewer-entry-preview.jpg" alt="Sewer entrance badge hover photo preview on the surface map" />
+      <br />
+      <strong>Sewer Entrance Photo Preview</strong>
+      <br />
+      <sub>Hover any sewer entrance badge on the surface map to preview its real location photo — left-click to enter the sewer layer, right-click to view full size</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/assets/screenshots/multilang-switch.jpg" alt="Live Multi-Language UI switch (Simplified Chinese / Traditional Chinese / English) and Hotkeys settings" />
+      <br />
+      <strong>Live Multi-Language UI & Hotkeys</strong>
+      <br />
+      <sub>Switch live between Simplified Chinese, Traditional Chinese, and English under Hotkeys & Theme (all overlays and tray update together), and customize Alt + Q and all global hotkeys</sub>
+    </td>
+  </tr>
   <tr>
     <td align="center" width="50%">
       <img src="docs/assets/screenshots/floating-minimap.jpg" alt="Floating Minimap in rotate-with-view and fixed-north modes" />
@@ -133,7 +175,7 @@
       <br />
       <strong>Instant search & passcode lookup</strong>
       <br />
-      <sub>Search by chest name, district, ID, or type a 4-digit passcode directly, then hit Enter to jump straight there</sub>
+      <sub>Search by chest name, district, ID, mixed Chinese/English keywords, or type a 4-digit passcode directly, then hit Enter to jump straight there</sub>
     </td>
   </tr>
 </table>
@@ -156,11 +198,12 @@
 - **Nearby spots at a glance**: shows surrounding terrain, uncollected markers, height tags, "Collect Later" clock icons, your trail, and your active tracking line. Supports fixed north or rotate-with-view with a live compass needle.
 - **Never blocks gameplay**: clicks pass straight through to the game while you run or fight. Hold `Alt` to bring up your cursor so you can move or resize it, scroll to zoom, left-click a marker to track it, or right-click to mark it collected (`Shift + Right-click` for "Collect Later").
 
-### 3. Collectible tracking & Find Nearest (`Alt + N`)
+### 3. Collectible tracking, sewer previews & Quick Peek (`Alt + N` / `Alt + Q`)
 
-- **No guesswork when cleaning up**: press `Alt + N` (or click **Track Collectible** on any marker) to pin the closest uncollected spot in your current district first. It respects your active category and height filters and skips "Collect Later" items.
+- **No guesswork when cleaning up**: press `Alt + N` (or click **Track Collectible** on any marker) to pin the closest uncollected spot in your current district first. It respects your active category, height, and Password Only filters and skips "Collect Later" items.
 - **Synced everywhere**: your target line and direction show up together on the main map, Floating Minimap, and the top bar of the Proximity HUD. Once you mark it collected, it automatically moves on to the next closest item (toggleable in Settings).
-- **Smart sewer routing**: if you track an underground chest while on the surface, it guides you to the nearest sewer entrance first and switches to the actual chest location once you go downstairs.
+- **Sewer routing & entrance photo previews**: hover any sewer entrance badge on the surface map to see its real location photo (left-click to enter, right-click for full size). If you track an underground chest while on the surface, it guides you to the nearest sewer entrance first — and holding `Alt` over the HUD target card or pressing `Alt + Q` shows that entrance photo immediately.
+- **Quick Peek guide photo (`Alt + Q`)**: hold `Alt + Q` while playing to pop up the location screenshot, height, 4-digit passcode, and notes for your tracked or nearby item without leaving the game — hides on release and never steals focus (switchable to press-to-toggle in **Settings → Minimap & HUD**).
 
 ### 4. Proximity alerts & "Collect Later"
 
@@ -182,8 +225,9 @@ All **1,629 collectibles** are tagged by height relative to your current floor (
 | **Unknown (?)** | Unverified or newly added spots | Update the height right on the detail card — saved with your progress |
 
 - Stacked markers at the same spot sort from top to bottom so you can step through them easily.
+- **Quick Filter Bar & Custom Presets**: use the collapsible **Quick Filter Bar** at the top-left of the map to switch heights or toggle **Password Only** in one click (synced with the Floating Minimap, Proximity HUD, and `Alt + N`), and save up to **8 custom presets** of category + height + password filters in the sidebar.
 - **Fast progress tracking**: left-click for notes and passcodes, right-click to mark collected (5-second undo), `Shift + Drag` to box-select and mark a whole area. The 4 respawning resource types stay hidden by default.
-- **Organized settings**: grouped into 5 tabs (Minimap & HUD, Display & Trail, Tracking & Calibration, Hotkeys & Theme, Data & Updates) with instant auto-save, dark/light themes, 6 accent colors, and click-to-record hotkeys with conflict checks.
+- **Live multi-language & organized settings**: grouped into 5 tabs (Minimap & HUD, Display & Trail, Tracking & Calibration, Hotkeys & Theme, Data & Updates) with instant auto-save, live **Simplified Chinese / Traditional Chinese / English** switching (including overlays, tray, and bilingual search), dark/light themes, 6 accent colors, and click-to-record hotkeys with conflict checks.
 - **Automatic map & app updates**: new community markers refresh silently in the background without restarting. App updates also download in the background — click the top update icon to restart now, or let it apply automatically the next time you launch. Your map files and progress stay untouched.
 - **Local saves & backups**: everything stays on your PC. Export/import works with the web **Gucia Library** (including notes, custom heights, and "Collect Later"), and the last **5 backups** are saved automatically before any import, reset, or batch change.
 
@@ -192,11 +236,11 @@ All **1,629 collectibles** are tagged by height relative to your current floor (
 ## Quick Start
 
 1. **Download & extract**: grab the latest version from the [Releases page](https://github.com/XinLinYu/silver-palace-map-companion/releases/latest):
-   - **Full edition (`SilverPalaceMapCompanion-v1.3.0-win-x64-full.zip`, recommended)**: includes the offline map and all 1,629 markers. **Extract the whole ZIP to a folder** first, then run `白银之城全收集地图助手.exe` (don't launch from inside the ZIP or pull out only the `.exe`).
-   - **Lite edition (`SilverPalaceMapCompanion-v1.3.0-win-x64-lite.zip`)**: app executable only. On first launch, click **Download Data** (~7 MB) and you're ready in seconds.
+   - **Full edition (`SilverPalaceMapCompanion-v1.3.1-win-x64-full.zip`, recommended)**: includes the offline map and all 1,629 markers. **Extract the whole ZIP to a folder** first, then run `白银之城全收集地图助手.exe` (don't launch from inside the ZIP or pull out only the `.exe`).
+   - **Lite edition (`SilverPalaceMapCompanion-v1.3.1-win-x64-lite.zip`)**: app executable only. On first launch, click **Download Data** (~7 MB) and you're ready in seconds.
 2. **Set game display mode**: set Silver Palace to **Borderless Windowed** or **Windowed** so the map and floating minimap can stay on top of the game.
 3. **Wait a few seconds on first launch**: the first run takes about **5–10 seconds** to build the local positioning index. Once it shows ready, switch back to the game — future launches are instant.
-4. **Start clearing**: press `Alt + M` anytime to toggle between the main map and Floating Minimap, press `Alt + N` to track the nearest item, and right-click markers as you collect them.
+4. **Start clearing**: press `Alt + M` anytime to toggle between the main map and Floating Minimap, press `Alt + N` to track the nearest item, hold `Alt + Q` to Quick Peek location photos, and right-click markers as you collect them.
 
 ---
 
@@ -209,7 +253,9 @@ All **1,629 collectibles** are tagged by height relative to your current floor (
 | `Alt + M` | Show the main map centered on you / collapse to Floating Minimap (or mini orb) and return focus to the game |
 | `Alt + S` | After opening the in-game map with `M`, align the view and recalibrate your position |
 | `Alt + N` | Find the nearest uncollected item (current district first) and start tracking |
+| `Alt + Q` | Hold to Quick Peek the location photo and passcode for your tracked or nearby item; hides on release (switchable to toggle in Settings) |
 | `Alt + 1~5` / `Alt + X` | Mark the matching Proximity HUD item collected / undo within 5 seconds |
+| **Hover / click sewer badge** | Hover to preview the entrance photo · Left-click to enter the sewer layer · Right-click to open full size |
 | **Left-click marker** | View notes, 4-digit passcode (one-click copy), track target, and location photo |
 | **Right-click marker** | Mark / unmark as collected (5-second undo) |
 | **`Alt` + Right-click marker** | Mark / unmark as "Collect Later" on the main map (use `Shift` + Right-click on the Floating Minimap) |
