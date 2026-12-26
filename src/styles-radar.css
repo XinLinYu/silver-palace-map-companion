@@ -108,6 +108,37 @@ body.radar-window-mode #app {
   opacity: 0;
 }
 
+.radar-route-pill {
+  position: absolute;
+  bottom: 7px;
+  left: 7px;
+  max-width: calc(100% - 26px);
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(13, 30, 34, 0.88);
+  border: 1px solid rgba(94, 234, 212, 0.45);
+  color: #5eead4;
+  font-size: 10.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  pointer-events: none;
+  z-index: 4;
+  transition: opacity 0.15s var(--ease-standard);
+}
+
+:root[data-theme='light'] .radar-route-pill {
+  background: rgba(240, 253, 250, 0.94);
+  border-color: rgba(13, 148, 136, 0.45);
+  color: #0f766e;
+}
+
+.radar-route-pill.is-obscured {
+  opacity: 0;
+}
+
 .radar-compass-dial {
   position: absolute;
   top: 6px;

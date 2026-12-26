@@ -14,6 +14,7 @@ import {
   t,
 } from '../i18n';
 import { iconHtml } from '../icons';
+import { crystalText, isCrystal } from '../crystals';
 import { packAssetUrl, renderNativeMedallionHtml } from '../markerVisuals';
 import { localizeObjective } from '../searchMatch';
 import type { DeferredReasonPreset, ElevationLevel, MarkerRecord } from '../types';
@@ -269,8 +270,8 @@ export class DetailPopover {
       : '';
 
     const rewardsHtml =
-      marker.rewards.length > 0
-        ? `<div class="reward-list">${marker.rewards
+      marker.crystal || marker.rewards.length > 0
+        ? `<div class="reward-list"><span class="reward-tag sp-crystal" title="${escapeHtml(marker.crystal?.evidence ?? '')}">${escapeHtml(crystalText(marker, true))}</span>${marker.rewards.filter(r => !isCrystal(r.name))
             .map((r) => `<span class="reward-tag">${escapeHtml(r.name)} ×${r.count}</span>`)
             .join('')}</div>`
         : '';
@@ -421,15 +422,36 @@ export class DetailPopover {
       btn.addEventListener('click', async () => {
         const pwd = btn.dataset.copyPwd;
         if (!pwd) return;
-        try {
-          await navigator.clipboard.writeText(pwd);
-          this.callbacks.onCopyFeedback(t('detail.copiedPwd', { pwd }));
-        } catch {
-          this.callbacks.onCopyFeedback(t('detail.copyFailed'));
+        let copied = false;
+        if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+          try {
+            await navigator.clipboard.writeText(pwd);
+            copied = true;
+          } catch {
+            copied = false;
+          }
         }
+        if (!copied) {
+          try {
+            const ta = document.createElement('textarea');
+            ta.value = pwd;
+            ta.setAttribute('readonly', '');
+            ta.style.position = 'fixed';
+            ta.style.opacity = '0';
+            ta.style.pointerEvents = 'none';
+            document.body.appendChild(ta);
+            ta.select();
+            ta.setSelectionRange(0, pwd.length);
+            copied = document.execCommand('copy');
+            ta.remove();
+          } catch {
+            copied = false;
+          }
+        }
+        this.callbacks.onCopyFeedback(copied ? t('detail.copiedPwd', { pwd }) : t('detail.copyFailed'));
         btn.classList.add('active');
         const label = btn.querySelector('span');
-        if (label) label.textContent = '✓';
+        if (label) label.textContent = copied ? '✓' : '!';
         window.setTimeout(() => {
           btn.classList.remove('active');
           if (label) label.textContent = t('detail.copy');

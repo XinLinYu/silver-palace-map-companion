@@ -1,0 +1,392 @@
+.sp-collect, .sp-panel, .phone-sheet {
+  color: var(--ink-primary);
+  font-family: var(--font-sans);
+  font-variant-numeric: tabular-nums;
+  line-height: 1.5;
+}
+.sp-collect, .sp-panel {
+  font-size: 14.5px;
+}
+.sp-collect {
+  flex: none;
+  padding: 8px 12px 10px;
+  border-bottom: 1px solid var(--divider);
+}
+.sp-open .sidebar-scroll, .sp-panel[hidden], .sp-collect[hidden] { display: none; }
+.sp-panel {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 0 12px 16px;
+  scrollbar-width: thin;
+}
+.sp-panel.is-entering {
+  animation: spTabReveal 0.2s var(--ease-standard) both;
+}
+.sp-panel-body > * + *, .phone-sheet > * + * {
+  margin-block-start: 11px;
+}
+.sp-panel-body.is-entering {
+  animation: spTabReveal 0.18s var(--ease-standard) both;
+}
+.sp-panel header, .phone-sheet header {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 9px 0;
+  background: var(--bg-panel);
+}
+.sp-panel strong, .phone-sheet strong { font-weight: 650; }
+:where(.sp-collect, .sp-panel, .phone) :where(button:not(.sp-select-trigger):not(.sp-select-option):not(.sp-select-multi-act):not(.sp-pager-btn):not(.item-chip):not(.group-eye):not(.sp-alert-btn):not(.tb-btn):not(.elev-opt-btn):not(.elev-reset-btn):not(.sibling-tab):not(.detail-reason-pill), select, input:not([type=checkbox])) {
+  color: inherit;
+  background: var(--bg-surface);
+  font: inherit;
+  font-weight: 500;
+  border: 1px solid var(--hairline);
+  border-radius: 8px;
+  min-height: 35px;
+  padding: 6px 9px;
+  cursor: pointer;
+}
+:where(.sp-collect, .sp-panel, .phone) :where(button:not(.sp-select-trigger):not(.sp-select-option):not(.sp-select-multi-act):not(.sp-pager-btn):not(.item-chip):not(.group-eye):not(.sp-alert-btn):not(.tb-btn):not(.elev-opt-btn):not(.elev-reset-btn):not(.sibling-tab):not(.detail-reason-pill)) {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  transition:
+    background-color 0.16s var(--ease-snappy),
+    border-color 0.16s var(--ease-snappy),
+    color 0.16s var(--ease-snappy);
+}
+:where(.sp-collect, .sp-panel, .phone) :where(button:not(.sp-select-trigger):not(.sp-select-option):not(.sp-select-multi-act):not(.sp-pager-btn):not(.item-chip):not(.group-eye):not(.sp-alert-btn):not(.tb-btn):not(.elev-opt-btn):not(.elev-reset-btn):not(.sibling-tab):not(.detail-reason-pill):hover) {
+  background: var(--bg-surface-hover);
+}
+:is(.sp-collect, .sp-panel, .phone) button.chosen {
+  color: var(--accent-ink);
+  background: var(--accent-soft);
+  border-color: var(--accent-ring);
+}
+:is(.sp-collect, .sp-panel, .phone) button.chosen:hover {
+  background: var(--accent-soft);
+  filter: brightness(1.06);
+}
+:is(.sp-panel, .phone) select { width: 100%; min-height: 39px; }
+.sp-panel .sp-select { width: 100%; }
+.sp-panel .sp-select .sp-select-trigger {
+  height: 39px;
+  border-radius: 8px;
+  padding: 0 10px 0 11px;
+  font-weight: 500;
+}
+:is(.sp-panel, .phone) label { display: flex; align-items: center; gap: 7px; min-height: 32px; cursor: pointer; }
+:is(.sp-panel, .phone) input { accent-color: var(--accent); min-width: 0; }
+.sp-panel input[type=number] { margin-left: auto; width: 78px; }
+.sp-row { display: flex; align-items: center; gap: 6px; }
+.sp-row button:disabled { opacity: .4; cursor: default; }
+.sp-row > button { flex: 1; min-width: 0; font-size: 13px; padding-inline: 6px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sp-panel .sp-full { width: 100%; }
+
+/* Reactor Crystal Summary Card (No logo, prominent heading, 2 symmetric stats below) */
+.sp-collect .sp-account {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 7px;
+  background: var(--bg-surface);
+  border: 1px solid var(--hairline);
+  border-radius: 8px;
+  width: 100%;
+  padding: 9px 11px;
+  text-align: left;
+  margin-bottom: 6px;
+  font-family: var(--font-sans);
+  line-height: 1.35;
+  color: var(--ink-secondary);
+}
+.sp-collect .sp-account:hover {
+  background: var(--bg-surface-hover);
+  border-color: var(--hairline-strong);
+}
+.sp-collect .sp-account.chosen {
+  background: var(--accent-soft);
+  border-color: var(--accent-ring);
+}
+.sp-account-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+}
+.sp-account-title {
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--ink-primary);
+  letter-spacing: 0.01em;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sp-collect .sp-account.chosen .sp-account-title,
+.sp-collect .sp-account.chosen .sp-account-chev {
+  color: var(--accent-ink);
+}
+.sp-account-chev {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--ink-muted);
+  flex-shrink: 0;
+  transition: transform 0.18s var(--ease-standard), color 0.16s var(--ease-snappy);
+}
+.sp-collect .sp-account:hover .sp-account-chev {
+  color: var(--ink-primary);
+  transform: translateX(1.5px);
+}
+.sp-account-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 10px;
+  width: 100%;
+  padding-top: 6px;
+  border-top: 1px solid var(--divider);
+}
+.sp-account-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+.sp-account-cell:nth-child(2) {
+  border-left: 1px solid var(--divider);
+  padding-left: 11px;
+}
+.sp-account-label {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--ink-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sp-account strong {
+  display: block;
+  color: var(--ink-primary);
+  font-family: var(--font-sans);
+  font-size: 19px;
+  font-weight: 700;
+  line-height: 1.25;
+  font-variant-numeric: tabular-nums;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sp-account strong.is-gold,
+.sp-balance-val.is-gold,
+.sp-audit-row b,
+.sp-stop b,
+.reward-tag.sp-crystal {
+  color: var(--amber-ink);
+}
+
+/* Route Summary 3-Equal-Column Stat Bar */
+.sp-balances {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  align-items: stretch;
+  padding: 9px 4px;
+  border-radius: 8px;
+  background: var(--bg-surface);
+  border: 1px solid var(--hairline);
+}
+.sp-balance-cell {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  min-width: 0;
+  padding: 0 5px;
+  text-align: center;
+}
+.sp-balance-cell + .sp-balance-cell {
+  border-left: 1px solid var(--divider);
+}
+.sp-balance-label {
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--ink-secondary);
+  line-height: 1.3;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sp-balance-val {
+  display: block;
+  max-width: 100%;
+  font-family: var(--font-sans);
+  font-size: 15.5px;
+  font-weight: 700;
+  line-height: 1.25;
+  color: var(--ink-primary);
+  font-variant-numeric: tabular-nums;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Minimalist Flat Pagination */
+.sp-pager {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 2px;
+  border-top: 1px solid var(--divider);
+  border-bottom: 1px solid var(--divider);
+  font-family: var(--font-sans);
+  font-variant-numeric: tabular-nums;
+}
+.sp-pager-range {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 4px;
+  font-size: 13px;
+  line-height: 1;
+  letter-spacing: 0.015em;
+}
+.sp-pager-cur {
+  font-weight: 650;
+  color: var(--ink-primary);
+}
+.sp-pager-sep,
+.sp-pager-total {
+  font-weight: 400;
+  color: var(--ink-muted);
+}
+.sp-pager-nav {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+.sp-pager-page {
+  min-width: 38px;
+  text-align: center;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--ink-secondary);
+  letter-spacing: 0.02em;
+}
+.sp-panel .sp-pager-btn {
+  flex: none;
+  width: 26px;
+  height: 26px;
+  min-height: 26px;
+  padding: 0;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--ink-secondary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition:
+    background-color 0.14s var(--ease-snappy),
+    color 0.14s var(--ease-snappy),
+    transform 0.12s var(--ease-snappy);
+}
+.sp-panel .sp-pager-btn:hover:not(:disabled) {
+  background: var(--wash-hover);
+  color: var(--ink-primary);
+}
+.sp-panel .sp-pager-btn:active:not(:disabled) {
+  transform: scale(0.92);
+}
+.sp-panel .sp-pager-btn:disabled {
+  opacity: 0.36;
+  cursor: default;
+}
+
+.sp-panel :is(p, small) { font-size: 13px; color: var(--ink-secondary); line-height: 1.6; display: block; }
+.phone-sheet :is(p, small) { font-size: 12px; color: var(--ink-secondary); line-height: 1.6; display: block; }
+.sp-panel .sp-error { color: var(--danger-ink); }
+.sp-panel .sp-connected { color: var(--teal-ink); }
+.sp-audit-list {
+  display: flex;
+  flex-direction: column;
+}
+.sp-audit-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 0;
+  border-bottom: 1px solid var(--divider);
+  margin-top: 0;
+}
+.sp-audit-row:last-child { border-bottom: none; }
+.sp-audit-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.sp-audit-title strong {
+  min-width: 0;
+  line-height: 1.35;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.sp-audit-row b {
+  white-space: nowrap;
+}
+.sp-panel .sp-stop { width: 100%; text-align: left; justify-content: flex-start; gap: 10px; }
+.sp-stop > span { min-width: 0; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sp-stop b { margin-left: auto; flex-shrink: 0; }
+.sp-stop em { font-style: normal; color: var(--accent-ink); }
+.sp-route-options-group {
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+}
+.sp-qr {
+  display: block;
+  margin-inline: auto;
+  width: 216px;
+  height: 216px;
+  max-width: 100%;
+  aspect-ratio: 1 / 1;
+  border-radius: 10px;
+  background: #ffffff;
+}
+.sp-url { user-select: text; overflow-wrap: anywhere; }
+#appShell > .sp-alert-backdrop { position: absolute; }
+
+@media (max-width: 660px) {
+  .sp-collect .sp-account {
+    gap: 5px;
+    padding: 7px 9px;
+  }
+  .sp-account-title { font-size: 13.5px; }
+  .sp-account-grid { gap: 7px; padding-top: 5px; }
+  .sp-account-cell:nth-child(2) { padding-left: 8px; }
+  .sp-account-label { font-size: 11px; }
+  .sp-account strong { font-size: 16px; }
+  .sp-row > button { font-size: 12px; padding-inline: 4px; }
+  .sp-balance-val { font-size: 14px; }
+  .sp-balance-label { font-size: 11px; }
+}
+@media (max-height: 620px) {
+  .sp-collect { padding: 4px 10px 7px; }
+  .sp-collect .sp-account { margin: 0 0 5px; padding: 6px 9px; gap: 4px; }
+  .sp-account-title { font-size: 13px; }
+  .sp-account-grid { padding-top: 4px; }
+  .sp-account strong { font-size: 15.5px; }
+  .sp-qr { width: 152px; height: 152px; }
+}

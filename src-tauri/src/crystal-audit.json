@@ -1,0 +1,64 @@
+{
+  "gameVersion": "1.0",
+  "checked": "2026-12-26",
+  "sources": {
+    "chests": "https://gachaowl.com/zh/games/silver-palace/guides/chests/",
+    "puzzles": "https://gachaowl.com/zh/games/silver-palace/guides/puzzles/",
+    "collection": "docs/crystal-checklist.md"
+  },
+  "types": {
+    "chest_white": {
+      "value": 5,
+      "source": "chests"
+    },
+    "Chest_Medium": {
+      "value": 10,
+      "source": "chests"
+    },
+    "chest_gold": {
+      "value": 20,
+      "source": "chests"
+    },
+    "chest_sky": {
+      "value": 5,
+      "source": "chests"
+    },
+    "MailBox": {
+      "value": 5,
+      "source": "chests"
+    },
+    "explore_wallgame": {
+      "value": 10,
+      "source": "collection",
+      "status": "fixed"
+    },
+    "explore_scene": {
+      "value": 10,
+      "source": "puzzles"
+    },
+    "explore_calibrate": {
+      "value": 20,
+      "source": "puzzles"
+    },
+    "explore_repair": {
+      "value": 10,
+      "source": "puzzles"
+    },
+    "explore_danger": {
+      "value": 10,
+      "source": "collection",
+      "status": "fixed"
+    },
+    "chest_safe": {
+      "value": 20,
+      "source": "collection",
+      "status": "fixed"
+    },
+    "explore_pin": {
+      "value": 0,
+      "source": "collection",
+      "status": "fixed"
+    }
+  },
+  "points": {}
+}

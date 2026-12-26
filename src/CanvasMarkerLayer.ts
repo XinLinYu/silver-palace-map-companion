@@ -1,4 +1,5 @@
 import L from 'leaflet';
+import { crystalText } from './crystals';
 import {
   formatElevationShortTag,
   formatElevationTooltipPrefix,
@@ -893,10 +894,10 @@ export class CanvasMarkerLayer {
             .map((x, idx) => {
               const ev = itemElevations[idx] ?? repElevation;
               const nm = localizeMarkerName(x.title || x.name, x.itemId, x.resolvedRegion, loc, x.title);
-              return `[${formatElevationShortTag(ev)}] ${nm}`;
+              return `[${formatElevationShortTag(ev)}] ${nm} · ${crystalText(x)}`;
             })
             .join(' / ')}`
-        : `[${formatElevationTooltipPrefix(repElevation)}] ${repLabel}${deferTag} (${entry.stack.isCollected ? t('map.tooltipRightClickUncollect') : t('map.tooltipRightClickCollect')} / ${t('map.tooltipAltDefer')})`;
+        : `[${formatElevationTooltipPrefix(repElevation)}] ${repLabel}${deferTag} · ${crystalText(rep)} (${entry.stack.isCollected ? t('map.tooltipRightClickUncollect') : t('map.tooltipRightClickCollect')} / ${t('map.tooltipAltDefer')})`;
     const wasHidden = this.tooltipEl.hidden;
     if (this.lastTooltipKey === entry.stack.key && this.lastTooltipText === text && !wasHidden) {
       return;

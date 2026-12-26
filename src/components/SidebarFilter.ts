@@ -838,7 +838,7 @@ export class SidebarFilter {
             const itemName = localizeItem(it.id, it.name, loc);
             return `
               <button type="button" class="item-chip ${isHidden ? 'hidden-item' : ''} ${isComplete ? 'is-complete' : ''}" data-item-toggle="${escapeHtml(it.id)}" title="${escapeHtml(t('sidebar.itemCollectedTip', { name: itemName, done, total: tot }))}">
-                ${renderNativeMedallionHtml(it.id, 30, false)}
+                ${renderNativeMedallionHtml(it.id, 32, false)}
                 <span class="item-chip-body">
                   <span class="item-chip-name">${escapeHtml(itemName)}</span>
                   <span class="item-chip-num">${done} / ${tot}</span>

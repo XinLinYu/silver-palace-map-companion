@@ -162,6 +162,18 @@ pub fn resolve_marker_elevation(
     }
 }
 
+pub fn matches_item_filter(
+    config: &AppConfig,
+    marker: &MarkerRecord,
+    is_deferred: bool,
+    hidden: bool,
+) -> bool {
+    if config.only_deferred {
+        return is_deferred;
+    }
+    !hidden && (!config.only_with_password || !marker.passwords.is_empty())
+}
+
 pub fn matches_elevation_filter(level: &str, filter: &str) -> bool {
     match filter {
         "all" | "" => true,
@@ -625,6 +637,19 @@ pub struct ProximityHudUndo {
     pub remaining_ms: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProximityHudRouteInfo {
+    pub mode: String,
+    pub total_stops: usize,
+    pub remaining_stops: usize,
+    pub completed_stops: usize,
+    pub remaining_crystals: u32,
+    pub meters: u32,
+    #[serde(default)]
+    pub next_stop_name: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProximityHudPayload {
@@ -637,6 +662,8 @@ pub struct ProximityHudPayload {
     pub hotkey_conflict_slots: Vec<usize>,
     #[serde(default)]
     pub undo_hotkey_conflict: bool,
+    #[serde(default)]
+    pub route: Option<ProximityHudRouteInfo>,
     #[serde(default)]
     pub pinned: Option<ProximityHudPinnedItem>,
     pub items: Vec<ProximityHudItem>,
@@ -654,6 +681,7 @@ impl Default for ProximityHudPayload {
             hotkey_modifier: "Alt".to_string(),
             hotkey_conflict_slots: Vec::new(),
             undo_hotkey_conflict: false,
+            route: None,
             pinned: None,
             items: Vec::new(),
             undo: None,
@@ -902,6 +930,7 @@ impl ProximityEngine {
             hotkey_modifier: normalize_hud_hotkey_modifier(&config.hud_hotkey_modifier),
             hotkey_conflict_slots: Vec::new(),
             undo_hotkey_conflict: false,
+            route: None,
             pinned: None,
             items: Vec::new(),
             undo: None,
@@ -930,6 +959,29 @@ impl ProximityEngine {
         progress: &ProgressStore,
         config: &AppConfig,
         nav_opt: Option<&NavigationStatePayload>,
+        allow_visible: bool,
+        now_ms: u64,
+    ) -> (ProximityHudPayload, bool) {
+        self.evaluate_with_navigation_and_route(
+            pose_opt,
+            pack,
+            progress,
+            config,
+            nav_opt,
+            None,
+            allow_visible,
+            now_ms,
+        )
+    }
+
+    pub fn evaluate_with_navigation_and_route(
+        &mut self,
+        pose_opt: Option<&HudPoseInput>,
+        pack: &PackData,
+        progress: &ProgressStore,
+        config: &AppConfig,
+        nav_opt: Option<&NavigationStatePayload>,
+        route_opt: Option<&ProximityHudRouteInfo>,
         allow_visible: bool,
         now_ms: u64,
     ) -> (ProximityHudPayload, bool) {
@@ -970,6 +1022,7 @@ impl ProximityEngine {
                 hotkey_modifier: hk_modifier,
                 hotkey_conflict_slots: Vec::new(),
                 undo_hotkey_conflict: undo_conflict,
+                route: None,
                 pinned: None,
                 items: Vec::new(),
                 undo: undo_payload,
@@ -1240,14 +1293,9 @@ impl ProximityEngine {
                     .iter()
                     .any(|id| id == &marker.item_id),
             };
-            if is_hidden {
-                continue;
-            }
-            if config.only_with_password && marker.passwords.is_empty() {
-                continue;
-            }
             let is_deferred = progress.deferred.contains_key(&marker.id);
-            if is_deferred && deferred_mode == "hide" {
+            let hidden = is_hidden || (is_deferred && deferred_mode == "hide");
+            if !matches_item_filter(config, marker, is_deferred, hidden) {
                 continue;
             }
 
@@ -1267,7 +1315,7 @@ impl ProximityEngine {
             } else {
                 meta.builtin_elevation.clone()
             };
-            if !matches_elevation_filter(&elev.level, &elev_filter) {
+            if !config.only_deferred && !matches_elevation_filter(&elev.level, &elev_filter) {
                 continue;
             }
 
@@ -1464,6 +1512,7 @@ impl ProximityEngine {
             hotkey_modifier: hk_modifier,
             hotkey_conflict_slots: conflict_slots,
             undo_hotkey_conflict: undo_conflict,
+            route: route_opt.cloned(),
             pinned: pinned_payload,
             items,
             undo: undo_payload,
@@ -1567,6 +1616,7 @@ impl ProximityEngine {
                 hotkey_modifier: normalize_hud_hotkey_modifier(&config.hud_hotkey_modifier),
                 hotkey_conflict_slots: Vec::new(),
                 undo_hotkey_conflict: false,
+                route: None,
                 pinned: pinned_payload,
                 items: Vec::new(),
                 undo: None,
@@ -1666,14 +1716,9 @@ impl ProximityEngine {
                 Some(set) => set.contains(marker.item_id.as_str()),
                 None => config.hidden_item_ids.iter().any(|id| id == &marker.item_id),
             };
-            if is_hidden {
-                continue;
-            }
-            if config.only_with_password && marker.passwords.is_empty() {
-                continue;
-            }
             let is_deferred = progress.deferred.contains_key(&marker.id);
-            if is_deferred && deferred_mode == "hide" {
+            let hidden = is_hidden || (is_deferred && deferred_mode == "hide");
+            if !matches_item_filter(config, marker, is_deferred, hidden) {
                 continue;
             }
 
@@ -1683,7 +1728,7 @@ impl ProximityEngine {
             } else {
                 meta.builtin_elevation.clone()
             };
-            if !matches_elevation_filter(&elev.level, &elev_filter) {
+            if !config.only_deferred && !matches_elevation_filter(&elev.level, &elev_filter) {
                 continue;
             }
             let defer_rank: u8 = if is_deferred { 1 } else { 0 };
@@ -1752,6 +1797,7 @@ impl ProximityEngine {
             hotkey_modifier: normalize_hud_hotkey_modifier(&config.hud_hotkey_modifier),
             hotkey_conflict_slots: Vec::new(),
             undo_hotkey_conflict: false,
+            route: None,
             pinned: None,
             items,
             undo: None,
@@ -1768,6 +1814,7 @@ fn payloads_differ(a: &ProximityHudPayload, b: &ProximityHudPayload) -> bool {
         || a.hotkey_modifier != b.hotkey_modifier
         || a.hotkey_conflict_slots != b.hotkey_conflict_slots
         || a.undo_hotkey_conflict != b.undo_hotkey_conflict
+        || a.route != b.route
         || a.items.len() != b.items.len()
     {
         return true;
@@ -1867,6 +1914,7 @@ mod tests {
             pos: [lat, lng],
             note: note.map(String::from),
             rewards: Vec::new(),
+            crystal: Default::default(),
             image: None,
             title: None,
             reward_note: reward_note.map(String::from),
@@ -1890,6 +1938,7 @@ mod tests {
             regions: Vec::new(),
             indoor: IndoorData {
                 scenes: vec![IndoorScene {
+                    region: None,
                     id: "sewer_a".to_string(),
                     name: "首冠区·下水道".to_string(),
                     floors: vec![IndoorFloor {
@@ -2729,6 +2778,25 @@ mod tests {
         assert_eq!(undo.marker_id, "SAFE_1");
         assert_eq!(undo.item_id, "chest_safe");
 
+        let mut deferred = progress.clone();
+        deferred.set_deferred("PLAIN_1", true, None);
+        let mut only_deferred = cfg.clone();
+        only_deferred.only_deferred = true;
+        only_deferred.hidden_item_ids.push("chest_gold".into());
+        only_deferred.elevation_filter = "elevated".into();
+        let mut filtered_engine = ProximityEngine::new();
+        let (hud, _) = filtered_engine.evaluate(
+            Some(&pose), &pack, &deferred, &only_deferred, true, 11_000,
+        );
+        assert_eq!(hud.items.len(), 1);
+        assert_eq!(hud.items[0].id, "PLAIN_1");
+        only_deferred.hud_enabled = false;
+        let peek = filtered_engine.evaluate_quick_peek_on_demand(
+            Some(&pose), &pack, &deferred, &only_deferred, None, 11_100,
+        );
+        assert_eq!(peek.items.len(), 1);
+        assert_eq!(peek.items[0].id, "PLAIN_1");
+
         // 5. payloads_differ detects pinned note/warning/floor changes and item distance_tier_key changes
         let mut a = peek_no_pose.clone();
         let mut b = peek_no_pose;
@@ -2741,5 +2809,74 @@ mod tests {
         a.pinned.as_mut().unwrap().warning_text = Some("夜间限定".into());
         b.pinned.as_mut().unwrap().floor_label = Some("B2".into());
         assert!(payloads_differ(&a, &b));
+
+        // 6. Active route info propagates to HUD payload and triggers diff when middle/last stop changes
+        let mut route_engine = ProximityEngine::new();
+        let route_a = ProximityHudRouteInfo {
+            mode: "shortest".into(),
+            total_stops: 4,
+            remaining_stops: 4,
+            completed_stops: 0,
+            remaining_crystals: 85,
+            meters: 320,
+            next_stop_name: Some("普通宝箱".into()),
+        };
+        let (p1, ch1) = route_engine.evaluate_with_navigation_and_route(
+            Some(&pose),
+            &pack,
+            &progress,
+            &cfg,
+            Some(&nav_state),
+            Some(&route_a),
+            true,
+            12_000,
+        );
+        assert!(ch1);
+        assert_eq!(p1.route.as_ref(), Some(&route_a));
+        assert_eq!(p1.pinned.as_ref().map(|x| x.marker_id.as_str()), Some("PLAIN_1"));
+
+        let (_p2, ch2) = route_engine.evaluate_with_navigation_and_route(
+            Some(&pose),
+            &pack,
+            &progress,
+            &cfg,
+            Some(&nav_state),
+            Some(&route_a),
+            true,
+            12_100,
+        );
+        assert!(!ch2, "identical route & pose should not trigger redundant HUD emit");
+
+        let route_b = ProximityHudRouteInfo {
+            remaining_stops: 3,
+            completed_stops: 1,
+            meters: 260,
+            ..route_a
+        };
+        let (p3, ch3) = route_engine.evaluate_with_navigation_and_route(
+            Some(&pose),
+            &pack,
+            &progress,
+            &cfg,
+            Some(&nav_state),
+            Some(&route_b),
+            true,
+            12_200,
+        );
+        assert!(ch3, "collecting middle/last stop must re-emit updated HUD route info");
+        assert_eq!(p3.route.as_ref(), Some(&route_b));
+
+        let (p4, ch4) = route_engine.evaluate_with_navigation_and_route(
+            Some(&pose),
+            &pack,
+            &progress,
+            &cfg,
+            Some(&nav_state),
+            None,
+            true,
+            12_300,
+        );
+        assert!(ch4);
+        assert!(p4.route.is_none());
     }
 }

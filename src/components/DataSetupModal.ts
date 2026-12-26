@@ -3,6 +3,7 @@ import { open, save } from '@tauri-apps/plugin-dialog';
 import { activeBackendLabel, diagnosticStageLabel, roiSourceLabel } from '../diagnosticLabels';
 import { getResolvedLocale, t, type MessageKey } from '../i18n';
 import { githubMarkSvg, iconHtml, settingsSolidIconSvg, type SettingsSolidIconName } from '../icons';
+import { CustomSelect, type CustomSelectOption } from './CustomSelect';
 import type {
   AccentPreset,
   AppConfig,
@@ -36,6 +37,7 @@ export interface DataSetupModalCallbacks {
   onInstallAppUpdate: () => Promise<void>;
   onChangeThemeMode: (mode: ThemeMode) => void;
   onChangeAccentPreset: (preset: AccentPreset) => void;
+  onChangeUiScale: (scale: number) => void;
   onChangeCaptureBackend: (mode: CaptureBackendMode) => Promise<void>;
   onOpenDiagnosticModal: () => void;
   onSaveHotkeys: (
@@ -136,10 +138,46 @@ export class DataSetupModal {
   private hudInlineError: string | null = null;
   private keydownListener: ((e: KeyboardEvent) => void) | null = null;
   private blurListener: (() => void) | null = null;
+  private selects: CustomSelect[] = [];
 
   constructor(container: HTMLElement, callbacks: DataSetupModalCallbacks) {
     this.el = container;
     this.callbacks = callbacks;
+  }
+
+  private destroySelects(): void {
+    for (const sel of this.selects) {
+      sel.destroy();
+    }
+    this.selects = [];
+  }
+
+  private mountSelect(
+    id: string,
+    title: string,
+    options: CustomSelectOption[],
+    value: string,
+    onSelect: (val: string) => void,
+    disabled = false,
+  ): void {
+    const el = this.el.querySelector<HTMLElement>(`#${id}`);
+    if (!el) return;
+    const sel = new CustomSelect(el, {
+      ariaLabel: title,
+      title,
+      portal: true,
+      align: 'end',
+      matchTriggerWidth: true,
+      menuMinWidth: 168,
+      onSelect,
+    });
+    sel.setOptions(
+      [{ options }],
+      options.map((o) => `${o.value}:${o.label}:${o.disabled ? 1 : 0}`).join('|'),
+    );
+    sel.setValue(value);
+    sel.setDisabled(disabled);
+    this.selects.push(sel);
   }
 
   public setActiveTab(tab: SettingsTabId): void {
@@ -413,6 +451,7 @@ export class DataSetupModal {
     } = opts;
 
     if (!visible) {
+      this.destroySelects();
       this.confirmReset = false;
       if (this.activeSliderCleanup) {
         this.activeSliderCleanup();
@@ -482,6 +521,7 @@ export class DataSetupModal {
     const activeTabDef = SETTINGS_TABS.find((tab) => tab.id === this.activeTab);
     const activeTabTitle = activeTabDef ? t(activeTabDef.labelKey) : t('settings.title');
     const paneHtml = this.renderActiveTabPane(opts);
+    this.destroySelects();
 
     this.el.innerHTML = `
       <div class="modal-backdrop ${justOpened ? 'is-open' : ''}" id="modalBackdrop">
@@ -542,8 +582,6 @@ export class DataSetupModal {
       config,
       pack,
       progress,
-      elevationFilter,
-      isUndergroundView,
       downloading,
       downloadProgress,
       packUpdateStatus,
@@ -582,10 +620,7 @@ export class DataSetupModal {
               <div class="ios-row-text">
                 <div class="ios-row-label">${escapeHtml(t('settings.radarOrientation'))}</div>
               </div>
-              <select class="ios-select" id="selRadarRotate">
-                <option value="false" ${!config.radarRotateWithHeading ? 'selected' : ''}>${escapeHtml(t('settings.radarNorthUp'))}</option>
-                <option value="true" ${config.radarRotateWithHeading ? 'selected' : ''}>${escapeHtml(t('settings.radarHeadingUp'))}</option>
-              </select>
+              <div class="sp-select ios-select-wrap" id="selRadarRotate"></div>
             </div>
             <div class="ios-row">
               <div class="ios-row-text">
@@ -627,14 +662,7 @@ export class DataSetupModal {
               <div class="ios-row-text">
                 <div class="ios-row-label">${escapeHtml(t('settings.hudMaxItems'))}</div>
               </div>
-              <select class="ios-select" id="selHudMaxItems">
-                ${[1, 2, 3, 4, 5]
-                  .map(
-                    (n) =>
-                      `<option value="${n}" ${config.hudMaxItems === n ? 'selected' : ''}>${escapeHtml(t('settings.hudItemsUnit', { n }))}</option>`,
-                  )
-                  .join('')}
-              </select>
+              <div class="sp-select ios-select-wrap" id="selHudMaxItems"></div>
             </div>
             <label class="ios-row">
               <div class="ios-row-text">
@@ -646,19 +674,13 @@ export class DataSetupModal {
               <div class="ios-row-text">
                 <div class="ios-row-label">${escapeHtml(t('settings.hudDeferredLabel'))}</div>
               </div>
-              <select class="ios-select" id="selHudDeferredMode">
-                <option value="hide" ${config.hudDeferredMode === 'hide' ? 'selected' : ''}>${escapeHtml(t('settings.hudDeferredHide'))}</option>
-                <option value="demote" ${config.hudDeferredMode === 'demote' ? 'selected' : ''}>${escapeHtml(t('settings.hudDeferredDemote'))}</option>
-              </select>
+              <div class="sp-select ios-select-wrap" id="selHudDeferredMode"></div>
             </div>
             <div class="ios-row">
               <div class="ios-row-text">
                 <div class="ios-row-label">${escapeHtml(t('settings.quickPeekModeLabel'))}</div>
               </div>
-              <select class="ios-select" id="selQuickPeekMode">
-                <option value="hold" ${(config.quickPeekMode ?? 'hold') === 'hold' ? 'selected' : ''}>${escapeHtml(t('settings.quickPeekHold'))}</option>
-                <option value="toggle" ${config.quickPeekMode === 'toggle' ? 'selected' : ''}>${escapeHtml(t('settings.quickPeekToggle'))}</option>
-              </select>
+              <div class="sp-select ios-select-wrap" id="selQuickPeekMode"></div>
             </div>
             <label class="ios-row">
               <div class="ios-row-text">
@@ -670,11 +692,7 @@ export class DataSetupModal {
               <div class="ios-row-text">
                 <div class="ios-row-label">${escapeHtml(t('settings.hudHotkeyMod'))}</div>
               </div>
-              <select class="ios-select" id="selHudHotkeyMod" ${config.hudHotkeyEnabled ? '' : 'disabled'}>
-                <option value="Alt" ${config.hudHotkeyModifier === 'Alt' ? 'selected' : ''}>Alt + 1~5 / X</option>
-                <option value="Ctrl+Alt" ${config.hudHotkeyModifier === 'Ctrl+Alt' ? 'selected' : ''}>Ctrl+Alt + 1~5 / X</option>
-                <option value="Shift+Alt" ${config.hudHotkeyModifier === 'Shift+Alt' ? 'selected' : ''}>Shift+Alt + 1~5 / X</option>
-              </select>
+              <div class="sp-select ios-select-wrap" id="selHudHotkeyMod"></div>
             </div>
             <label class="ios-row">
               <div class="ios-row-text">
@@ -711,14 +729,7 @@ export class DataSetupModal {
               <div class="ios-row-text">
                 <div class="ios-row-label">${escapeHtml(t('settings.elevFilterLabel'))}</div>
               </div>
-              <select class="ios-select" id="selElevationFilter">
-                <option value="all" ${elevationFilter === 'all' ? 'selected' : ''}>${escapeHtml(t('settings.elevAll'))}</option>
-                <option value="elevated" ${elevationFilter === 'elevated' ? 'selected' : ''}>${escapeHtml(isUndergroundView ? t('settings.elevHighSewer') : t('settings.elevHighSurface'))}</option>
-                <option value="indoor" ${elevationFilter === 'indoor' ? 'selected' : ''}>${escapeHtml(isUndergroundView ? t('settings.elevIndoorSewer') : t('settings.elevIndoorSurface'))}</option>
-                <option value="ground" ${elevationFilter === 'ground' ? 'selected' : ''}>${escapeHtml(t('settings.elevGround'))}</option>
-                <option value="low" ${elevationFilter === 'low' ? 'selected' : ''}>${escapeHtml(isUndergroundView ? t('settings.elevLowSewer') : t('settings.elevLowSurface'))}</option>
-                <option value="unknown" ${elevationFilter === 'unknown' ? 'selected' : ''}>${escapeHtml(t('settings.elevUnknown'))}</option>
-              </select>
+              <div class="sp-select ios-select-wrap" id="selElevationFilter"></div>
             </div>
             <div class="ios-row">
               <div class="ios-row-text">
@@ -745,14 +756,7 @@ export class DataSetupModal {
               <div class="ios-row-text">
                 <div class="ios-row-label">${escapeHtml(t('settings.trailDuration'))}</div>
               </div>
-              <select class="ios-select" id="selTrailMinutes">
-                ${[5, 8, 10, 15]
-                  .map(
-                    (m) =>
-                      `<option value="${m}" ${config.trailWindowMinutes === m ? 'selected' : ''}>${escapeHtml(t('settings.trailMinutes', { m }))}</option>`,
-                  )
-                  .join('')}
-              </select>
+              <div class="sp-select ios-select-wrap" id="selTrailMinutes"></div>
             </div>
             <div class="ios-row">
               <div class="ios-row-text">
@@ -825,11 +829,7 @@ export class DataSetupModal {
               <div class="ios-row-text">
                 <div class="ios-row-label">${escapeHtml(t('settings.captureBackend'))}</div>
               </div>
-              <select class="ios-select" id="selCaptureBackend">
-                <option value="auto" ${config.captureBackend === 'auto' ? 'selected' : ''}>${escapeHtml(t('settings.captureAuto'))}</option>
-                <option value="gdi" ${config.captureBackend === 'gdi' ? 'selected' : ''}>${escapeHtml(t('settings.captureGdi'))}</option>
-                <option value="wgc" ${config.captureBackend === 'wgc' ? 'selected' : ''} ${diagnostic !== null && !diagnostic.wgcSupported ? 'disabled' : ''}>${escapeHtml(t('settings.captureWgc'))}</option>
-              </select>
+              <div class="sp-select ios-select-wrap" id="selCaptureBackend"></div>
             </div>
           </div>
         </div>
@@ -900,14 +900,13 @@ export class DataSetupModal {
         `;
       };
 
+      const uiScalePct = Math.round((config.uiScale ?? 1.0) * 100);
       const accentDotsHtml = ACCENT_PRESETS.map((p) => {
         const active = config.accentPreset === p.id;
         return `
           <button type="button" class="ios-accent-dot ${active ? 'active' : ''}" data-accent-preset="${p.id}" title="${escapeHtml(t(p.labelKey))}" style="--dot-color:${p.swatch};"></button>
         `;
       }).join('');
-
-      const curLocale = config.locale ?? 'auto';
 
       return `
         <div class="ios-group-block">
@@ -939,12 +938,7 @@ export class DataSetupModal {
               <div class="ios-row-text">
                 <div class="ios-row-label">${escapeHtml(t('settings.languageLabel'))}</div>
               </div>
-              <select class="ios-select" id="selAppLocale">
-                <option value="auto" ${curLocale === 'auto' ? 'selected' : ''}>${escapeHtml(t('settings.languageAuto'))}</option>
-                <option value="zh-CN" ${curLocale === 'zh-CN' ? 'selected' : ''}>简体中文</option>
-                <option value="zh-TW" ${curLocale === 'zh-TW' ? 'selected' : ''}>繁體中文</option>
-                <option value="en-US" ${curLocale === 'en-US' ? 'selected' : ''}>English</option>
-              </select>
+              <div class="sp-select ios-select-wrap" id="selAppLocale"></div>
             </div>
             <div class="ios-row">
               <div class="ios-row-text">
@@ -960,6 +954,16 @@ export class DataSetupModal {
                 <div class="ios-row-label">${escapeHtml(t('settings.accentLabel'))}</div>
               </div>
               <div class="ios-accent-row">${accentDotsHtml}</div>
+            </div>
+            <div class="ios-row">
+              <div class="ios-row-text">
+                <div class="ios-row-label">${escapeHtml(t('settings.uiScaleLabel'))}</div>
+              </div>
+              <div class="ios-slider-wrap">
+                <input type="range" class="dp-range ios-range" id="rngUiScale" min="50" max="150" step="5" value="${uiScalePct}" />
+                <span class="ios-slider-val" id="txtUiScale">${uiScalePct}%</span>
+                <button type="button" class="ios-scale-reset" id="btnResetUiScale" ${uiScalePct === 100 ? 'disabled' : ''}>${escapeHtml(t('settings.uiScaleReset'))}</button>
+              </div>
             </div>
           </div>
         </div>
@@ -1148,7 +1152,12 @@ export class DataSetupModal {
 
       <div class="ios-group-block">
         <div class="ios-group-title">${escapeHtml(t('settings.backupGroup'))}</div>
-        <div class="ios-group-card">${historyRowsHtml}</div>
+        <div class="ios-group-card">
+          ${progress.storageStatus && progress.storageStatus !== 'normal'
+            ? `<div class="ios-row"><div class="ios-row-sub">${escapeHtml(t(`progress.${progress.storageStatus}`))}</div></div>`
+            : ''}
+          ${historyRowsHtml}
+        </div>
       </div>
 
       <div class="ios-group-block">
@@ -1234,10 +1243,18 @@ export class DataSetupModal {
       });
     });
 
-    this.el.querySelector('#selRadarRotate')?.addEventListener('change', (e) => {
-      const val = (e.currentTarget as HTMLSelectElement).value === 'true';
-      this.callbacks.onToggleRadarRotate(val);
-    });
+    this.mountSelect(
+      'selRadarRotate',
+      t('settings.radarOrientation'),
+      [
+        { value: 'false', label: t('settings.radarNorthUp') },
+        { value: 'true', label: t('settings.radarHeadingUp') },
+      ],
+      config.radarRotateWithHeading ? 'true' : 'false',
+      (val) => {
+        this.callbacks.onToggleRadarRotate(val === 'true');
+      },
+    );
 
     this.bindDebouncedSlider('#rngRadarOpacity', '#txtRadarOpacity', (v) => `${v}%`, (v) => {
       this.callbacks.onChangeRadarOpacity(v / 100);
@@ -1260,19 +1277,33 @@ export class DataSetupModal {
       },
     );
 
-    this.el.querySelector('#selHudMaxItems')?.addEventListener('change', (e) => {
-      const val = Number((e.currentTarget as HTMLSelectElement).value);
-      if (Number.isFinite(val)) this.callbacks.onChangeHudMaxItems(val);
-    });
+    this.mountSelect(
+      'selHudMaxItems',
+      t('settings.hudMaxItems'),
+      [1, 2, 3, 4, 5].map((n) => ({ value: String(n), label: t('settings.hudItemsUnit', { n }) })),
+      String(config.hudMaxItems),
+      (val) => {
+        const n = Number(val);
+        if (Number.isFinite(n)) this.callbacks.onChangeHudMaxItems(n);
+      },
+    );
 
     this.el.querySelector('#chkNavAutoNext')?.addEventListener('change', (e) => {
       this.callbacks.onToggleNavAutoNext(Boolean((e.currentTarget as HTMLInputElement).checked));
     });
 
-    this.el.querySelector('#selHudDeferredMode')?.addEventListener('change', (e) => {
-      const mode = (e.currentTarget as HTMLSelectElement).value as HudDeferredMode;
-      this.callbacks.onChangeHudDeferredMode(mode);
-    });
+    this.mountSelect(
+      'selHudDeferredMode',
+      t('settings.hudDeferredLabel'),
+      [
+        { value: 'hide', label: t('settings.hudDeferredHide') },
+        { value: 'demote', label: t('settings.hudDeferredDemote') },
+      ],
+      config.hudDeferredMode,
+      (val) => {
+        this.callbacks.onChangeHudDeferredMode(val as HudDeferredMode);
+      },
+    );
 
     this.el.querySelector('#chkHudHotkeyEnabled')?.addEventListener('change', (e) => {
       this.callbacks.onToggleHudHotkeyEnabled(Boolean((e.currentTarget as HTMLInputElement).checked));
@@ -1286,20 +1317,48 @@ export class DataSetupModal {
       this.callbacks.onOpenProjectGithub();
     });
 
-    this.el.querySelector('#selQuickPeekMode')?.addEventListener('change', (e) => {
-      const mode = (e.currentTarget as HTMLSelectElement).value as QuickPeekMode;
-      this.callbacks.onChangeQuickPeekMode(mode);
-    });
+    this.mountSelect(
+      'selQuickPeekMode',
+      t('settings.quickPeekModeLabel'),
+      [
+        { value: 'hold', label: t('settings.quickPeekHold') },
+        { value: 'toggle', label: t('settings.quickPeekToggle') },
+      ],
+      config.quickPeekMode ?? 'hold',
+      (val) => {
+        this.callbacks.onChangeQuickPeekMode(val as QuickPeekMode);
+      },
+    );
 
-    this.el.querySelector('#selAppLocale')?.addEventListener('change', (e) => {
-      const loc = (e.currentTarget as HTMLSelectElement).value as LocalePreference;
-      this.callbacks.onChangeLocale(loc);
-    });
+    this.mountSelect(
+      'selAppLocale',
+      t('settings.languageLabel'),
+      [
+        { value: 'auto', label: t('settings.languageAuto') },
+        { value: 'zh-CN', label: '简体中文' },
+        { value: 'zh-TW', label: '繁體中文' },
+        { value: 'en-US', label: 'English' },
+      ],
+      config.locale ?? 'auto',
+      (val) => {
+        this.callbacks.onChangeLocale(val as LocalePreference);
+      },
+    );
 
-    this.el.querySelector('#selHudHotkeyMod')?.addEventListener('change', (e) => {
-      const mod = (e.currentTarget as HTMLSelectElement).value as HudHotkeyModifier;
-      this.callbacks.onChangeHudHotkeyModifier(mod);
-    });
+    this.mountSelect(
+      'selHudHotkeyMod',
+      t('settings.hudHotkeyMod'),
+      [
+        { value: 'Alt', label: 'Alt + 1~5 / X' },
+        { value: 'Ctrl+Alt', label: 'Ctrl+Alt + 1~5 / X' },
+        { value: 'Shift+Alt', label: 'Shift+Alt + 1~5 / X' },
+      ],
+      config.hudHotkeyModifier,
+      (val) => {
+        this.callbacks.onChangeHudHotkeyModifier(val as HudHotkeyModifier);
+      },
+      !config.hudHotkeyEnabled,
+    );
 
     this.el.querySelector('#chkHudDualScreen')?.addEventListener('change', (e) => {
       this.callbacks.onToggleHudDualScreen(Boolean((e.currentTarget as HTMLInputElement).checked));
@@ -1314,10 +1373,33 @@ export class DataSetupModal {
       this.callbacks.onToggleShowElevationBadges(Boolean((e.currentTarget as HTMLInputElement).checked));
     });
 
-    this.el.querySelector('#selElevationFilter')?.addEventListener('change', (e) => {
-      const filter = (e.currentTarget as HTMLSelectElement).value as ElevationFilter;
-      this.callbacks.onChangeElevationFilter(filter);
-    });
+    this.mountSelect(
+      'selElevationFilter',
+      t('settings.elevFilterLabel'),
+      [
+        { value: 'all', label: t('settings.elevAll') },
+        {
+          value: 'elevated',
+          label: opts.isUndergroundView ? t('settings.elevHighSewer') : t('settings.elevHighSurface'),
+        },
+        {
+          value: 'indoor',
+          label: opts.isUndergroundView
+            ? t('settings.elevIndoorSewer')
+            : t('settings.elevIndoorSurface'),
+        },
+        { value: 'ground', label: t('settings.elevGround') },
+        {
+          value: 'low',
+          label: opts.isUndergroundView ? t('settings.elevLowSewer') : t('settings.elevLowSurface'),
+        },
+        { value: 'unknown', label: t('settings.elevUnknown') },
+      ],
+      opts.elevationFilter,
+      (val) => {
+        this.callbacks.onChangeElevationFilter(val as ElevationFilter);
+      },
+    );
 
     this.bindDebouncedSlider('#rngWindowOpacity', '#txtWindowOpacity', (v) => `${v}%`, (v) => {
       this.callbacks.onChangeWindowOpacity(v / 100);
@@ -1327,10 +1409,16 @@ export class DataSetupModal {
       this.callbacks.onToggleShowTrail(Boolean((e.currentTarget as HTMLInputElement).checked));
     });
 
-    this.el.querySelector('#selTrailMinutes')?.addEventListener('change', (e) => {
-      const mins = Number((e.currentTarget as HTMLSelectElement).value);
-      if (Number.isFinite(mins)) this.callbacks.onChangeTrailWindow(mins);
-    });
+    this.mountSelect(
+      'selTrailMinutes',
+      t('settings.trailDuration'),
+      [5, 8, 10, 15].map((m) => ({ value: String(m), label: t('settings.trailMinutes', { m }) })),
+      String(config.trailWindowMinutes),
+      (val) => {
+        const mins = Number(val);
+        if (Number.isFinite(mins)) this.callbacks.onChangeTrailWindow(mins);
+      },
+    );
 
     this.el.querySelector('#btnClearTrail')?.addEventListener('click', () => {
       this.callbacks.onClearTrail();
@@ -1349,10 +1437,23 @@ export class DataSetupModal {
       this.callbacks.onToggleAutoSync(Boolean((e.currentTarget as HTMLInputElement).checked));
     });
 
-    this.el.querySelector('#selCaptureBackend')?.addEventListener('change', (e) => {
-      const mode = (e.currentTarget as HTMLSelectElement).value as CaptureBackendMode;
-      void this.callbacks.onChangeCaptureBackend(mode);
-    });
+    this.mountSelect(
+      'selCaptureBackend',
+      t('settings.captureBackend'),
+      [
+        { value: 'auto', label: t('settings.captureAuto') },
+        { value: 'gdi', label: t('settings.captureGdi') },
+        {
+          value: 'wgc',
+          label: t('settings.captureWgc'),
+          disabled: opts.diagnostic !== null && !opts.diagnostic.wgcSupported,
+        },
+      ],
+      config.captureBackend,
+      (val) => {
+        void this.callbacks.onChangeCaptureBackend(val as CaptureBackendMode);
+      },
+    );
 
     this.el.querySelector('#btnOpenDiagnosticModal')?.addEventListener('click', () => {
       this.cancelRecording(true);
@@ -1391,6 +1492,30 @@ export class DataSetupModal {
           this.callbacks.onChangeAccentPreset(preset);
         }
       });
+    });
+
+    const rngUiScale = this.el.querySelector<HTMLInputElement>('#rngUiScale');
+    const txtUiScale = this.el.querySelector<HTMLElement>('#txtUiScale');
+    const btnResetUiScale = this.el.querySelector<HTMLButtonElement>('#btnResetUiScale');
+    if (rngUiScale) {
+      // Preview percentage live while dragging and commit zoom on release so the thumb never jumps under the pointer.
+      rngUiScale.addEventListener('input', () => {
+        const pct = Number(rngUiScale.value);
+        if (txtUiScale) txtUiScale.textContent = `${pct}%`;
+        if (btnResetUiScale) btnResetUiScale.disabled = pct === 100;
+      });
+      rngUiScale.addEventListener('change', () => {
+        const pct = Number(rngUiScale.value);
+        if (Number.isFinite(pct)) {
+          this.callbacks.onChangeUiScale(pct / 100);
+        }
+      });
+    }
+    btnResetUiScale?.addEventListener('click', () => {
+      if (rngUiScale) rngUiScale.value = '100';
+      if (txtUiScale) txtUiScale.textContent = '100%';
+      btnResetUiScale.disabled = true;
+      this.callbacks.onChangeUiScale(1.0);
     });
 
     // Tab: data

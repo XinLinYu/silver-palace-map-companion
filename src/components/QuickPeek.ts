@@ -88,8 +88,16 @@ export class QuickPeekOverlay {
   }
 
   private async init(): Promise<void> {
+    let receivedUpdate = false;
     await listen<QuickPeekPayload>('quick-peek-updated', (ev) => {
-      this.payload = ev.payload;
+      receivedUpdate = true;
+      const current = this.payload;
+      const next = ev.payload;
+      if (current.visible && next.visible && current.mode === 'hold' && next.mode === 'hold'
+        && current.image && current.image === next.image && current.markerId === next.markerId
+        && current.entryId === next.entryId && current.sourceKind === next.sourceKind
+        && this.cardEl.querySelector('#peekImg')) return;
+      this.payload = next;
       this.render();
     });
 
@@ -118,7 +126,8 @@ export class QuickPeekOverlay {
       if (boot.packRevision) {
         setPackAssetRevision(boot.packRevision);
       }
-      this.payload = boot.payload;
+      // A slow locale load must not hide a preview opened after the bootstrap snapshot.
+      if (!receivedUpdate) this.payload = boot.payload;
       this.render();
     } catch (err) {
       console.error('[QuickPeek] bootstrap failed:', err);

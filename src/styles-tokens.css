@@ -1,8 +1,8 @@
 :root {
   color-scheme: dark;
   --app-opacity: 0.96;
-  --sidebar-w: 332px;
-  --detail-w: 336px;
+  --sidebar-w: 364px;
+  --detail-w: 368px;
 
   /* Minimalist Flat Matte Dark Palette */
   --bg-void: #0e1015;

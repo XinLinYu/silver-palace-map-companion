@@ -1,5 +1,6 @@
 import 'leaflet/dist/leaflet.css';
 import './styles.css';
+import { CollectionPanel, type MobileShareInfo } from './components/CollectionPanel';
 
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
@@ -12,12 +13,15 @@ import {
   CALIBRATION_GUIDE_STEPS,
   FEATURE_GUIDE_STEPS,
   FeatureGuide,
+  getGuideStepIdsBeforeVersion,
+  getGuideStepsAddedInVersion,
   getUnseenCalibrationEntryGuideSteps,
   getUnseenCalibrationGuideSteps,
   getUnseenGuideSteps,
   type FeatureGuideStep,
   type SpotlightTargetRect,
 } from './components/FeatureGuide';
+import { WhatsNewModal } from './components/WhatsNewModal';
 import { QuickFilterBar } from './components/QuickFilterBar';
 import {
   MAX_CUSTOM_FILTER_PRESETS,
@@ -76,6 +80,7 @@ import type {
   PlayerPosePayload,
   ProgressSummary,
   QuickPeekMode,
+  RoutePlan,
   ThemeChangedPayload,
   ThemeMode,
   TrackingAvailabilityPayload,
@@ -105,6 +110,7 @@ export class SilverPalaceApp {
     quickPeekMode: 'hold',
     locale: 'auto',
     onlyWithPassword: false,
+    onlyDeferred: false,
     quickFilterCollapsed: false,
     customFilterPresets: [],
     autoSyncViewport: true,
@@ -116,6 +122,7 @@ export class SilverPalaceApp {
     showElevationBadges: true,
     alwaysOnTop: true,
     windowOpacity: 0.96,
+    uiScale: 1.0,
     activePackDir: null,
     onlineCacheMode: true,
     hiddenItemIds: [...DEFAULT_HIDDEN_REFRESHABLE_ITEMS],
@@ -156,7 +163,6 @@ export class SilverPalaceApp {
   private hiddenItemSet = new Set<string>(DEFAULT_HIDDEN_REFRESHABLE_ITEMS);
   private elevationFilter: ElevationFilter = 'all';
   private onlyWithPassword = false;
-  private onlyDeferred = false;
   private navigationState: NavigationStatePayload = createEmptyNavigationState();
   private pack: PackData | null = null;
   private markerById = new Map<string, MarkerRecord>();
@@ -192,7 +198,7 @@ export class SilverPalaceApp {
   private dismissedUnavailableEpisode = -1;
   private updateStatus: UpdateStatusPayload = {
     state: 'idle',
-    currentVersion: '1.3.3',
+    currentVersion: '1.4.0',
     latestVersion: null,
     notes: null,
     pubDate: null,
@@ -203,6 +209,9 @@ export class SilverPalaceApp {
     stagedPath: null,
     checkedAtMs: null,
   };
+  private currentAppVersion = '1.4.0';
+  private pendingWhatsNewVersion: string | null = null;
+  private activeRoute: RoutePlan | null = null;
   private packUpdateStatus: PackUpdateStatusPayload = {
     state: 'idle',
     currentRef: null,
@@ -224,6 +233,8 @@ export class SilverPalaceApp {
   private hotkeyWarning: string | null = null;
   private hudHotkeyWarning: string | null = null;
   private diagnosticSnapshot: TrackingDiagnosticSnapshot | null = null;
+  private mobileShareInfo: MobileShareInfo | null = null;
+  private lastPhoneShareBarKey = '';
   private boxSelectedIds: string[] = [];
 
   private statusTimer: number | null = null;
@@ -262,6 +273,7 @@ export class SilverPalaceApp {
   private mapEmptyStateEl!: HTMLElement;
   private sidebarEl!: HTMLElement;
   private quickFilterBarEl!: HTMLElement;
+  private phoneShareBarEl!: HTMLElement;
   private topHudStackEl!: HTMLElement;
   private statusBannerEl!: HTMLElement;
   private modalToastBannerEl!: HTMLElement;
@@ -277,11 +289,13 @@ export class SilverPalaceApp {
   private mapCanvas!: MapCanvas;
   private toolbar!: TopToolbar;
   private sidebar!: SidebarFilter;
+  private collection!: CollectionPanel;
   private quickFilterBar!: QuickFilterBar;
   private detailPopover!: DetailPopover;
   private setupModal!: DataSetupModal;
   private diagnosticModalHostEl!: HTMLElement;
   private diagnosticModal: DiagnosticCalibrationModal | null = null;
+  private whatsNewModal!: WhatsNewModal;
   private featureGuide!: FeatureGuide;
   private topHudResizeObs: ResizeObserver | null = null;
 
@@ -309,6 +323,7 @@ export class SilverPalaceApp {
             <div class="quick-filter-lane">
               <div class="quick-filter-bar" id="quickFilterBar" hidden></div>
             </div>
+            <div class="phone-share-bar" id="phoneShareBar" hidden></div>
             <div class="top-hud-stack" id="topHudStack">
               <div class="floor-bar" id="floorBar" hidden></div>
               <div class="active-nav-bar" id="activeNavBar" hidden></div>
@@ -329,6 +344,7 @@ export class SilverPalaceApp {
         </div>
         <div id="setupModalHost" hidden></div>
         <div id="diagnosticModalHost" hidden></div>
+        <div id="whatsNewModalHost" hidden></div>
         <div id="featureGuideHost" hidden></div>
         <div class="modal-toast-banner" id="modalToastBanner"></div>
       </div>
@@ -340,6 +356,7 @@ export class SilverPalaceApp {
     this.mapEmptyStateEl = root.querySelector('#mapEmptyState')!;
     this.sidebarEl = root.querySelector('#sidebar')!;
     this.quickFilterBarEl = root.querySelector('#quickFilterBar')!;
+    this.phoneShareBarEl = root.querySelector('#phoneShareBar')!;
     this.topHudStackEl = root.querySelector('#topHudStack')!;
     this.statusBannerEl = root.querySelector('#statusBanner')!;
     this.modalToastBannerEl = root.querySelector('#modalToastBanner')!;
@@ -357,6 +374,7 @@ export class SilverPalaceApp {
         this.updateTopHudCollisionOffset();
       });
       this.topHudResizeObs.observe(this.quickFilterBarEl);
+      this.topHudResizeObs.observe(this.phoneShareBarEl);
       this.topHudResizeObs.observe(this.topHudStackEl);
     }
 
@@ -395,6 +413,9 @@ export class SilverPalaceApp {
       if (this.setupModal?.isRecordingHotkey()) {
         return;
       }
+      if (this.whatsNewModal?.isVisible()) {
+        return;
+      }
       if (this.featureGuide?.handleKeydown(e)) {
         return;
       }
@@ -417,6 +438,14 @@ export class SilverPalaceApp {
         this.renderEmptyState();
         this.renderToolbar();
         this.resumeDeferredStarNudge(1200);
+        return;
+      }
+      if (this.collection?.dismissModal()) {
+        e.preventDefault();
+        return;
+      }
+      if (this.collection?.close()) {
+        e.preventDefault();
         return;
       }
       if (this.toolbar.dismissOpenPopovers()) {
@@ -691,6 +720,19 @@ export class SilverPalaceApp {
       },
     });
 
+    this.collection = new CollectionPanel(
+      this.sidebarEl,
+      this.mapCanvas,
+      msg => this.showStatusBanner(msg),
+      info => {
+        this.mobileShareInfo = info;
+        this.renderPhoneShareBar();
+      },
+      route => {
+        this.activeRoute = route;
+        this.renderActiveNavBar();
+      },
+    );
     this.detailPopover = new DetailPopover(root.querySelector('#detailPopover')!, {
       onClose: () => {
         this.clearSelectedMarkerFast();
@@ -733,7 +775,9 @@ export class SilverPalaceApp {
         this.renderModal();
         this.renderEmptyState();
         this.renderToolbar();
-        if (!this.startupOnboardingAttempted && this.pack && !this.selftestMode) {
+        if (this.pendingWhatsNewVersion && this.pack && !this.selftestMode) {
+          this.scheduleAutoFeatureGuide();
+        } else if (!this.startupOnboardingAttempted && this.pack && !this.selftestMode) {
           this.scheduleAutoFeatureGuide();
         }
         this.resumeDeferredStarNudge(1200);
@@ -768,6 +812,11 @@ export class SilverPalaceApp {
       onChangeAccentPreset: (preset) => {
         this.applyTheme(this.config.themeMode, preset);
         void this.patchConfig({ accentPreset: preset });
+      },
+      onChangeUiScale: (uiScale) => {
+        const clamped = Math.round(Math.min(1.5, Math.max(0.5, uiScale)) * 100) / 100;
+        document.documentElement.style.setProperty('--ui-scale', String(clamped));
+        void this.patchConfig({ uiScale: clamped });
       },
       onChangeCaptureBackend: async (mode) => {
         await this.changeCaptureBackend(mode);
@@ -1015,6 +1064,57 @@ export class SilverPalaceApp {
 
     this.diagnosticModalHostEl = root.querySelector('#diagnosticModalHost')!;
 
+    this.whatsNewModal = new WhatsNewModal(root.querySelector('#whatsNewModalHost')!, {
+      onConfirm: (confirmedVersion) => {
+        this.pendingWhatsNewVersion = null;
+        if (!this.selftestMode) {
+          const olderIds = getGuideStepIdsBeforeVersion(confirmedVersion);
+          for (const id of this.config.seenGuideIds ?? []) {
+            this.localSeenGuideIds.add(id);
+          }
+          for (const id of olderIds) {
+            this.localSeenGuideIds.add(id);
+          }
+          const mergedSeen = Array.from(this.localSeenGuideIds);
+          this.config.lastSeenAppVersion = confirmedVersion;
+          this.config.seenGuideIds = mergedSeen;
+          void this.patchConfig(
+            {
+              lastSeenAppVersion: confirmedVersion,
+              seenGuideIds: mergedSeen,
+            },
+            false,
+          );
+
+          const upgradeSteps = getGuideStepsAddedInVersion(confirmedVersion, mergedSeen);
+          if (upgradeSteps.length > 0 && this.pack && !this.miniPillMode) {
+            this.startupOnboardingAttempted = true;
+            this.clearGuideChainTimer();
+            this.guideChainTimer = window.setTimeout(() => {
+              this.guideChainTimer = null;
+              if (
+                this.selftestMode ||
+                !this.pack ||
+                this.modalVisible ||
+                this.miniPillMode ||
+                this.diagnosticModal?.isVisible() ||
+                this.whatsNewModal.isVisible() ||
+                this.featureGuide.isVisible()
+              ) {
+                return;
+              }
+              this.openFeatureGuide(false, upgradeSteps, false);
+            }, 190);
+          } else {
+            this.renderToolbar();
+            this.resumeDeferredStarNudge(1200);
+          }
+        } else {
+          this.renderToolbar();
+        }
+      },
+    });
+
     this.featureGuide = new FeatureGuide(root.querySelector('#featureGuideHost')!, {
       getConfig: () => this.config,
       resolveMapMarkerTarget: (opts): SpotlightTargetRect | null => {
@@ -1068,7 +1168,21 @@ export class SilverPalaceApp {
           }
           return;
         }
-        if (!step.requireSidebarLegend) return;
+        if (step.collectionGuideMode) {
+          if (this.guideRestoreState === null) {
+            this.guideRestoreState = {
+              sidebarCollapsed: this.sidebarCollapsed,
+              sidebarTab: this.sidebar.getActiveTab(),
+            };
+          }
+          if (this.sidebarCollapsed) {
+            this.setSidebarCollapsed(false);
+          }
+          this.collection.setGuideDemoMode(step.collectionGuideMode);
+          return;
+        }
+        this.collection.setGuideDemoMode(null);
+        if (!step.requireSidebarLegend && !step.requireSidebarOpen) return;
         if (this.guideRestoreState === null) {
           this.guideRestoreState = {
             sidebarCollapsed: this.sidebarCollapsed,
@@ -1078,7 +1192,7 @@ export class SilverPalaceApp {
         if (this.sidebarCollapsed) {
           this.setSidebarCollapsed(false);
         }
-        if (this.sidebar.getActiveTab() !== 'legend') {
+        if (step.requireSidebarLegend && this.sidebar.getActiveTab() !== 'legend') {
           this.sidebar.setActiveTab('legend');
         }
       },
@@ -1089,6 +1203,7 @@ export class SilverPalaceApp {
         this.featureGuideTriggeredAuto = false;
 
         this.mapCanvas.clearGuideMarkerShowcase();
+        this.collection.setGuideDemoMode(null);
         if (this.guideRestoreState) {
           const prev = this.guideRestoreState;
           this.guideRestoreState = null;
@@ -1186,12 +1301,12 @@ export class SilverPalaceApp {
 
   private setSidebarCollapsed(collapsed: boolean): void {
     this.sidebarCollapsed = collapsed;
-    this.sidebarEl.classList.toggle('collapsed', collapsed);
-    this.appShell.classList.toggle('sidebar-collapsed', collapsed);
     if (!collapsed && this.sidebarDirty) {
       this.sidebarDirty = false;
       this.renderSidebar();
     }
+    this.sidebarEl.classList.toggle('collapsed', collapsed);
+    this.appShell.classList.toggle('sidebar-collapsed', collapsed);
     this.renderToolbar();
     requestAnimationFrame(() => this.updateTopHudCollisionOffset());
   }
@@ -1269,6 +1384,7 @@ export class SilverPalaceApp {
     this.renderToolbar();
     this.applyTrackingAvailability(ev.trackingAvailability);
     this.mapCanvas.updatePlayerPose(ev.playerPose, ev.centerOnPlayer);
+    this.collection.onPlayerPose();
     this.mapCanvas.invalidateSize();
     this.mapCanvas.renderMarkersAndTrackSync();
 
@@ -1603,13 +1719,16 @@ export class SilverPalaceApp {
     });
 
     await listen<PlayerPosePayload>('player-pose-updated', (ev) => {
+      if (ev.payload.teleported) this.collection.teleport();
       this.mapCanvas.updatePlayerPose(ev.payload, false);
+      this.collection.onPlayerPose();
     }, { target: 'main' });
 
     await listen<PlayerPosePayload>('center-on-player', (ev) => {
       const pose = ev.payload;
       if (pose.matched && pose.latLng) {
         this.mapCanvas.updatePlayerPose(pose, true);
+        this.collection.onPlayerPose();
         if (pose.targetKind === 'indoor' && pose.sceneId) {
           const loc = getResolvedLocale();
           const sc = this.pack?.indoor.scenes.find((s) => s.id === pose.sceneId);
@@ -1699,7 +1818,8 @@ export class SilverPalaceApp {
       const next = ev.payload;
       const mergedSeen = this.mergeSeenGuideIdsMonotonic(next.seenGuideIds);
       this.config = mergedSeen ? { ...next, seenGuideIds: mergedSeen } : next;
-      const prevHidden = this.hiddenItemSet;
+      // Sidebar clicks already changed hiddenItemSet when the config event arrives before the IPC response.
+      const prevHidden = new Set(prev.hiddenItemIds);
       const nextHidden = new Set(next.hiddenItemIds);
       let hiddenChanged = prevHidden.size !== nextHidden.size;
       if (!hiddenChanged) {
@@ -1711,9 +1831,9 @@ export class SilverPalaceApp {
         }
       }
       this.hiddenItemSet = nextHidden;
-      const prevElev = this.elevationFilter;
+      const prevElev = prev.elevationFilter ?? 'all';
       this.elevationFilter = next.elevationFilter ?? 'all';
-      const prevPwd = this.onlyWithPassword;
+      const prevPwd = Boolean(prev.onlyWithPassword);
       this.onlyWithPassword = Boolean(next.onlyWithPassword);
       const localeChanged = prev.locale !== next.locale && Boolean(next.locale);
       if (localeChanged) {
@@ -1726,6 +1846,13 @@ export class SilverPalaceApp {
       if (prev.windowOpacity !== next.windowOpacity) {
         document.documentElement.style.setProperty('--app-opacity', String(next.windowOpacity));
       }
+      if (prev.uiScale !== next.uiScale) {
+        document.documentElement.style.setProperty('--ui-scale', String(next.uiScale ?? 1.0));
+        requestAnimationFrame(() => {
+          this.mapCanvas.invalidateSize();
+          this.updateTopHudCollisionOffset();
+        });
+      }
       if (
         prev.showPlayerTrail !== next.showPlayerTrail ||
         prev.trailWindowMinutes !== next.trailWindowMinutes
@@ -1735,6 +1862,7 @@ export class SilverPalaceApp {
 
       const markersChanged =
         hiddenChanged ||
+        prev.onlyDeferred !== next.onlyDeferred ||
         prev.hideCollected !== next.hideCollected ||
         prev.showElevationBadges !== next.showElevationBadges ||
         prevElev !== this.elevationFilter ||
@@ -1748,6 +1876,7 @@ export class SilverPalaceApp {
         JSON.stringify(next.customFilterPresets ?? []);
       if (
         hiddenChanged ||
+        prev.onlyDeferred !== next.onlyDeferred ||
         prevElev !== this.elevationFilter ||
         prevPwd !== this.onlyWithPassword ||
         customPresetsChanged
@@ -1814,6 +1943,9 @@ export class SilverPalaceApp {
     this.hotkeyWarning = data.hotkeyWarning;
     this.hudHotkeyWarning = data.hudHotkeyWarning ?? null;
     this.selftestMode = data.selftestMode;
+    this.currentAppVersion = data.currentAppVersion || data.updateStatus?.currentVersion || '1.4.0';
+    this.pendingWhatsNewVersion =
+      !this.selftestMode && data.upgradedFromVersion ? this.currentAppVersion : null;
     if (data.updateStatus) {
       this.updateStatus = data.updateStatus;
     }
@@ -1831,6 +1963,7 @@ export class SilverPalaceApp {
       this.suppressSessionMarkTracking = false;
     }
     document.documentElement.style.setProperty('--app-opacity', String(this.config.windowOpacity));
+    document.documentElement.style.setProperty('--ui-scale', String(this.config.uiScale ?? 1.0));
 
     this.mapCanvas.setTrailDisplayOptions(
       this.config.showPlayerTrail,
@@ -1857,6 +1990,7 @@ export class SilverPalaceApp {
 
     if (data.playerPose) {
       this.mapCanvas.updatePlayerPose(data.playerPose, false);
+      this.collection.onPlayerPose();
     }
 
     if (data.navigationState) {
@@ -1867,7 +2001,9 @@ export class SilverPalaceApp {
 
     this.renderAll();
 
-    if (this.hotkeyWarning) {
+    if (data.progress.storageStatus && data.progress.storageStatus !== 'normal') {
+      this.showStatusBanner(t(`progress.${data.progress.storageStatus}`));
+    } else if (this.hotkeyWarning) {
       this.showStatusBanner(this.hotkeyWarning);
     } else if (this.hudHotkeyWarning && this.config.hudHotkeyEnabled) {
       this.showStatusBanner(this.hudHotkeyWarning);
@@ -2004,8 +2140,31 @@ export class SilverPalaceApp {
       this.modalVisible ||
       this.miniPillMode ||
       this.diagnosticModal?.isVisible() ||
+      this.whatsNewModal?.isVisible() ||
       this.featureGuide?.isVisible()
     ) {
+      return;
+    }
+    if (this.pendingWhatsNewVersion) {
+      const ver = this.pendingWhatsNewVersion;
+      this.guideAutoTimer = window.setTimeout(() => {
+        this.guideAutoTimer = null;
+        if (
+          this.selftestMode ||
+          !this.pack ||
+          this.modalVisible ||
+          this.miniPillMode ||
+          this.diagnosticModal?.isVisible() ||
+          this.whatsNewModal?.isVisible() ||
+          this.featureGuide?.isVisible() ||
+          !this.pendingWhatsNewVersion
+        ) {
+          return;
+        }
+        this.toolbar.dismissOpenPopovers();
+        this.whatsNewModal.show(ver, false);
+        this.renderToolbar();
+      }, 260);
       return;
     }
     const unseen = getUnseenGuideSteps(this.config.seenGuideIds ?? []);
@@ -2021,6 +2180,7 @@ export class SilverPalaceApp {
         this.modalVisible ||
         this.miniPillMode ||
         this.diagnosticModal?.isVisible() ||
+        this.whatsNewModal?.isVisible() ||
         this.featureGuide?.isVisible()
       ) {
         return;
@@ -2084,6 +2244,9 @@ export class SilverPalaceApp {
     this.lastAppliedProgressSig = sig;
     const prevSet = this.collectedSet;
     const nextSet = new Set(summary.collectedIds);
+    if (summary.storageStatus === 'backupFailed' && this.progress.storageStatus !== 'backupFailed') {
+      this.showStatusBanner(t('progress.backupFailed'));
+    }
     this.progress = summary;
     this.collectedSet = nextSet;
 
@@ -2136,9 +2299,17 @@ export class SilverPalaceApp {
     this.onlyWithPassword = Boolean(this.config.onlyWithPassword);
     this.applyTheme(this.config.themeMode ?? 'dark', this.config.accentPreset ?? 'cobalt');
     document.documentElement.style.setProperty('--app-opacity', String(this.config.windowOpacity));
+    document.documentElement.style.setProperty('--ui-scale', String(this.config.uiScale ?? 1.0));
+    if (patch.uiScale !== undefined) {
+      requestAnimationFrame(() => {
+        this.mapCanvas.invalidateSize();
+        this.updateTopHudCollisionOffset();
+      });
+    }
     if (!rerender) return;
 
     const affectsMarkers =
+      patch.onlyDeferred !== undefined ||
       patch.hideCollected !== undefined ||
       patch.hiddenItemIds !== undefined ||
       patch.showElevationBadges !== undefined ||
@@ -2146,6 +2317,7 @@ export class SilverPalaceApp {
       patch.onlyWithPassword !== undefined ||
       patch.activePackDir !== undefined;
     const affectsSidebar =
+      patch.onlyDeferred !== undefined ||
       patch.hiddenItemIds !== undefined ||
       patch.elevationFilter !== undefined ||
       patch.onlyWithPassword !== undefined ||
@@ -2559,12 +2731,11 @@ export class SilverPalaceApp {
   private applyFilterPreset(preset: FilterPreset): void {
     if (!this.pack) return;
     if (preset === 'deferred') {
-      this.onlyDeferred = !this.onlyDeferred;
-      this.renderSidebar();
-      this.syncMapState();
+      const onlyDeferred = !this.config.onlyDeferred;
+      void this.patchConfig({ onlyDeferred });
       const count = Object.keys(this.progress.deferred).length;
       this.showStatusBanner(
-        this.onlyDeferred
+        onlyDeferred
           ? count > 0
             ? t('toast.onlyDeferredOn', { count })
             : t('toast.onlyDeferredEmpty')
@@ -2573,7 +2744,6 @@ export class SilverPalaceApp {
       return;
     }
 
-    this.onlyDeferred = false;
     const allItemIds = new Set<string>();
     for (const m of this.pack.markers) allItemIds.add(m.itemId);
 
@@ -2589,7 +2759,7 @@ export class SilverPalaceApp {
       }
     }
 
-    void this.patchConfig({ hiddenItemIds: hidden });
+    void this.patchConfig({ hiddenItemIds: hidden, onlyDeferred: false });
   }
 
   private saveCustomFilterPreset(rawName: string): void {
@@ -2615,11 +2785,11 @@ export class SilverPalaceApp {
   private applyCustomFilterPreset(presetId: string): void {
     const preset = (this.config.customFilterPresets ?? []).find((p) => p.id === presetId);
     if (!preset) return;
-    this.onlyDeferred = false;
     this.hiddenItemSet = new Set(preset.hiddenItemIds);
     this.elevationFilter = preset.elevationFilter;
     this.onlyWithPassword = Boolean(preset.onlyWithPassword);
     void this.patchConfig({
+      onlyDeferred: false,
       hiddenItemIds: [...preset.hiddenItemIds],
       elevationFilter: preset.elevationFilter,
       onlyWithPassword: Boolean(preset.onlyWithPassword),
@@ -2672,6 +2842,8 @@ export class SilverPalaceApp {
       }
       this.mapCanvas?.refreshLocale();
       this.diagnosticModal?.refreshLocale();
+      this.whatsNewModal?.refreshLocale();
+      this.renderPhoneShareBar();
       this.renderAll();
       if (this.boxSelectedIds.length > 0) {
         this.renderBoxSelectBar();
@@ -2734,23 +2906,78 @@ export class SilverPalaceApp {
     requestAnimationFrame(() => this.updateTopHudCollisionOffset());
   }
 
+  private renderPhoneShareBar(): void {
+    if (!this.phoneShareBarEl) return;
+    const info = this.mobileShareInfo;
+    const origin = info?.address ? (info.origin ?? `http://${info.address}`) : null;
+    if (!origin) {
+      if (this.lastPhoneShareBarKey === '' && this.phoneShareBarEl.hidden) return;
+      this.lastPhoneShareBarKey = '';
+      this.phoneShareBarEl.hidden = true;
+      this.phoneShareBarEl.innerHTML = '';
+      this.updateTopHudCollisionOffset();
+      return;
+    }
+    const barKey = `${origin}|${info?.paired ? 1 : 0}|${getResolvedLocale()}`;
+    if (barKey === this.lastPhoneShareBarKey && !this.phoneShareBarEl.hidden) return;
+    this.lastPhoneShareBarKey = barKey;
+    const addrTip = `${origin} · ${t('run.shareBarTip')}`;
+    this.phoneShareBarEl.hidden = false;
+    this.phoneShareBarEl.innerHTML = `
+      <button type="button" class="phone-share-addr" id="btnPhoneShareAddr" title="${escapeHtml(addrTip)}">
+        <span class="phone-share-dot ${info?.paired ? 'is-paired' : ''}" aria-hidden="true"></span>
+        ${iconHtml('monitor', 14)}
+        <span class="phone-share-url">${escapeHtml(origin)}</span>
+      </button>
+      <button type="button" class="phone-share-stop" id="btnPhoneShareStop" title="${escapeHtml(t('run.stop'))}">${escapeHtml(t('run.stop'))}</button>
+    `;
+    this.phoneShareBarEl.querySelector('#btnPhoneShareAddr')?.addEventListener('click', () => {
+      if (this.sidebarCollapsed) {
+        this.setSidebarCollapsed(false);
+      }
+      this.collection.openPhone();
+    });
+    this.phoneShareBarEl.querySelector('#btnPhoneShareStop')?.addEventListener('click', () => {
+      void this.collection.stopShare();
+    });
+    requestAnimationFrame(() => this.updateTopHudCollisionOffset());
+  }
+
   private updateTopHudCollisionOffset(): void {
     if (!this.mapStageEl || !this.quickFilterBarEl || !this.topHudStackEl) return;
-    if (this.quickFilterBarEl.hidden) {
-      this.mapStageEl.style.setProperty('--top-hud-extra-y', '0px');
-      return;
-    }
-    const qfRect = this.quickFilterBarEl.getBoundingClientRect();
+    const shareVisible = Boolean(this.phoneShareBarEl && !this.phoneShareBarEl.hidden);
+    const shareRect = shareVisible ? this.phoneShareBarEl.getBoundingClientRect() : null;
+    const hasShare = Boolean(shareRect && shareRect.width > 0 && shareRect.height > 0);
+    const shareBlockH = hasShare ? Math.ceil(shareRect!.height + 8) : 0;
+    this.mapStageEl.style.setProperty('--share-bar-h', `${shareBlockH}px`);
+
+    const qfVisible = !this.quickFilterBarEl.hidden;
+    const qfRect = qfVisible ? this.quickFilterBarEl.getBoundingClientRect() : null;
+    const hasQf = Boolean(qfRect && qfRect.width > 0 && qfRect.height > 0);
+
+    // If QuickFilterBar and top-right PhoneShareBar would overlap horizontally, drop QuickFilterBar below PhoneShareBar.
+    const qfExtraY =
+      hasShare && hasQf && qfRect!.right + 10 > shareRect!.left ? shareBlockH : 0;
+    this.mapStageEl.style.setProperty('--qf-extra-y', `${qfExtraY}px`);
+
     const hudRect = this.topHudStackEl.getBoundingClientRect();
-    if (qfRect.width <= 0 || hudRect.width <= 0) {
+    if ((!hasQf && !hasShare) || hudRect.width <= 0) {
       this.mapStageEl.style.setProperty('--top-hud-extra-y', '0px');
       return;
     }
-    // Check horizontal overlap between left-aligned QuickFilterBar and EVERY visible topHudStack child
+    // Check horizontal overlap between QuickFilterBar / PhoneShareBar and EVERY visible topHudStack child
     // (respecting left-aligned #floorBar vs centered #activeNavBar / #poseUnavailableToast / #statusBanner)
-    let overlaps = false;
+    let extraY = 0;
     let hasVisibleChild = false;
     const children = this.topHudStackEl.children;
+    const checkOverlap = (childLeft: number, childRight: number) => {
+      if (hasQf && qfRect!.right + 10 > childLeft && qfRect!.left < childRight + 10) {
+        extraY = Math.max(extraY, Math.ceil(qfExtraY + qfRect!.height + 8));
+      }
+      if (hasShare && shareRect!.left - 10 < childRight && shareRect!.right + 10 > childLeft) {
+        extraY = Math.max(extraY, shareBlockH);
+      }
+    };
     for (let i = 0; i < children.length; i++) {
       const el = children[i] as HTMLElement;
       if (el.hidden) continue;
@@ -2762,17 +2989,13 @@ export class SilverPalaceApp {
       const childLeft = isLeftAligned
         ? hudRect.left
         : hudRect.left + Math.max(0, (hudRect.width - r.width) / 2);
-      if (qfRect.right + 10 > childLeft) {
-        overlaps = true;
-        break;
-      }
+      checkOverlap(childLeft, childLeft + r.width);
     }
     if (!hasVisibleChild) {
       const defaultChildW = Math.min(360, hudRect.width);
       const centeredLeft = hudRect.left + Math.max(0, (hudRect.width - defaultChildW) / 2);
-      overlaps = qfRect.right + 10 > centeredLeft;
+      checkOverlap(centeredLeft, centeredLeft + defaultChildW);
     }
-    const extraY = overlaps ? Math.ceil(qfRect.height + 8) : 0;
     this.mapStageEl.style.setProperty('--top-hud-extra-y', `${extraY}px`);
   }
 
@@ -2803,7 +3026,10 @@ export class SilverPalaceApp {
       return;
     }
     const loc = getResolvedLocale();
-    const navKey = `${loc}|${nav.markerId}|${nav.name}|${nav.stage}|${nav.floorLabel ?? ''}|${nav.passwords[0] ?? ''}`;
+    const returning = nav.stageSubtext === '返回地表后继续追踪';
+    const r = this.activeRoute && this.activeRoute.running && this.activeRoute.remaining.length > 0 ? this.activeRoute : null;
+    const rKey = r ? `${r.remaining.length}:${r.meters}` : '';
+    const navKey = `${loc}|${nav.markerId}|${nav.name}|${nav.stage}|${returning}|${nav.floorLabel ?? ''}|${nav.passwords[0] ?? ''}|${rKey}`;
     if (navKey === this.lastActiveNavBarKey && !this.activeNavBarEl.hidden) {
       return;
     }
@@ -2818,7 +3044,7 @@ export class SilverPalaceApp {
       null,
     );
     const locFloor = nav.floorLabel ? localizeFloor(nav.floorLabel, loc) : '';
-    const stageText =
+    const stageText = returning ? t('hud.stageReturnSurface') :
       nav.stage === 'to_sewer_entry'
         ? t('hud.stageToSewer')
         : nav.stage === 'switch_floor'
@@ -2826,8 +3052,11 @@ export class SilverPalaceApp {
             ? t('hud.stageReturnSurface')
             : t('hud.stageSwitchFloor', { floor: locFloor || nav.stageLabel })
           : '';
+    const routePill = r
+      ? `<span class="active-nav-route-pill">${iconHtml('route', 12)}<span>${escapeHtml(t('hud.routeRemain', { count: r.remaining.length }))}</span></span>`
+      : '';
     const stagePill =
-      nav.stage !== 'direct' && stageText
+      stageText
         ? `<span class="active-nav-stage">${escapeHtml(stageText)}</span>`
         : '';
     const pwdPill =
@@ -2837,6 +3066,7 @@ export class SilverPalaceApp {
     this.activeNavBarEl.innerHTML = `
       <button type="button" class="active-nav-main" id="btnJumpActiveNav" title="${escapeHtml(t('map.activeNavJumpTip'))}">
         <span class="active-nav-ico">${iconHtml('navigation', 14)}</span>
+        ${routePill}
         <span class="active-nav-kicker">${escapeHtml(t('hud.stageDirect'))}</span>
         <span class="active-nav-name">${escapeHtml(localizedNavName)}</span>
         ${stagePill}
@@ -2960,12 +3190,10 @@ export class SilverPalaceApp {
         reason: deferred ? reason : null,
       });
       const progressChanged = this.applyProgress(summary);
-      let clearedOnlyDeferred = false;
-      if (!deferred && this.onlyDeferred && Object.keys(this.progress.deferred).length === 0) {
-        this.onlyDeferred = false;
-        clearedOnlyDeferred = true;
+      if (!deferred && this.config.onlyDeferred && Object.keys(this.progress.deferred).length === 0) {
+        await this.patchConfig({ onlyDeferred: false });
       }
-      if (progressChanged || clearedOnlyDeferred) {
+      if (progressChanged) {
         this.renderAll();
       }
       if (deferred) {
@@ -3095,6 +3323,7 @@ export class SilverPalaceApp {
       this.modalVisible ||
       this.miniPillMode ||
       Boolean(this.diagnosticModal?.isVisible()) ||
+      Boolean(this.whatsNewModal?.isVisible()) ||
       Boolean(this.featureGuide?.isVisible()) ||
       !this.lightboxEl.hidden ||
       !this.undoToastEl.hidden ||
@@ -3342,7 +3571,9 @@ export class SilverPalaceApp {
   }
 
   private syncMapState(): void {
-    this.mapCanvas.setDeferredState(this.progress.deferred, this.onlyDeferred);
+    this.collection?.update(this.pack, this.progress, this.collectedSet, this.hiddenItemSet,
+      this.elevationFilter, this.onlyWithPassword, this.config.onlyDeferred, this.searchQuery.trim() ? this.searchMatchIdSet : null);
+    this.mapCanvas.setDeferredState(this.progress.deferred, this.config.onlyDeferred);
     this.mapCanvas.updateState({
       collectedIds: this.collectedSet,
       hiddenItemIds: this.hiddenItemSet,
@@ -3381,6 +3612,7 @@ export class SilverPalaceApp {
         this.miniPillMode ||
         this.modalVisible ||
         Boolean(this.diagnosticModal?.isVisible()) ||
+        Boolean(this.whatsNewModal?.isVisible()) ||
         this.featureGuide?.isVisible(),
     });
   }
@@ -3396,7 +3628,7 @@ export class SilverPalaceApp {
       collectedIds: this.collectedSet,
       hiddenItemIds: this.hiddenItemSet,
       deferredMap: this.progress.deferred,
-      onlyDeferred: this.onlyDeferred,
+      onlyDeferred: this.config.onlyDeferred,
       elevationFilter: this.elevationFilter,
       onlyWithPassword: this.onlyWithPassword,
       customPresets: this.config.customFilterPresets ?? [],
@@ -3762,6 +3994,7 @@ function computeProgressSignature(summary: ProgressSummary): string {
     h2 = Math.imul(h2 ^ (n >>> 0), 0x85ebca6b);
   };
 
+  mixStr(summary.storageStatus ?? 'normal');
   const ids = summary.collectedIds;
   mixNum(ids.length);
   for (let i = 0; i < ids.length; i++) mixStr(ids[i]);

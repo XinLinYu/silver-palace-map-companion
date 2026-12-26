@@ -1,7 +1,10 @@
+mod crystals;
 pub mod diagnostics;
 pub mod hotkey_win32;
 pub mod minimap_tracker;
 pub mod navigation;
+mod routes;
+mod mobile;
 pub mod pack_loader;
 pub mod proximity_hud;
 pub mod screen_capture;
@@ -34,7 +37,7 @@ use pack_loader::{
     try_resolve_local_pack_asset, PackData, PackUpdateStatusPayload,
 };
 use proximity_hud::{
-    build_quick_peek_payload, matches_elevation_filter, resolve_marker_elevation, HudGeometry,
+    build_quick_peek_payload, matches_elevation_filter, matches_item_filter, resolve_marker_elevation, HudGeometry,
     ProximityEngine, ProximityHudPayload, QuickPeekPayload, HUD_DEFAULT_MAX_HEIGHT,
     HUD_DEFAULT_WIDTH, HUD_MAX_HEIGHT, HUD_MAX_WIDTH, HUD_MIN_HEIGHT, HUD_MIN_WIDTH,
 };
@@ -52,7 +55,7 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use storage::{
     aspect_bucket_key, load_config, load_progress, normalize_elevation_filter,
-    normalize_hud_hotkey_modifier, normalize_locale, save_config, save_progress, AppConfig,
+    normalize_hud_hotkey_modifier, normalize_locale, save_config, AppConfig,
     ConfigPatch, ImportSummary, MinimapRoiCalibration, ProgressStore, ProgressSummary, WindowRect,
 };
 use tauri::menu::{Menu, MenuItem};
@@ -180,6 +183,44 @@ pub struct RadarFloorInfo {
     pub h: u32,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RadarRouteStop {
+    pub id: String,
+    pub lat: f64,
+    pub lng: f64,
+    pub scene_id: Option<String>,
+    pub floor_id: Option<String>,
+    pub is_entry: bool,
+    pub num: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RadarRoutePayload {
+    pub active: bool,
+    pub mode: String,
+    pub remaining_count: usize,
+    pub total_count: usize,
+    pub remaining_crystals: u32,
+    pub meters: u32,
+    pub stops: Vec<RadarRouteStop>,
+}
+
+impl RadarRoutePayload {
+    pub fn inactive() -> Self {
+        Self {
+            active: false,
+            mode: "shortest".to_string(),
+            remaining_count: 0,
+            total_count: 0,
+            remaining_crystals: 0,
+            meters: 0,
+            stops: Vec::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RadarBootstrapPayload {
@@ -204,6 +245,7 @@ pub struct RadarBootstrapPayload {
     pub player_pose: PlayerPosePayload,
     pub tracking_availability: TrackingAvailabilityPayload,
     pub navigation_state: NavigationStatePayload,
+    pub route: RadarRoutePayload,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -257,6 +299,13 @@ pub struct AppState {
     pub tracker: Mutex<MinimapTrackerCore>,
     pub availability: Mutex<TrackingAvailabilityTracker>,
     pub navigation: Mutex<NavigationEngine>,
+    route_save: Mutex<()>,
+    mobile: Mutex<Option<mobile::Service>>,
+    pub mobile_wake: Arc<tokio::sync::Notify>,
+    pub mobile_progress_rev: AtomicU64,
+    pub mobile_route_rev: AtomicU64,
+    pub mobile_nav_rev: AtomicU64,
+    pub mobile_pack_rev: AtomicU64,
     pub last_nav_emitted: Mutex<NavigationStatePayload>,
     pub proximity_hud: Mutex<ProximityEngine>,
     pub update_status: Mutex<UpdateStatusPayload>,
@@ -305,6 +354,33 @@ pub struct AppState {
     >,
     pub selftest_mode: bool,
     pub selftest_overlay_lock: AtomicBool,
+    pub upgraded_from_version: Option<String>,
+}
+
+impl AppState {
+    pub fn bump_mobile_progress(&self) {
+        self.mobile_progress_rev.fetch_add(1, Ordering::Release);
+        self.mobile_wake.notify_waiters();
+    }
+
+    pub fn bump_mobile_route(&self) {
+        self.mobile_route_rev.fetch_add(1, Ordering::Release);
+        self.mobile_wake.notify_waiters();
+    }
+
+    pub fn bump_mobile_nav(&self) {
+        self.mobile_nav_rev.fetch_add(1, Ordering::Release);
+        self.mobile_wake.notify_waiters();
+    }
+
+    pub fn bump_mobile_pack(&self) {
+        self.mobile_pack_rev.fetch_add(1, Ordering::Release);
+        self.mobile_wake.notify_waiters();
+    }
+
+    pub fn notify_mobile_pose(&self) {
+        self.mobile_wake.notify_waiters();
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -521,6 +597,8 @@ pub struct AppBootstrapPayload {
     pub hotkey_warning: Option<String>,
     pub hud_hotkey_warning: Option<String>,
     pub selftest_mode: bool,
+    pub current_app_version: String,
+    pub upgraded_from_version: Option<String>,
     pub player_pose: PlayerPosePayload,
     pub tracking_availability: TrackingAvailabilityPayload,
     pub navigation_state: NavigationStatePayload,
@@ -588,6 +666,14 @@ fn refresh_pack_route(state: &AppState, cfg: &AppConfig) {
     if let Ok(mut guard) = state.pack_route.lock() {
         *guard = snap;
     }
+    let pack = state.pack.lock().ok().and_then(|p| p.clone());
+    if let Some(pack) = pack {
+        if let Ok(progress) = state.progress.lock() {
+            if let Ok(mut nav) = state.navigation.lock() {
+                nav.advance_route(&pack, &progress);
+            }
+        }
+    }
 }
 
 /// Attempts to recover a valid local map pack from `active_pack_dir`, `pack-cache`,
@@ -606,6 +692,7 @@ fn try_recover_local_fallback_pack(app: &AppHandle) -> Option<Arc<PackData>> {
     if let Ok(mut guard) = state.pack.lock() {
         *guard = Some(pack_arc.clone());
     }
+    state.bump_mobile_pack();
     if let Ok(mut st_guard) = state.pack_update_status.lock() {
         st_guard.current_ref = read_installed_pack_ref(Path::new(&pack_arc.pack_dir));
         st_guard.total_markers = Some(total_markers);
@@ -2222,17 +2309,24 @@ fn resolve_snapshot_for_quick_peek(app: &AppHandle) -> ProximityHudPayload {
     cached
 }
 
-fn hide_quick_peek_overlay(app: &AppHandle) {
+fn hide_quick_peek_overlay(app: &AppHandle, expected: Option<u64>) {
     let state = app.state::<AppState>();
-    let was_vis = state.peek_visible.swap(false, Ordering::SeqCst);
-    state.peek_session_seq.fetch_add(1, Ordering::SeqCst);
-    if let Ok(mut guard) = state.last_peek_payload.lock() {
-        guard.visible = false;
-        let _ = app.emit_to("peek", "quick-peek-updated", guard.clone());
+    let Ok(mut guard) = state.last_peek_payload.lock() else { return };
+    if expected.is_some_and(|id| state.peek_session_seq.load(Ordering::SeqCst) != id) {
+        return;
     }
+    let was_vis = state.peek_visible.swap(false, Ordering::SeqCst);
+    let closed = state.peek_session_seq.fetch_add(1, Ordering::SeqCst) + 1;
+    guard.visible = false;
+    let _ = app.emit_to("peek", "quick-peek-updated", guard.clone());
+    drop(guard);
     if was_vis {
         let app_c = app.clone();
         let _ = app.run_on_main_thread(move || {
+            let st = app_c.state::<AppState>();
+            if st.peek_session_seq.load(Ordering::SeqCst) != closed {
+                return;
+            }
             if let Some(peek_win) = app_c.get_webview_window("peek") {
                 if peek_win.is_visible().unwrap_or(false) {
                     hide_hud_window_cleanly(&peek_win);
@@ -2242,13 +2336,16 @@ fn hide_quick_peek_overlay(app: &AppHandle) {
     }
 }
 
-fn show_quick_peek_overlay(app: &AppHandle, payload: QuickPeekPayload, aot: bool) {
+fn show_quick_peek_overlay(app: &AppHandle, payload: QuickPeekPayload, aot: bool, seq: u64) {
     let state = app.state::<AppState>();
-    state.peek_visible.store(true, Ordering::SeqCst);
-    if let Ok(mut guard) = state.last_peek_payload.lock() {
-        *guard = payload.clone();
+    let Ok(mut guard) = state.last_peek_payload.lock() else { return };
+    if state.peek_session_seq.load(Ordering::SeqCst) != seq {
+        return;
     }
+    state.peek_visible.store(true, Ordering::SeqCst);
+    *guard = payload.clone();
     let _ = app.emit_to("peek", "quick-peek-updated", payload);
+    drop(guard);
     let app_c = app.clone();
     let _ = app.run_on_main_thread(move || {
         let st = app_c.state::<AppState>();
@@ -2273,10 +2370,15 @@ fn handle_hotkey_quick_peek(app: &AppHandle) {
         let cfg = snapshot_config(&state);
         let is_toggle = cfg.quick_peek_mode.eq_ignore_ascii_case("toggle");
         if is_toggle && state.peek_visible.load(Ordering::Relaxed) {
-            hide_quick_peek_overlay(&app_clone);
+            hide_quick_peek_overlay(&app_clone, None);
             return;
         }
 
+        let seq = state.peek_session_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let mut hold = hotkey_win32::PeekHold::default();
+        if !is_toggle {
+            hold.released(is_hotkey_main_vk_down(&cfg.hotkey_quick_peek), true);
+        }
         let snap = resolve_snapshot_for_quick_peek(&app_clone);
         let payload = build_quick_peek_payload(
             &snap,
@@ -2284,8 +2386,7 @@ fn handle_hotkey_quick_peek(app: &AppHandle) {
             &cfg.hotkey_quick_peek,
             true,
         );
-        let seq = state.peek_session_seq.fetch_add(1, Ordering::SeqCst) + 1;
-        show_quick_peek_overlay(&app_clone, payload, cfg.always_on_top);
+        show_quick_peek_overlay(&app_clone, payload, cfg.always_on_top, seq);
 
         if !is_toggle {
             let spec = cfg.hotkey_quick_peek.clone();
@@ -2294,24 +2395,24 @@ fn handle_hotkey_quick_peek(app: &AppHandle) {
                 // Brief grace period so instant tap doesn't flicker before rendering
                 tokio::time::sleep(std::time::Duration::from_millis(80)).await;
                 let max_ticks = 850u32; // ~30s safety cap
-                for _ in 0..max_ticks {
+                let mut fallback_ticks = 0;
+                loop {
                     let st = app_poll.state::<AppState>();
-                    if !st.peek_visible.load(Ordering::Relaxed)
-                        || st.peek_session_seq.load(Ordering::Relaxed) != seq
+                    if !st.peek_visible.load(Ordering::Acquire)
+                        || st.peek_session_seq.load(Ordering::Acquire) != seq
                     {
                         return;
                     }
-                    if !is_hotkey_main_vk_down(&spec) {
-                        hide_quick_peek_overlay(&app_poll);
+                    let down = is_hotkey_main_vk_down(&spec);
+                    let fallback = hold.needs_fallback() && !down && hotkey_win32::peek_modifiers_down(&spec);
+                    if fallback {
+                        fallback_ticks += 1;
+                    }
+                    if hold.released(down, fallback) || fallback_ticks >= max_ticks {
+                        hide_quick_peek_overlay(&app_poll, Some(seq));
                         return;
                     }
                     tokio::time::sleep(std::time::Duration::from_millis(35)).await;
-                }
-                let st = app_poll.state::<AppState>();
-                if st.peek_visible.load(Ordering::Relaxed)
-                    && st.peek_session_seq.load(Ordering::Relaxed) == seq
-                {
-                    hide_quick_peek_overlay(&app_poll);
                 }
             });
         }
@@ -2493,6 +2594,17 @@ fn build_radar_data_payload(state: &AppState) -> RadarDataUpdatePayload {
 
     let hidden_set: HashSet<&str> = cfg.hidden_item_ids.iter().map(String::as_str).collect();
     let elev_filter = normalize_elevation_filter(&cfg.elevation_filter);
+    let active_route_ids: HashSet<String> = state
+        .navigation
+        .lock()
+        .ok()
+        .and_then(|nav| {
+            nav.route
+                .as_ref()
+                .filter(|r| r.running)
+                .map(|r| r.remaining.iter().cloned().collect())
+        })
+        .unwrap_or_default();
 
     let mut floors = Vec::new();
     let mut sewer_entries = Vec::new();
@@ -2524,14 +2636,15 @@ fn build_radar_data_payload(state: &AppState) -> RadarDataUpdatePayload {
             if progress.collected_ids.contains(&m.id) {
                 continue;
             }
-            if hidden_set.contains(m.item_id.as_str()) {
-                continue;
-            }
-            if cfg.only_with_password && m.passwords.is_empty() {
+            let in_route = active_route_ids.contains(&m.id);
+            let is_deferred = progress.deferred.contains_key(&m.id);
+            if !in_route
+                && !matches_item_filter(&cfg, m, is_deferred, hidden_set.contains(m.item_id.as_str()))
+            {
                 continue;
             }
             let elev = resolve_marker_elevation(m, &progress.elevation_overrides);
-            if !matches_elevation_filter(&elev.level, &elev_filter) {
+            if !in_route && !cfg.only_deferred && !matches_elevation_filter(&elev.level, &elev_filter) {
                 continue;
             }
             let (lat, lng, scene_id, floor_id) = if let Some(ind) = &m.indoor {
@@ -2557,7 +2670,7 @@ fn build_radar_data_payload(state: &AppState) -> RadarDataUpdatePayload {
                 elevation_level: elev.level,
                 elevation_short_label: elev.short_label,
                 passwords: m.passwords.clone(),
-                is_deferred: progress.deferred.contains_key(&m.id),
+                is_deferred,
             });
         }
     }
@@ -2611,6 +2724,17 @@ fn emit_radar_markers_delta(app: &AppHandle, affected_ids: &[String]) {
     };
     let hidden_set: HashSet<&str> = cfg.hidden_item_ids.iter().map(String::as_str).collect();
     let elev_filter = normalize_elevation_filter(&cfg.elevation_filter);
+    let active_route_ids: HashSet<String> = state
+        .navigation
+        .lock()
+        .ok()
+        .and_then(|nav| {
+            nav.route
+                .as_ref()
+                .filter(|r| r.running)
+                .map(|r| r.remaining.iter().cloned().collect())
+        })
+        .unwrap_or_default();
 
     let mut remove_ids = Vec::new();
     let mut upsert = Vec::new();
@@ -2620,15 +2744,22 @@ fn emit_radar_markers_delta(app: &AppHandle, affected_ids: &[String]) {
                 remove_ids.push(id.clone());
                 continue;
             };
+            let in_route = active_route_ids.contains(&m.id);
+            let is_deferred = progress.deferred.contains_key(&m.id);
             if progress.collected_ids.contains(&m.id)
-                || hidden_set.contains(m.item_id.as_str())
-                || (cfg.only_with_password && m.passwords.is_empty())
+                || (!in_route
+                    && !matches_item_filter(
+                        &cfg,
+                        m,
+                        is_deferred,
+                        hidden_set.contains(m.item_id.as_str()),
+                    ))
             {
                 remove_ids.push(id.clone());
                 continue;
             }
             let elev = resolve_marker_elevation(m, &progress.elevation_overrides);
-            if !matches_elevation_filter(&elev.level, &elev_filter) {
+            if !in_route && !cfg.only_deferred && !matches_elevation_filter(&elev.level, &elev_filter) {
                 remove_ids.push(id.clone());
                 continue;
             }
@@ -2655,7 +2786,7 @@ fn emit_radar_markers_delta(app: &AppHandle, affected_ids: &[String]) {
                 elevation_level: elev.level,
                 elevation_short_label: elev.short_label,
                 passwords: m.passwords.clone(),
-                is_deferred: progress.deferred.contains_key(&m.id),
+                is_deferred,
             });
         }
     }
@@ -2669,11 +2800,41 @@ fn emit_radar_markers_delta(app: &AppHandle, affected_ids: &[String]) {
     }
 }
 
+fn emit_radar_route_snapshot(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    let pack_opt = state.pack.lock().ok().and_then(|g| g.clone());
+    let avail_in_room = state
+        .availability
+        .lock()
+        .map(|a| a.status_str() == "in_room")
+        .unwrap_or(false);
+    let pose_opt = state
+        .tracker
+        .lock()
+        .ok()
+        .and_then(|tr| tr.latest_hud_pose(avail_in_room));
+    let route_payload = match pack_opt.as_ref() {
+        Some(pack) => state
+            .navigation
+            .lock()
+            .ok()
+            .map(|nav| routes::build_radar_route_payload(nav.route.as_ref(), pack, pose_opt.as_ref()))
+            .unwrap_or_else(RadarRoutePayload::inactive),
+        None => RadarRoutePayload::inactive(),
+    };
+    let _ = app.emit_to("radar", "radar-route-updated", route_payload);
+}
+
 fn flush_radar_data_if_dirty(app: &AppHandle) {
     let state = app.state::<AppState>();
     if state.radar_data_dirty.swap(false, Ordering::AcqRel) {
         let payload = build_radar_data_payload(&state);
         let _ = app.emit_to("radar", "radar-data-updated", payload);
+    }
+    emit_radar_route_snapshot(app);
+    let nav_payload = state.last_nav_emitted.lock().ok().map(|nav| nav.clone());
+    if let Some(nav_payload) = nav_payload {
+        let _ = app.emit_to("radar", "navigation-state-updated", nav_payload);
     }
 }
 
@@ -2696,6 +2857,7 @@ fn emit_radar_display_settings(app: &AppHandle, cfg: &AppConfig) {
 }
 
 fn resolve_and_emit_navigation_state(app: &AppHandle, force_emit: bool) -> NavigationStatePayload {
+    routes::publish(app);
     let state = app.state::<AppState>();
 
     // Zero-allocation 8 Hz fast-path when no target is pinned and last emitted state is already inactive
@@ -2754,6 +2916,9 @@ fn resolve_and_emit_navigation_state(app: &AppHandle, force_emit: bool) -> Navig
         true
     };
 
+    if changed {
+        state.bump_mobile_nav();
+    }
     if changed || force_emit {
         let _ = app.emit_to("main", "navigation-state-updated", next_nav.clone());
         if force_emit || state.radar_visible.load(Ordering::Relaxed) {
@@ -2963,6 +3128,11 @@ fn sync_hud_window_and_hotkeys(app: &AppHandle, force_window_sync: bool) {
         let pack_opt = state.pack.lock().ok().and_then(|g| g.clone());
         match pack_opt.as_ref() {
             Some(pack) => {
+                let route_info = state.navigation.lock().ok().and_then(|nav| {
+                    nav.route
+                        .as_ref()
+                        .and_then(|r| routes::build_hud_route_info(r, pack))
+                });
                 // Strict lock order: `progress` -> `proximity_hud` (borrows ProgressStore with zero clones)
                 let Ok(progress_guard) = state.progress.lock() else {
                     return;
@@ -2970,12 +3140,13 @@ fn sync_hud_window_and_hotkeys(app: &AppHandle, force_window_sync: bool) {
                 let Ok(mut engine) = state.proximity_hud.lock() else {
                     return;
                 };
-                engine.evaluate_with_navigation(
+                engine.evaluate_with_navigation_and_route(
                     pose_opt.as_ref(),
                     pack,
                     &progress_guard,
                     &cfg,
                     if nav_state.active { Some(&nav_state) } else { None },
+                    route_info.as_ref(),
                     true,
                     now,
                 )
@@ -3035,7 +3206,8 @@ fn sync_hud_window_and_hotkeys(app: &AppHandle, force_window_sync: bool) {
     if payload.visible {
         if should_emit || vis_changed || force_window_sync {
             let _ = app.emit_to("hud", "proximity-hud-updated", payload.clone());
-            if state.peek_visible.load(Ordering::Relaxed) {
+            // A held photo belongs to the key press. Live HUD changes must not replace its image.
+            if state.peek_visible.load(Ordering::Acquire) && cfg.quick_peek_mode == "toggle" {
                 let peek_snap =
                     if payload.pinned.is_none() && payload.items.is_empty() && !cfg.hud_enabled {
                         resolve_snapshot_for_quick_peek(app)
@@ -3049,7 +3221,7 @@ fn sync_hud_window_and_hotkeys(app: &AppHandle, force_window_sync: bool) {
                     true,
                 );
                 if let Ok(mut guard) = state.last_peek_payload.lock() {
-                    if *guard != next_peek {
+                    if guard.visible && guard.mode == "toggle" && *guard != next_peek {
                         *guard = next_peek.clone();
                         let _ = app.emit_to("peek", "quick-peek-updated", next_peek);
                     }
@@ -3144,8 +3316,10 @@ fn perform_hud_quick_mark_marker(
             return Ok(store.to_summary());
         }
         let previous_reason = store.deferred.get(&norm).cloned();
-        store.set_collected(&[marker_id.to_string()], true, None);
-        save_progress(&state.data_dir, &store)?;
+        store.commit(&state.data_dir, |s| {
+            s.set_collected(&[marker_id.to_string()], true, None);
+            Ok(())
+        })?;
         (store.to_summary(), elev, previous_reason)
     };
 
@@ -3157,6 +3331,7 @@ fn perform_hud_quick_mark_marker(
         }
     }
 
+    state.bump_mobile_progress();
     handle_progress_mutated_for_navigation(app, None);
     let _ = app.emit_to("main", "progress-synced", summary.clone());
     emit_radar_markers_delta(app, &[marker_id.to_string()]);
@@ -3203,11 +3378,14 @@ fn perform_hud_quick_undo(app: &AppHandle) -> Result<Option<ProgressSummary>, St
             .progress
             .lock()
             .map_err(|_| "进度锁获取失败".to_string())?;
-        store.undo_collection(&marker_id, previous_reason.as_deref());
-        save_progress(&state.data_dir, &store)?;
+        store.commit(&state.data_dir, |s| {
+            s.undo_collection(&marker_id, previous_reason.as_deref());
+            Ok(())
+        })?;
         store.to_summary()
     };
 
+    state.bump_mobile_progress();
     handle_progress_mutated_for_navigation(app, None);
     let _ = app.emit_to("main", "progress-synced", summary.clone());
     emit_radar_markers_delta(app, &[marker_id]);
@@ -3837,6 +4015,7 @@ fn emit_player_pose_targeted(
     to_main: bool,
     to_radar: bool,
 ) {
+    app.state::<AppState>().notify_mobile_pose();
     match (to_main, to_radar) {
         (true, true) => {
             let _ = app.emit_to("main", "player-pose-updated", payload.clone());
@@ -4964,8 +5143,10 @@ fn start_minimap_tracker_loop(app: AppHandle) {
                         let now = now_epoch_ms();
                         let radar_awake = state.radar_visible.load(Ordering::Relaxed);
                         let ui_awake = (main_visible && !is_pill) || radar_awake;
+                        let mut teleport = false;
                         let payload_opt = if let Ok(mut tr) = state.tracker.lock() {
                             let changed = tr.ingest_observation(&match_res, now);
+                            teleport = changed && tr.teleported();
                             if tr.pending_hint().is_none() && next_sleep_ms == 80 {
                                 next_sleep_ms = 125;
                             }
@@ -4989,6 +5170,9 @@ fn start_minimap_tracker_loop(app: AppHandle) {
                             None
                         };
 
+                        if teleport && (!main_visible || is_pill) {
+                            let _ = app.emit_to("main", "route-teleport", ());
+                        }
                         if let Some(payload) = payload_opt {
                             emit_player_pose_targeted(
                                 &app,
@@ -5447,7 +5631,7 @@ async fn expand_main_window_smoothly(
     was_pill: bool,
     sync_on_expand: bool,
 ) -> Result<bool, String> {
-    hide_quick_peek_overlay(&app);
+    hide_quick_peek_overlay(&app, None);
     let state = app.state::<AppState>();
     record_current_external_foreground(&state);
     let (auto_sync, live_track, window_minutes) = state
@@ -6078,6 +6262,8 @@ fn get_initial_state(state: State<'_, AppState>) -> AppBootstrapPayload {
         hotkey_warning,
         hud_hotkey_warning,
         selftest_mode: state.selftest_mode,
+        current_app_version: CURRENT_APP_VERSION.to_string(),
+        upgraded_from_version: state.upgraded_from_version.clone(),
         player_pose,
         tracking_availability,
         navigation_state,
@@ -6354,6 +6540,7 @@ async fn run_pack_update_check_and_apply(app: AppHandle, silent: bool) -> PackUp
             if let Ok(mut guard) = state.pack.lock() {
                 *guard = Some(pack_arc.clone());
             }
+            state.bump_mobile_pack();
             if let Ok(mut cfg_guard) = state.config.lock() {
                 let cfg = Arc::make_mut(&mut *cfg_guard);
                 cfg.active_pack_dir = Some(cache_dir.to_string_lossy().to_string());
@@ -6499,6 +6686,7 @@ async fn install_staged_pack_update(app: AppHandle) -> Result<PackUpdateStatusPa
     if let Ok(mut guard) = state.pack.lock() {
         *guard = Some(pack_arc.clone());
     }
+    state.bump_mobile_pack();
     if let Ok(mut cfg_guard) = state.config.lock() {
         let cfg = Arc::make_mut(&mut *cfg_guard);
         cfg.active_pack_dir = Some(state.cache_dir.to_string_lossy().to_string());
@@ -6916,6 +7104,7 @@ async fn download_online_pack(
     if let Ok(mut guard) = state.pack.lock() {
         *guard = Some(pack_arc.clone());
     }
+    state.bump_mobile_pack();
     if outcome.map_images_changed {
         invalidate_cached_vision_index_files(&state.data_dir);
     }
@@ -6964,6 +7153,7 @@ async fn select_local_pack_dir(
     if let Ok(mut guard) = state.pack.lock() {
         *guard = Some(pack_arc.clone());
     }
+    state.bump_mobile_pack();
     if let Ok(mut idx_guard) = state.vision_index.lock() {
         *idx_guard = None;
     }
@@ -7026,12 +7216,16 @@ fn update_config(
     let capture_backend_changed = patch.capture_backend.is_some();
     let aot_changed = patch.always_on_top;
     let opacity_changed = patch.window_opacity;
+    let ui_scale_changed = patch.ui_scale.map(storage::normalize_ui_scale);
     let route_changed = patch.active_pack_dir.is_some() || patch.online_cache_mode.is_some();
     let theme_changed = patch.theme_mode.is_some() || patch.accent_preset.is_some();
     let locale_changed = patch.locale.is_some();
-    let peek_mode_changed = patch.quick_peek_mode.is_some();
+    let peek_mode_changed = patch.quick_peek_mode.as_ref().is_some_and(|mode| mode != &cfg.quick_peek_mode)
+        || patch.hotkey_quick_peek.as_ref().is_some_and(|key| key != &cfg.hotkey_quick_peek);
     let collapse_mode_changed = patch.collapse_mode.is_some();
-    let radar_markers_changed = patch.hidden_item_ids.is_some()
+    let deferred_view_changed = patch.only_deferred.is_some_and(|v| v != cfg.only_deferred);
+    let radar_markers_changed = deferred_view_changed
+        || patch.hidden_item_ids.is_some()
         || patch.elevation_filter.is_some()
         || patch.only_with_password.is_some();
     let trail_window_changed = patch.trail_window_minutes.is_some_and(|v| v != cfg.trail_window_minutes);
@@ -7176,22 +7370,11 @@ fn update_config(
     if locale_changed {
         let _ = app.emit("locale-changed", cfg.locale.clone());
     }
-    let peek_hotkey_or_mode_changed = peek_mode_changed || hotkeys_changed;
-    if peek_mode_changed
-        && cfg.quick_peek_mode.eq_ignore_ascii_case("hold")
-        && state.peek_visible.load(Ordering::Relaxed)
-        && !is_hotkey_main_vk_down(&cfg.hotkey_quick_peek)
-    {
-        hide_quick_peek_overlay(&app);
-    } else if peek_hotkey_or_mode_changed && state.peek_visible.load(Ordering::Relaxed) {
-        if let Ok(mut guard) = state.last_peek_payload.lock() {
-            guard.mode = cfg.quick_peek_mode.clone();
-            guard.hotkey_label = cfg.hotkey_quick_peek.clone();
-            let _ = app.emit_to("peek", "quick-peek-updated", guard.clone());
-        }
+    if peek_mode_changed {
+        hide_quick_peek_overlay(&app, None);
     }
 
-    if aot_changed.is_some() || opacity_changed.is_some() {
+    if aot_changed.is_some() || opacity_changed.is_some() || ui_scale_changed.is_some() {
         let app_c = app.clone();
         let _ = app.run_on_main_thread(move || {
             let st = app_c.state::<AppState>();
@@ -7238,11 +7421,19 @@ fn update_config(
                     }
                 }
             }
+            if let Some(scale) = ui_scale_changed {
+                if let Some(w) = app_c.get_webview_window("main") {
+                    let _ = w.set_zoom(scale as f64);
+                }
+            }
         });
     }
 
     let out = cfg.clone();
     drop(cfg_guard);
+    if deferred_view_changed {
+        handle_progress_mutated_for_navigation(&app, None);
+    }
     let _ = app.emit_to("main", "config-updated", out.clone());
     if radar_markers_changed || collapse_mode_changed {
         emit_radar_data_snapshot(&app);
@@ -7944,73 +8135,106 @@ fn probe_primary_hotkey(
     }
 }
 
-#[tauri::command]
-fn set_markers_collected(
-    app: AppHandle,
-    state: State<'_, AppState>,
+pub(crate) fn mutate_markers_collected_internal(
+    app: &AppHandle,
     ids: Vec<String>,
     collected: bool,
     snapshot_reason: Option<String>,
     restore_deferred: Option<BTreeMap<String, String>>,
 ) -> Result<ProgressSummary, String> {
+    let state = app.state::<AppState>();
     let summary = {
         let mut store = state
             .progress
             .lock()
             .map_err(|_| "进度锁获取失败".to_string())?;
-        if let (false, Some(reasons)) = (collected, restore_deferred) {
-            for id in &ids {
-                store.undo_collection(id, reasons.get(id).map(String::as_str));
+        store.commit(&state.data_dir, |s| {
+            if let (false, Some(reasons)) = (collected, restore_deferred) {
+                for id in &ids {
+                    s.undo_collection(id, reasons.get(id).map(String::as_str));
+                }
+            } else {
+                s.set_collected(&ids, collected, snapshot_reason.as_deref());
             }
-        } else {
-            store.set_collected(&ids, collected, snapshot_reason.as_deref());
-        }
-        save_progress(&state.data_dir, &store)?;
+            Ok(())
+        })?;
         store.to_summary()
     };
-    handle_progress_mutated_for_navigation(&app, None);
+    state.bump_mobile_progress();
+    handle_progress_mutated_for_navigation(app, None);
     let _ = app.emit_to("main", "progress-synced", summary.clone());
-    emit_radar_markers_delta(&app, &ids);
-    sync_hud_window_and_hotkeys(&app, false);
+    emit_radar_markers_delta(app, &ids);
+    sync_hud_window_and_hotkeys(app, false);
+    Ok(summary)
+}
+
+#[tauri::command]
+fn set_markers_collected(
+    app: AppHandle,
+    ids: Vec<String>,
+    collected: bool,
+    snapshot_reason: Option<String>,
+    restore_deferred: Option<BTreeMap<String, String>>,
+) -> Result<ProgressSummary, String> {
+    mutate_markers_collected_internal(&app, ids, collected, snapshot_reason, restore_deferred)
+}
+
+pub(crate) fn mutate_marker_deferred_internal(
+    app: &AppHandle,
+    id: String,
+    deferred: bool,
+    reason: Option<String>,
+) -> Result<ProgressSummary, String> {
+    let state = app.state::<AppState>();
+    let summary = {
+        let mut store = state
+            .progress
+            .lock()
+            .map_err(|_| "进度锁获取失败".to_string())?;
+        store.commit(&state.data_dir, |s| {
+            s.set_deferred(&id, deferred, reason.as_deref());
+            Ok(())
+        })?;
+        store.to_summary()
+    };
+    state.bump_mobile_progress();
+    handle_progress_mutated_for_navigation(app, if deferred { Some(id.as_str()) } else { None });
+    let _ = app.emit_to("main", "progress-synced", summary.clone());
+    emit_radar_markers_delta(app, &[id]);
+    sync_hud_window_and_hotkeys(app, false);
     Ok(summary)
 }
 
 #[tauri::command]
 fn set_marker_deferred(
     app: AppHandle,
-    state: State<'_, AppState>,
     id: String,
     deferred: bool,
     reason: Option<String>,
 ) -> Result<ProgressSummary, String> {
-    let summary = {
-        let mut store = state
-            .progress
-            .lock()
-            .map_err(|_| "进度锁获取失败".to_string())?;
-        store.set_deferred(&id, deferred, reason.as_deref());
-        save_progress(&state.data_dir, &store)?;
-        store.to_summary()
-    };
-    handle_progress_mutated_for_navigation(&app, if deferred { Some(id.as_str()) } else { None });
-    let _ = app.emit_to("main", "progress-synced", summary.clone());
-    emit_radar_markers_delta(&app, &[id]);
-    sync_hud_window_and_hotkeys(&app, false);
-    Ok(summary)
+    mutate_marker_deferred_internal(&app, id, deferred, reason)
+}
+
+pub(crate) fn pin_navigation_target_internal(
+    app: &AppHandle,
+    marker_id: String,
+) -> Result<NavigationStatePayload, String> {
+    let state = app.state::<AppState>();
+    if let Ok(mut nav) = state.navigation.lock() {
+        nav.pause_route();
+        nav.pin_marker(marker_id, false);
+    }
+    let next = resolve_and_emit_navigation_state(app, true);
+    sync_hud_window_and_hotkeys(app, false);
+    Ok(next)
 }
 
 #[tauri::command]
 fn pin_navigation_target(
     app: AppHandle,
-    state: State<'_, AppState>,
     marker_id: String,
 ) -> Result<NavigationStatePayload, String> {
-    if let Ok(mut nav) = state.navigation.lock() {
-        nav.pin_marker(marker_id, false);
-    }
-    let next = resolve_and_emit_navigation_state(&app, true);
-    sync_hud_window_and_hotkeys(&app, false);
-    Ok(next)
+    pin_navigation_target_internal(&app, marker_id)
 }
 
 #[tauri::command]
@@ -8018,8 +8242,8 @@ fn find_nearest_collectible(app: AppHandle) -> NavigationStatePayload {
     perform_find_nearest_collectible(&app)
 }
 
-#[tauri::command]
-fn skip_navigation_target(app: AppHandle, state: State<'_, AppState>) -> NavigationStatePayload {
+pub(crate) fn skip_navigation_target_internal(app: &AppHandle) -> NavigationStatePayload {
+    let state = app.state::<AppState>();
     let cfg = snapshot_config(&state);
     let avail_status = state
         .availability
@@ -8041,60 +8265,92 @@ fn skip_navigation_target(app: AppHandle, state: State<'_, AppState>) -> Navigat
             }
         }
     }
-    let next = resolve_and_emit_navigation_state(&app, true);
-    sync_hud_window_and_hotkeys(&app, false);
+    let next = resolve_and_emit_navigation_state(app, true);
+    sync_hud_window_and_hotkeys(app, false);
     next
 }
 
 #[tauri::command]
-fn clear_navigation_target(app: AppHandle, state: State<'_, AppState>) -> NavigationStatePayload {
+fn skip_navigation_target(app: AppHandle) -> NavigationStatePayload {
+    skip_navigation_target_internal(&app)
+}
+
+pub(crate) fn clear_navigation_target_internal(app: &AppHandle) -> NavigationStatePayload {
+    let state = app.state::<AppState>();
     if let Ok(mut nav) = state.navigation.lock() {
+        nav.pause_route();
         nav.clear();
     }
-    let next = resolve_and_emit_navigation_state(&app, true);
-    sync_hud_window_and_hotkeys(&app, false);
+    let next = resolve_and_emit_navigation_state(app, true);
+    sync_hud_window_and_hotkeys(app, false);
     next
 }
 
 #[tauri::command]
-fn save_marker_note(
-    app: AppHandle,
-    state: State<'_, AppState>,
+fn clear_navigation_target(app: AppHandle) -> NavigationStatePayload {
+    clear_navigation_target_internal(&app)
+}
+
+pub(crate) fn mutate_marker_note_internal(
+    app: &AppHandle,
     id: String,
     note: String,
 ) -> Result<ProgressSummary, String> {
+    let state = app.state::<AppState>();
     let summary = {
         let mut store = state
             .progress
             .lock()
             .map_err(|_| "进度锁获取失败".to_string())?;
-        store.set_note(&id, note);
-        save_progress(&state.data_dir, &store)?;
+        store.commit(&state.data_dir, |s| {
+            s.set_note(&id, note);
+            Ok(())
+        })?;
         store.to_summary()
     };
-    sync_hud_window_and_hotkeys(&app, false);
+    state.bump_mobile_progress();
+    let _ = app.emit_to("main", "progress-synced", summary.clone());
+    sync_hud_window_and_hotkeys(app, false);
+    Ok(summary)
+}
+
+#[tauri::command]
+fn save_marker_note(
+    app: AppHandle,
+    id: String,
+    note: String,
+) -> Result<ProgressSummary, String> {
+    mutate_marker_note_internal(&app, id, note)
+}
+
+pub(crate) fn mutate_marker_elevation_internal(
+    app: &AppHandle,
+    id: String,
+    level: Option<String>,
+) -> Result<ProgressSummary, String> {
+    let state = app.state::<AppState>();
+    let summary = {
+        let mut store = state
+            .progress
+            .lock()
+            .map_err(|_| "进度锁获取失败".to_string())?;
+        store.commit(&state.data_dir, |s| s.set_elevation_override(&id, level.as_deref()))?;
+        store.to_summary()
+    };
+    state.bump_mobile_progress();
+    let _ = app.emit_to("main", "progress-synced", summary.clone());
+    emit_radar_markers_delta(app, &[id]);
+    sync_hud_window_and_hotkeys(app, false);
     Ok(summary)
 }
 
 #[tauri::command]
 fn save_marker_elevation(
     app: AppHandle,
-    state: State<'_, AppState>,
     id: String,
     level: Option<String>,
 ) -> Result<ProgressSummary, String> {
-    let summary = {
-        let mut store = state
-            .progress
-            .lock()
-            .map_err(|_| "进度锁获取失败".to_string())?;
-        store.set_elevation_override(&id, level.as_deref())?;
-        save_progress(&state.data_dir, &store)?;
-        store.to_summary()
-    };
-    emit_radar_markers_delta(&app, &[id]);
-    sync_hud_window_and_hotkeys(&app, false);
-    Ok(summary)
+    mutate_marker_elevation_internal(&app, id, level)
 }
 
 #[tauri::command]
@@ -8132,10 +8388,11 @@ fn import_progress_json(
             .progress
             .lock()
             .map_err(|_| "进度锁获取失败".to_string())?;
-        let summary = store.import_gucia_json(&raw_json)?;
-        save_progress(&state.data_dir, &store)?;
+        let mut summary = store.commit(&state.data_dir, |s| s.import_gucia_json(&raw_json))?;
+        summary.summary.storage_status = store.storage_status;
         summary
     };
+    state.bump_mobile_progress();
     handle_progress_mutated_for_navigation(&app, None);
     emit_radar_data_snapshot(&app);
     sync_hud_window_and_hotkeys(&app, false);
@@ -8163,10 +8420,10 @@ fn restore_backup_snapshot(
             .progress
             .lock()
             .map_err(|_| "进度锁获取失败".to_string())?;
-        store.restore_snapshot(index)?;
-        save_progress(&state.data_dir, &store)?;
+        store.commit(&state.data_dir, |s| s.restore_snapshot(index))?;
         store.to_summary()
     };
+    state.bump_mobile_progress();
     handle_progress_mutated_for_navigation(&app, None);
     emit_radar_data_snapshot(&app);
     sync_hud_window_and_hotkeys(&app, false);
@@ -8183,13 +8440,20 @@ fn reset_all_progress(
             .progress
             .lock()
             .map_err(|_| "进度锁获取失败".to_string())?;
-        store.reset_all();
-        save_progress(&state.data_dir, &store)?;
+        store.commit(&state.data_dir, |s| {
+            s.reset_all();
+            Ok(())
+        })?;
         store.to_summary()
     };
+    state.bump_mobile_progress();
     if let Ok(mut nav) = state.navigation.lock() {
         nav.clear();
+        nav.route = None;
+        nav.preview = None;
+        nav.route_dirty = true;
     }
+    routes::publish(&app);
     let _ = resolve_and_emit_navigation_state(&app, true);
     emit_radar_data_snapshot(&app);
     sync_hud_window_and_hotkeys(&app, true);
@@ -8246,6 +8510,28 @@ async fn get_radar_initial_state(app: AppHandle) -> Result<RadarBootstrapPayload
             .lock()
             .map(|n| n.clone())
             .unwrap_or_default();
+        let pack_opt = st.pack.lock().ok().and_then(|g| g.clone());
+        let avail_in_room = tracking_availability.status == "in_room";
+        let pose_for_route = st
+            .tracker
+            .lock()
+            .ok()
+            .and_then(|tr| tr.latest_hud_pose(avail_in_room));
+        let route = match pack_opt.as_ref() {
+            Some(pack) => st
+                .navigation
+                .lock()
+                .ok()
+                .map(|nav| {
+                    routes::build_radar_route_payload(
+                        nav.route.as_ref(),
+                        pack,
+                        pose_for_route.as_ref(),
+                    )
+                })
+                .unwrap_or_else(RadarRoutePayload::inactive),
+            None => RadarRoutePayload::inactive(),
+        };
 
         Ok(RadarBootstrapPayload {
             theme_mode: cfg.theme_mode.clone(),
@@ -8269,6 +8555,7 @@ async fn get_radar_initial_state(app: AppHandle) -> Result<RadarBootstrapPayload
             player_pose,
             tracking_availability,
             navigation_state,
+            route,
         })
     })
     .await?
@@ -8936,7 +9223,7 @@ async fn hide_to_tray(app: AppHandle) {
     if let Some((_, is_max, _)) = main_info {
         emit_window_anim(&app, "idle", is_max, 0);
     }
-    hide_quick_peek_overlay(&app);
+    hide_quick_peek_overlay(&app, None);
     sync_hud_window_and_hotkeys(&app, false);
 }
 
@@ -9057,6 +9344,7 @@ async fn selftest_preview_radar(
     pose: Option<PlayerPosePayload>,
     nav: Option<NavigationStatePayload>,
     availability: Option<TrackingAvailabilityPayload>,
+    route: Option<RadarRoutePayload>,
 ) -> Result<bool, String> {
     if !state.selftest_mode {
         return Ok(false);
@@ -9080,6 +9368,11 @@ async fn selftest_preview_radar(
         if let Some(a) = availability {
             let _ = app.emit_to("radar", "tracking-availability-changed", a);
         }
+        let _ = app.emit_to(
+            "radar",
+            "radar-route-updated",
+            route.unwrap_or_else(RadarRoutePayload::inactive),
+        );
     }
 
     let app_c = app.clone();
@@ -9164,6 +9457,65 @@ fn finish_selftest(app: AppHandle, state: State<'_, AppState>, passed: bool, rep
     app.exit(if passed { 0 } else { 2 });
 }
 
+#[tauri::command]
+fn selftest_seed_live_pose(
+    state: State<'_, AppState>,
+    clear: Option<bool>,
+    target_kind: Option<String>,
+    scene_id: Option<String>,
+    floor_id: Option<String>,
+    lat: Option<f64>,
+    lng: Option<f64>,
+) -> Result<bool, String> {
+    if !state.selftest_mode {
+        return Ok(false);
+    }
+    if clear.unwrap_or(false) {
+        if let Ok(mut tr) = state.tracker.lock() {
+            tr.clear_trail();
+        }
+        if let Ok(mut av) = state.availability.lock() {
+            av.on_idle();
+        }
+        state.notify_mobile_pose();
+        return Ok(true);
+    }
+    let tk = target_kind.unwrap_or_else(|| "surface".to_string());
+    let la = lat.unwrap_or(2048.0);
+    let ln = lng.unwrap_or(3072.0);
+    let img_h = if tk == "indoor" {
+        state
+            .pack
+            .lock()
+            .ok()
+            .and_then(|g| {
+                g.as_ref().and_then(|p| {
+                    p.floor_height(scene_id.as_deref()?, floor_id.as_deref()?)
+                })
+            })
+            .unwrap_or(1024.0)
+    } else {
+        4096.0
+    };
+    let map_px = [ln, (img_h - la).max(0.0)];
+    if let Ok(mut tr) = state.tracker.lock() {
+        tr.ingest_viewport_player_calibration(
+            &tk,
+            scene_id,
+            floor_id,
+            map_px,
+            [la, ln],
+            0.0,
+            now_epoch_ms(),
+        );
+    }
+    if let Ok(mut av) = state.availability.lock() {
+        av.on_matched();
+    }
+    state.notify_mobile_pose();
+    Ok(true)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     install_crash_diagnostics_panic_hook();
@@ -9198,11 +9550,27 @@ pub fn run() {
             .unwrap_or_else(UpdateStatusPayload::idle)
     };
 
+    let had_existing_install =
+        storage::config_path(&data_dir).is_file() || storage::progress_path(&data_dir).is_file();
     let mut cfg = load_config(&data_dir);
+    let upgraded_from_version: Option<String> = if selftest_mode {
+        None
+    } else if !had_existing_install {
+        cfg.last_seen_app_version = Some(CURRENT_APP_VERSION.to_string());
+        let _ = save_config(&data_dir, &cfg);
+        None
+    } else {
+        match cfg.last_seen_app_version.as_deref() {
+            None => Some("1.3.3".to_string()),
+            Some(prev) if is_newer_version(CURRENT_APP_VERSION, prev) => Some(prev.to_string()),
+            Some(_) => None,
+        }
+    };
     let progress = load_progress(&data_dir);
     let init_theme_mode = cfg.theme_mode.clone();
     let always_on_top = cfg.always_on_top;
     let init_opacity = cfg.window_opacity;
+    let init_ui_scale = cfg.ui_scale;
 
     // Auto-apply any verified staged map pack update from a previous session on startup
     // (mirroring app updates: silent background staging, automatic apply on next launch).
@@ -9282,6 +9650,10 @@ pub fn run() {
     // Manage AppState BEFORE Tauri builds any WebView window so early IPC calls
     // (`get_initial_state`, `get_hud_initial_state`, `sppack://`, `on_window_event`)
     // can never race against `.setup()`.
+    let mut navigation = NavigationEngine::new();
+    if !selftest_mode {
+        navigation.restore_route(&data_dir, initial_pack_arc.as_deref(), &progress);
+    }
     let initial_state = AppState {
         data_dir,
         cache_dir,
@@ -9297,7 +9669,14 @@ pub fn run() {
         vision_index: Mutex::new(None),
         tracker: Mutex::new(MinimapTrackerCore::new()),
         availability: Mutex::new(TrackingAvailabilityTracker::new()),
-        navigation: Mutex::new(NavigationEngine::new()),
+        navigation: Mutex::new(navigation),
+        route_save: Mutex::new(()),
+        mobile: Mutex::new(None),
+        mobile_wake: Arc::new(tokio::sync::Notify::new()),
+        mobile_progress_rev: AtomicU64::new(1),
+        mobile_route_rev: AtomicU64::new(1),
+        mobile_nav_rev: AtomicU64::new(1),
+        mobile_pack_rev: AtomicU64::new(1),
         last_nav_emitted: Mutex::new(NavigationStatePayload::inactive()),
         proximity_hud: Mutex::new(ProximityEngine::new()),
         update_status: Mutex::new(init_update_status),
@@ -9345,6 +9724,7 @@ pub fn run() {
         tray_items: Mutex::new(None),
         selftest_mode,
         selftest_overlay_lock: AtomicBool::new(false),
+        upgraded_from_version,
     };
 
     let mut builder = tauri::Builder::default();
@@ -9407,7 +9787,7 @@ pub fn run() {
                     "peek" => {
                         api.prevent_close();
                         let app_handle = window.app_handle();
-                        hide_quick_peek_overlay(app_handle);
+                        hide_quick_peek_overlay(app_handle, None);
                     }
                     _ => {}
                 },
@@ -9647,6 +10027,9 @@ pub fn run() {
                 let _ = win.set_always_on_top(always_on_top);
                 let _ = win.maximize();
                 apply_native_window_opacity(&win, init_opacity);
+                if (init_ui_scale - 1.0).abs() > 0.001 {
+                    let _ = win.set_zoom(init_ui_scale as f64);
+                }
             }
             if let Some(pill) = app.get_webview_window("pill") {
                 disable_dwm_transitions(&pill);
@@ -9770,6 +10153,12 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_initial_state,
+            routes::preview_route,
+            routes::route_action,
+            mobile::mobile_share,
+            mobile::selftest_phone,
+            selftest_seed_live_pose,
+            routes::route_state,
             get_vision_status,
             get_player_tracking_state,
             get_update_status,
@@ -10160,6 +10549,7 @@ mod security_audit_tests {
             },
             tracking_availability: crate::minimap_tracker::TrackingAvailabilityPayload::default(),
             navigation_state: crate::navigation::NavigationStatePayload::default(),
+            route: crate::RadarRoutePayload::inactive(),
         };
         let v = serde_json::to_value(&payload).unwrap();
         assert_eq!(v.get("visible").and_then(|x| x.as_bool()), Some(true));

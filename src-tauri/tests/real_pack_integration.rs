@@ -910,6 +910,35 @@ fn real_pack_hud_minimap_locks_all_7_underground_sewer_floors_and_auto_switches_
         }
     }
 
+    // Bright gameplay tint removes the small texture differences visible on the raw floor art.
+    let safe = pack.marker_by_id("SF1201").unwrap().indoor.as_ref().unwrap();
+    let mut crop = simulate_realistic_sewer_hud_rgba(
+        &b1_rgba, None, safe.x as f32 + 5.0, safe.y as f32 - 2.0,
+        CANONICAL_INDOOR_MAP_PX_PER_HUD_PX, 0.0, 259.0, 102.0,
+    );
+    let half = crop.width() as f32 * 0.5;
+    for (x, y, p) in crop.enumerate_pixels_mut() {
+        let r = (x as f32 - half).hypot(y as f32 - half);
+        if (18.0..96.0).contains(&r) {
+            for c in &mut p.0[..3] {
+                *c = c.saturating_add(35);
+            }
+        }
+    }
+    let patch = extract_hud_minimap_patch(&crop, half, half, 102.0).unwrap();
+    let b1 = index.match_hud_minimap(&patch, None, true);
+    assert_eq!(b1.floor_id.as_deref(), Some("floor_11601"), "tinted SF1201 {b1:?}");
+    let mut tracker = MinimapTrackerCore::new();
+    let mut stale = b1.clone();
+    stale.floor_id = Some("floor_11604".into());
+    tracker.ingest_expand_snapshot_observation(&stale, 10_000);
+    for ts in [10_125, 10_250, 10_375] {
+        let hint = tracker.pending_hint().or_else(|| tracker.current_hint());
+        let updated = index.match_hud_minimap(&patch, hint.as_ref(), true);
+        tracker.ingest_observation(&updated, ts);
+    }
+    assert_eq!(tracker.current_hint().unwrap().floor_id.as_deref(), Some("floor_11601"));
+
     let (b4_marker_id, b4_x, b4_y, b4_min_diff) = pack
         .markers
         .iter()

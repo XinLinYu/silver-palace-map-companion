@@ -54,6 +54,7 @@ export interface AppConfig {
   quickPeekMode: QuickPeekMode;
   locale: LocalePreference;
   onlyWithPassword: boolean;
+  onlyDeferred: boolean;
   quickFilterCollapsed: boolean;
   customFilterPresets: CustomFilterPreset[];
   autoSyncViewport: boolean;
@@ -65,6 +66,7 @@ export interface AppConfig {
   showElevationBadges: boolean;
   alwaysOnTop: boolean;
   windowOpacity: number;
+  uiScale: number;
   activePackDir: string | null;
   onlineCacheMode: boolean;
   hiddenItemIds: string[];
@@ -93,6 +95,7 @@ export interface AppConfig {
   minimapCalibrationCompleted: boolean;
   onboardingCalibrationDismissed?: boolean;
   seenGuideIds: string[];
+  lastSeenAppVersion?: string | null;
 }
 
 export interface ConfigPatch {
@@ -103,6 +106,7 @@ export interface ConfigPatch {
   quickPeekMode?: QuickPeekMode;
   locale?: LocalePreference;
   onlyWithPassword?: boolean;
+  onlyDeferred?: boolean;
   quickFilterCollapsed?: boolean;
   customFilterPresets?: CustomFilterPreset[];
   autoSyncViewport?: boolean;
@@ -114,6 +118,7 @@ export interface ConfigPatch {
   showElevationBadges?: boolean;
   alwaysOnTop?: boolean;
   windowOpacity?: number;
+  uiScale?: number;
   activePackDir?: string | null;
   onlineCacheMode?: boolean;
   hiddenItemIds?: string[];
@@ -142,6 +147,7 @@ export interface ConfigPatch {
   minimapCalibrationCompleted?: boolean;
   onboardingCalibrationDismissed?: boolean;
   seenGuideIds?: string[];
+  lastSeenAppVersion?: string | null;
 }
 
 export type TrackingAvailabilityStatus = 'idle' | 'tracking' | 'in_room' | 'unavailable';
@@ -235,6 +241,7 @@ export interface ProgressSnapshotMeta {
 }
 
 export interface ProgressSummary {
+  storageStatus?: 'normal' | 'recovered' | 'damaged' | 'readOnly' | 'backupFailed';
   collectedIds: string[];
   notes: Record<string, string>;
   elevationOverrides: Record<string, ElevationLevel>;
@@ -277,7 +284,36 @@ export interface IndoorPlacement {
   y: number;
 }
 
+export type CrystalStatus = 'fixed' | 'excluded' | 'verified' | 'estimated' | 'pending' | 'disputed' | 'unknown';
+
+export interface RouteOptions {
+  mode: 'shortest' | 'value' | 'efficiency';
+  filter: 'visible' | 'all' | 'deferred';
+  layer: 'both' | 'surface' | 'indoor';
+  current: boolean;
+  districts: string[];
+  limit: number;
+  excludePending: boolean;
+}
+
+export interface RoutePlan {
+  token: number;
+  ids: string[];
+  remaining: string[];
+  running: boolean;
+  options: RouteOptions;
+  meters: number;
+  partial: boolean;
+}
+
 export interface MarkerRecord {
+  crystal?: {
+    value: number | null;
+    status: CrystalStatus;
+    raw: number | null;
+    evidence: string | null;
+    template: boolean;
+  };
   id: string;
   categoryId: string;
   itemId: string;
@@ -319,6 +355,7 @@ export interface IndoorEntry {
 }
 
 export interface IndoorScene {
+  region?: string | null;
   id: string;
   name: string;
   floors: IndoorFloor[];
@@ -405,6 +442,8 @@ export interface AppBootstrapPayload {
   hotkeyWarning: string | null;
   hudHotkeyWarning: string | null;
   selftestMode: boolean;
+  currentAppVersion?: string;
+  upgradedFromVersion?: string | null;
   playerPose: PlayerPosePayload;
   trackingAvailability: TrackingAvailabilityPayload;
   navigationState: NavigationStatePayload;
@@ -574,6 +613,16 @@ export interface ProximityHudUndo {
   remainingMs: number;
 }
 
+export interface ProximityHudRouteInfo {
+  mode: RouteOptions['mode'];
+  totalStops: number;
+  remainingStops: number;
+  completedStops: number;
+  remainingCrystals: number;
+  meters: number;
+  nextStopName?: string | null;
+}
+
 export interface ProximityHudPayload {
   visible: boolean;
   inRoom: boolean;
@@ -582,6 +631,7 @@ export interface ProximityHudPayload {
   hotkeyModifier: HudHotkeyModifier;
   hotkeyConflictSlots: number[];
   undoHotkeyConflict: boolean;
+  route?: ProximityHudRouteInfo | null;
   pinned: ProximityHudPinnedItem | null;
   items: ProximityHudItem[];
   undo: ProximityHudUndo | null;
@@ -652,6 +702,26 @@ export interface RadarMarkersDeltaPayload {
   upsert: RadarMarkerBrief[];
 }
 
+export interface RadarRouteStop {
+  id: string;
+  lat: number;
+  lng: number;
+  sceneId: string | null;
+  floorId: string | null;
+  isEntry: boolean;
+  num: number;
+}
+
+export interface RadarRoutePayload {
+  active: boolean;
+  mode: RouteOptions['mode'];
+  remainingCount: number;
+  totalCount: number;
+  remainingCrystals: number;
+  meters: number;
+  stops: RadarRouteStop[];
+}
+
 export interface RadarBootstrapPayload {
   themeMode: ThemeMode;
   accentPreset: AccentPreset;
@@ -674,6 +744,7 @@ export interface RadarBootstrapPayload {
   playerPose: PlayerPosePayload;
   trackingAvailability: TrackingAvailabilityPayload;
   navigationState: NavigationStatePayload;
+  route?: RadarRoutePayload | null;
 }
 
 export interface TrackingDiagnosticSnapshot {

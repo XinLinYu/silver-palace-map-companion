@@ -23,6 +23,8 @@ import type {
   RadarGeometry,
   RadarMarkerBrief,
   RadarMarkersDeltaPayload,
+  RadarRoutePayload,
+  RadarRouteStop,
   RadarSceneEntry,
   ThemeChangedPayload,
   ThemeMode,
@@ -81,6 +83,7 @@ export class FloatingMinimap {
   private northEl!: HTMLElement;
   private playerEl!: HTMLCanvasElement;
   private badgeEl!: HTMLElement;
+  private routePillEl!: HTMLElement;
   private compassEl!: HTMLElement;
   private compassNeedleEl!: SVGGElement;
   private compassNEl!: SVGTextElement;
@@ -133,6 +136,9 @@ export class FloatingMinimap {
   private playerPose: PlayerPosePayload | null = null;
   private availability: TrackingAvailabilityPayload = { status: 'idle', episodeId: 0 };
   private navigation: NavigationStatePayload | null = null;
+  private route: RadarRoutePayload | null = null;
+  private surfaceRouteStops: RadarRouteStop[] = [];
+  private indoorRouteStopsByKey = new Map<string, RadarRouteStop[]>();
 
   private loadedMapImages = new Map<string, HTMLImageElement>();
   private loadedIcons = new Map<string, HTMLImageElement>();
@@ -152,6 +158,7 @@ export class FloatingMinimap {
   private cardResizeObs: ResizeObserver | null = null;
   // Flat [x0, y0, x1, y1, ...] buckets (zero per-segment tuple allocations at 60fps)
   private trailBandBuckets: number[][] = Array.from({ length: 8 }, () => []);
+  private routeSegBuf: number[] = [];
   private smoothedHeadingDeg = 0;
   private targetHeadingDeg = 0;
   private hasHeadingInit = false;
@@ -180,6 +187,7 @@ export class FloatingMinimap {
           <span class="radar-north" id="radarNorth" aria-hidden="true" hidden>N</span>
 
           <div class="radar-passthrough-badge" id="radarPassthroughBadge">${escapeHtml(t('radar.waitingPose'))}</div>
+          <div class="radar-route-pill" id="radarRoutePill" hidden></div>
 
           <div class="radar-compass-dial" id="radarCompassDial" title="${escapeHtml(t('radar.compassTip'))}">
             <svg width="32" height="32" viewBox="0 0 36 36" aria-hidden="true">
@@ -231,6 +239,7 @@ export class FloatingMinimap {
     });
 
     this.badgeEl = this.host.querySelector('#radarPassthroughBadge') as HTMLElement;
+    this.routePillEl = this.host.querySelector('#radarRoutePill') as HTMLElement;
     this.compassEl = this.host.querySelector('#radarCompassDial') as HTMLElement;
     this.compassNeedleEl = this.host.querySelector('#radarCompassNeedle') as unknown as SVGGElement;
     this.compassNEl = this.host.querySelector('#radarCompassN') as unknown as SVGTextElement;
@@ -264,6 +273,7 @@ export class FloatingMinimap {
           this.cachedCssW = Math.max(120, Math.round(cr.width));
           this.cachedCssH = Math.max(120, Math.round(cr.height));
           this.cachedCanvasRect = null;
+          this.updateRoutePill();
           this.scheduleDraw();
         }
       });
@@ -359,6 +369,7 @@ export class FloatingMinimap {
       await loadLocalePreference(ev.payload);
       this.applyLocaleChrome();
       this.applyInteractiveUi();
+      this.updateRoutePill();
       this.updateStatusStrip();
       this.renderHoverTip();
       this.scheduleDraw();
@@ -415,6 +426,11 @@ export class FloatingMinimap {
       this.scheduleDraw();
     }, { target: 'radar' });
 
+    await listen<RadarRoutePayload>('radar-route-updated', (ev) => {
+      this.applyRouteUpdate(ev.payload);
+      this.scheduleDraw();
+    }, { target: 'radar' });
+
     try {
       const boot = await invokeWithRetry<RadarBootstrapPayload>('get_radar_initial_state');
       this.applyTheme(boot.themeMode, boot.accentPreset);
@@ -444,6 +460,7 @@ export class FloatingMinimap {
       });
       this.availability = boot.trackingAvailability;
       this.navigation = boot.navigationState;
+      this.applyRouteUpdate(boot.route ?? null);
       this.applyPoseUpdate(boot.playerPose);
       this.applyInteractiveUi();
       this.updateStatusStrip();
@@ -536,6 +553,49 @@ export class FloatingMinimap {
     }
   }
 
+  private applyRouteUpdate(next: RadarRoutePayload | null): void {
+    this.route = next && next.active && next.stops.length > 0 ? next : null;
+    const surf: RadarRouteStop[] = [];
+    const indMap = new Map<string, RadarRouteStop[]>();
+    if (this.route) {
+      for (const s of this.route.stops) {
+        if (s.sceneId === null) {
+          surf.push(s);
+        } else {
+          const k = `${s.sceneId}::${s.floorId ?? ''}`;
+          let list = indMap.get(k);
+          if (!list) {
+            list = [];
+            indMap.set(k, list);
+          }
+          list.push(s);
+        }
+      }
+    }
+    this.surfaceRouteStops = surf;
+    this.indoorRouteStopsByKey = indMap;
+    this.updateRoutePill();
+  }
+
+  private updateRoutePill(): void {
+    if (!this.routePillEl) return;
+    const r = this.route;
+    if (!r || !r.active || r.remainingCount <= 0) {
+      this.routePillEl.hidden = true;
+      this.routePillEl.classList.remove('is-obscured');
+      this.routePillEl.textContent = '';
+      return;
+    }
+    this.routePillEl.hidden = false;
+    const obscured = !this.hoverTipEl.hidden || !this.statusStripEl.hidden || !this.noticeEl.hidden;
+    this.routePillEl.classList.toggle('is-obscured', obscured);
+    const compact = this.cachedCssW < 210;
+    this.routePillEl.textContent =
+      !compact && r.meters > 0
+        ? t('radar.routePillMeters', { count: r.remainingCount, meters: r.meters.toLocaleString() })
+        : t('radar.routePill', { count: r.remainingCount });
+  }
+
   private applyPoseUpdate(next: PlayerPosePayload): void {
     const prev = this.playerPose;
     this.playerPose = mergePlayerTrail(this.playerPose, next, this.trailWindowMinutes);
@@ -589,6 +649,7 @@ export class FloatingMinimap {
     this.btnAlphaEl.textContent = `${Math.round(this.opacity * 100)}%`;
     this.compassEl.classList.toggle('is-shifted', this.interactive);
     this.updateBadgeText();
+    this.updateRoutePill();
     this.updateCompassDial();
   }
 
@@ -805,6 +866,7 @@ export class FloatingMinimap {
     } else {
       this.statusStripEl.hidden = true;
     }
+    this.updateRoutePill();
   }
 
   private showInlineNotice(msg: string): void {
@@ -813,10 +875,12 @@ export class FloatingMinimap {
     }
     this.noticeEl.textContent = msg;
     this.noticeEl.hidden = false;
+    this.updateRoutePill();
     this.scheduleDraw();
     this.noticeTimer = window.setTimeout(() => {
       this.noticeEl.hidden = true;
       this.noticeTimer = null;
+      this.updateRoutePill();
       this.scheduleDraw();
     }, 2200);
   }
@@ -836,7 +900,13 @@ export class FloatingMinimap {
   private edgePoint(dx: number, dy: number, pad: number): [number, number] {
     const cx = this.cachedCssW / 2;
     const cy = this.cachedCssH / 2;
-    const bottom = !this.hoverTipEl.hidden ? 56 : !this.noticeEl.hidden || !this.statusStripEl.hidden ? 34 : 0;
+    const routeBottom =
+      !this.routePillEl.hidden && !this.routePillEl.classList.contains('is-obscured') ? 26 : 0;
+    const bottom = !this.hoverTipEl.hidden
+      ? 56
+      : !this.noticeEl.hidden || !this.statusStripEl.hidden
+        ? 34
+        : routeBottom;
     const xLimit = (cx - pad) / Math.abs(dx);
     const yLimit = Math.max(1, cy - pad - (dy < 0 ? 30 : bottom)) / Math.abs(dy);
     let distance = Math.min(xLimit, yLimit);
@@ -1024,6 +1094,89 @@ export class FloatingMinimap {
       }
     }
 
+    // 2.5. Draw active route path & directional arrows in world coordinates (zero-GC flat buffer + viewport cull)
+    const layerRouteStops = activeFloor
+      ? (this.indoorRouteStopsByKey.get(`${activeFloor.sceneId}::${activeFloor.floorId}`) ?? [])
+      : this.surfaceRouteStops;
+    if (layerRouteStops.length > 0) {
+      const halfDiagRoute = Math.hypot(cssW, cssH) * 0.5 / basePxScale + 32;
+      const rMinX = playerImgX - halfDiagRoute;
+      const rMaxX = playerImgX + halfDiagRoute;
+      const rMinY = playerImgY - halfDiagRoute;
+      const rMaxY = playerImgY + halfDiagRoute;
+      const segBuf = this.routeSegBuf;
+      segBuf.length = 0;
+
+      if (pose?.matched && layerRouteStops[0].num === 1) {
+        const s0 = layerRouteStops[0];
+        segBuf.push(playerImgX, playerImgY, s0.lng, layerH - s0.lat);
+      }
+      for (let i = 1; i < layerRouteStops.length; i++) {
+        const a = layerRouteStops[i - 1];
+        const b = layerRouteStops[i];
+        if (a.isEntry || a.num + 1 !== b.num) continue;
+        const x0 = a.lng;
+        const y0 = layerH - a.lat;
+        const x1 = b.lng;
+        const y1 = layerH - b.lat;
+        if (
+          (x0 < rMinX && x1 < rMinX) ||
+          (x0 > rMaxX && x1 > rMaxX) ||
+          (y0 < rMinY && y1 < rMinY) ||
+          (y0 > rMaxY && y1 > rMaxY)
+        ) {
+          continue;
+        }
+        segBuf.push(x0, y0, x1, y1);
+      }
+      if (segBuf.length > 0) {
+        ctx.save();
+        ctx.lineJoin = 'round';
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        for (let i = 0; i < segBuf.length; i += 4) {
+          ctx.moveTo(segBuf[i], segBuf[i + 1]);
+          ctx.lineTo(segBuf[i + 2], segBuf[i + 3]);
+        }
+        ctx.strokeStyle = 'rgba(12, 19, 33, 0.78)';
+        ctx.lineWidth = 4.4 / basePxScale;
+        ctx.stroke();
+
+        ctx.strokeStyle = '#5eead4';
+        ctx.lineWidth = 2.1 / basePxScale;
+        ctx.stroke();
+
+        // Directional midpoint arrows on longer segments
+        const minLenWorld = 34 / basePxScale;
+        const minLenSq = minLenWorld * minLenWorld;
+        const head = 4.8 / basePxScale;
+        const wing = 3.2 / basePxScale;
+        ctx.fillStyle = '#5eead4';
+        ctx.beginPath();
+        for (let i = 0; i < segBuf.length; i += 4) {
+          const x0 = segBuf[i];
+          const y0 = segBuf[i + 1];
+          const x1 = segBuf[i + 2];
+          const y1 = segBuf[i + 3];
+          const dxRaw = x1 - x0;
+          const dyRaw = y1 - y0;
+          const lenSq = dxRaw * dxRaw + dyRaw * dyRaw;
+          if (lenSq < minLenSq) continue;
+          const inv = 1 / Math.sqrt(lenSq);
+          const dx = dxRaw * inv;
+          const dy = dyRaw * inv;
+          const mx = (x0 + x1) * 0.5;
+          const my = (y0 + y1) * 0.5;
+          ctx.moveTo(mx + head * dx, my + head * dy);
+          ctx.lineTo(mx - wing * dx + wing * dy, my - wing * dy - wing * dx);
+          ctx.lineTo(mx - wing * dx - wing * dy, my - wing * dy + wing * dx);
+          ctx.closePath();
+        }
+        ctx.fill();
+        ctx.restore();
+      }
+    }
+
     // 3. Draw active tracking dashed line in world coordinates (when same effective layer)
     const nav = this.navigation;
     const navOnCurrentLayer =
@@ -1132,6 +1285,38 @@ export class FloatingMinimap {
       }
 
       this.screenHits.push({ marker: m, x: sx, y: sy, radius: r + 3 });
+    }
+
+    // 5.5. Draw upright numbered stop pills for visible route stops
+    if (layerRouteStops.length > 0) {
+      ctx.save();
+      ctx.font = '700 9.5px "Segoe UI Variable", "Segoe UI", system-ui, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      for (let i = 0; i < layerRouteStops.length; i++) {
+        const rs = layerRouteStops[i];
+        if (
+          Math.abs(rs.lng - playerImgX) > halfDiagCullWorld ||
+          Math.abs(layerH - rs.lat - playerImgY) > halfDiagCullWorld
+        ) {
+          continue;
+        }
+        const [rx, ry] = worldToScreen(rs.lat, rs.lng);
+        if (rx < -14 || rx > cssW + 14 || ry < 14 || ry > cssH + 24) continue;
+        const lbl = String(rs.num);
+        const pw = Math.max(15, lbl.length * 6 + 6);
+        const ph = 13;
+        ctx.fillStyle = rs.num === 1 ? '#ffffff' : '#5eead4';
+        ctx.beginPath();
+        ctx.roundRect(rx - pw / 2, ry - 23, pw, ph, 4.5);
+        ctx.fill();
+        ctx.strokeStyle = 'rgba(12, 19, 33, 0.85)';
+        ctx.lineWidth = 1;
+        ctx.stroke();
+        ctx.fillStyle = '#0f172a';
+        ctx.fillText(lbl, rx, ry - 16.3);
+      }
+      ctx.restore();
     }
 
     // 6. Highlight sewer entry target OR off-screen edge chevron for active tracking target
@@ -1250,6 +1435,7 @@ export class FloatingMinimap {
     const m = this.hoveredMarker;
     if (!m || !this.interactive) {
       this.hoverTipEl.hidden = true;
+      this.updateRoutePill();
       return;
     }
     const loc = getResolvedLocale();
@@ -1259,6 +1445,7 @@ export class FloatingMinimap {
       m.elevationLevel !== 'ground' ? getElevationShortLabel(m.elevationLevel) : '';
     const deferHint = m.isDeferred ? t('radar.hoverShiftUndefer') : t('radar.hoverShiftDefer');
     this.hoverTipEl.hidden = false;
+    this.updateRoutePill();
     this.hoverTipEl.innerHTML = `
       <div class="radar-tip-row">
         <span class="radar-tip-name">${escapeHtml(displayName)}</span>

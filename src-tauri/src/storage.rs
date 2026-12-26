@@ -189,6 +189,17 @@ fn default_radar_zoom() -> f32 {
     1.0
 }
 
+fn default_ui_scale() -> f32 {
+    1.0
+}
+
+pub fn normalize_ui_scale(raw: f32) -> f32 {
+    if !raw.is_finite() {
+        return default_ui_scale();
+    }
+    ((raw.clamp(0.5, 1.5) * 100.0).round() / 100.0).clamp(0.5, 1.5)
+}
+
 fn default_radar_opacity() -> f32 {
     0.92
 }
@@ -419,6 +430,9 @@ pub struct AppConfig {
     pub locale: String,
     #[serde(default)]
     pub only_with_password: bool,
+    // This temporary view must reset on launch even if the last session ended with an empty list.
+    #[serde(skip_deserializing)]
+    pub only_deferred: bool,
     #[serde(default)]
     pub quick_filter_collapsed: bool,
     #[serde(default)]
@@ -437,6 +451,8 @@ pub struct AppConfig {
     pub show_elevation_badges: bool,
     pub always_on_top: bool,
     pub window_opacity: f32,
+    #[serde(default = "default_ui_scale")]
+    pub ui_scale: f32,
     pub active_pack_dir: Option<String>,
     pub online_cache_mode: bool,
     #[serde(default = "default_hidden_items")]
@@ -492,6 +508,8 @@ pub struct AppConfig {
     pub onboarding_calibration_dismissed: bool,
     #[serde(default)]
     pub seen_guide_ids: Vec<String>,
+    #[serde(default)]
+    pub last_seen_app_version: Option<String>,
 }
 
 impl Default for AppConfig {
@@ -505,6 +523,7 @@ impl Default for AppConfig {
             quick_peek_mode: default_quick_peek_mode(),
             locale: default_locale(),
             only_with_password: false,
+            only_deferred: false,
             quick_filter_collapsed: false,
             custom_filter_presets: Vec::new(),
             auto_sync_viewport: true,
@@ -516,6 +535,7 @@ impl Default for AppConfig {
             show_elevation_badges: true,
             always_on_top: true,
             window_opacity: 0.96,
+            ui_scale: default_ui_scale(),
             active_pack_dir: None,
             online_cache_mode: true,
             hidden_item_ids: default_hidden_items(),
@@ -545,6 +565,7 @@ impl Default for AppConfig {
             minimap_calibration_completed: false,
             onboarding_calibration_dismissed: false,
             seen_guide_ids: Vec::new(),
+            last_seen_app_version: None,
         }
     }
 }
@@ -559,6 +580,7 @@ pub struct ConfigPatch {
     pub quick_peek_mode: Option<String>,
     pub locale: Option<String>,
     pub only_with_password: Option<bool>,
+    pub only_deferred: Option<bool>,
     pub quick_filter_collapsed: Option<bool>,
     pub custom_filter_presets: Option<Vec<CustomFilterPreset>>,
     pub auto_sync_viewport: Option<bool>,
@@ -570,6 +592,7 @@ pub struct ConfigPatch {
     pub show_elevation_badges: Option<bool>,
     pub always_on_top: Option<bool>,
     pub window_opacity: Option<f32>,
+    pub ui_scale: Option<f32>,
     pub active_pack_dir: Option<Option<String>>,
     pub online_cache_mode: Option<bool>,
     pub hidden_item_ids: Option<Vec<String>>,
@@ -598,6 +621,7 @@ pub struct ConfigPatch {
     pub minimap_calibration_completed: Option<bool>,
     pub onboarding_calibration_dismissed: Option<bool>,
     pub seen_guide_ids: Option<Vec<String>>,
+    pub last_seen_app_version: Option<Option<String>>,
 }
 
 impl AppConfig {
@@ -622,6 +646,9 @@ impl AppConfig {
         }
         if let Some(v) = patch.only_with_password {
             self.only_with_password = v;
+        }
+        if let Some(v) = patch.only_deferred {
+            self.only_deferred = v;
         }
         if let Some(v) = patch.quick_filter_collapsed {
             self.quick_filter_collapsed = v;
@@ -655,6 +682,9 @@ impl AppConfig {
         }
         if let Some(v) = patch.window_opacity {
             self.window_opacity = v.clamp(0.35, 1.0);
+        }
+        if let Some(v) = patch.ui_scale {
+            self.ui_scale = normalize_ui_scale(v);
         }
         if let Some(v) = patch.active_pack_dir {
             self.active_pack_dir = v;
@@ -750,6 +780,11 @@ impl AppConfig {
         if let Some(ids) = patch.seen_guide_ids {
             self.seen_guide_ids = normalize_seen_guide_ids(ids);
         }
+        if let Some(ver_opt) = patch.last_seen_app_version {
+            self.last_seen_app_version = ver_opt
+                .map(|s| s.trim().trim_start_matches(['v', 'V']).chars().take(32).collect::<String>())
+                .filter(|s| !s.is_empty());
+        }
     }
 }
 
@@ -766,9 +801,22 @@ pub struct ProgressSnapshot {
     pub deferred: BTreeMap<String, String>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ProgressStorageStatus {
+    #[default]
+    Normal,
+    Recovered,
+    Damaged,
+    ReadOnly,
+    BackupFailed,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProgressStore {
+    #[serde(skip)]
+    pub storage_status: ProgressStorageStatus,
     pub collected_ids: BTreeSet<String>,
     pub notes: BTreeMap<String, String>,
     #[serde(default)]
@@ -781,6 +829,8 @@ pub struct ProgressStore {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProgressSummary {
+    #[serde(default)]
+    pub storage_status: ProgressStorageStatus,
     pub collected_ids: Vec<String>,
     pub notes: BTreeMap<String, String>,
     #[serde(default)]
@@ -824,6 +874,18 @@ fn now_ms() -> u64 {
 }
 
 impl ProgressStore {
+    pub fn commit<T>(
+        &mut self,
+        data_dir: &Path,
+        edit: impl FnOnce(&mut Self) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let mut next = self.clone();
+        let result = edit(&mut next)?;
+        next.storage_status = save_progress(data_dir, &next)?;
+        *self = next;
+        Ok(result)
+    }
+
     pub fn to_summary(&self) -> ProgressSummary {
         let history = self
             .history
@@ -837,6 +899,7 @@ impl ProgressStore {
             })
             .collect();
         ProgressSummary {
+            storage_status: self.storage_status,
             collected_ids: self.collected_ids.iter().cloned().collect(),
             notes: self.notes.clone(),
             elevation_overrides: self.elevation_overrides.clone(),
@@ -1162,6 +1225,7 @@ pub fn load_config(data_dir: &Path) -> AppConfig {
         cfg.hotkey_quick_peek = default_hotkey_quick_peek();
     }
     cfg.quick_peek_mode = normalize_quick_peek_mode(&cfg.quick_peek_mode);
+    cfg.ui_scale = normalize_ui_scale(cfg.ui_scale);
     cfg.locale = normalize_locale(&cfg.locale);
     cfg.custom_filter_presets = normalize_custom_filter_presets(cfg.custom_filter_presets);
     cfg.collapse_mode = normalize_collapse_mode(&cfg.collapse_mode);
@@ -1180,24 +1244,35 @@ pub fn load_config(data_dir: &Path) -> AppConfig {
         *cal = cal.sanitized();
     }
     cfg.seen_guide_ids = normalize_seen_guide_ids(cfg.seen_guide_ids);
+    cfg.last_seen_app_version = cfg
+        .last_seen_app_version
+        .map(|s| s.trim().trim_start_matches(['v', 'V']).chars().take(32).collect::<String>())
+        .filter(|s| !s.is_empty());
 
     cfg
 }
 
-fn atomic_write_json(target: &Path, json: &str, label: &str) -> Result<(), String> {
+pub(crate) fn atomic_write_json(target: &Path, json: &[u8], label: &str, allow_direct: bool) -> Result<(), String> {
     let seq = STORAGE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let base_name = target
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("state.json");
     let tmp = target.with_file_name(format!("{}.tmp.{}.{}", base_name, std::process::id(), seq));
-    fs::write(&tmp, json).map_err(|e| format!("写入{}失败: {}", label, e))?;
+    if let Err(e) = fs::write(&tmp, json) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("写入{}失败: {}", label, e));
+    }
 
     for attempt in 0..4 {
         match fs::rename(&tmp, target) {
             Ok(()) => return Ok(()),
             Err(_) if attempt < 3 => {
                 std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) if !allow_direct => {
+                let _ = fs::remove_file(&tmp);
+                return Err(format!("保存{}失败: {}", label, e));
             }
             Err(_) => break,
         }
@@ -1212,23 +1287,67 @@ fn atomic_write_json(target: &Path, json: &str, label: &str) -> Result<(), Strin
 pub fn save_config(data_dir: &Path, cfg: &AppConfig) -> Result<(), String> {
     fs::create_dir_all(data_dir).map_err(|e| format!("创建配置目录失败: {}", e))?;
     let p = config_path(data_dir);
-    let json = serde_json::to_string_pretty(cfg).map_err(|e| e.to_string())?;
-    atomic_write_json(&p, &json, "配置")
+    let json = serde_json::to_vec_pretty(cfg).map_err(|e| e.to_string())?;
+    atomic_write_json(&p, &json, "配置", true)
 }
 
 pub fn load_progress(data_dir: &Path) -> ProgressStore {
-    let p = progress_path(data_dir);
-    fs::read_to_string(&p)
-        .ok()
-        .and_then(|s| serde_json::from_str::<ProgressStore>(s.trim_start_matches('\u{feff}')).ok())
-        .unwrap_or_default()
+    let primary = progress_path(data_dir);
+    let backup = data_dir.join("progress.backup.json");
+    let mut status = ProgressStorageStatus::Normal;
+    for path in [&primary, &backup] {
+        let bytes = match fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => {
+                // A transient read error must never authorize overwriting an unseen save.
+                status = ProgressStorageStatus::ReadOnly;
+                continue;
+            }
+        };
+        let json = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
+        let Ok(mut store) = serde_json::from_slice::<ProgressStore>(json) else {
+            let preserved = path.with_extension(format!("json.corrupt.{}", now_ms()));
+            if fs::copy(path, preserved).is_err() {
+                status = ProgressStorageStatus::ReadOnly;
+            } else if status != ProgressStorageStatus::ReadOnly {
+                status = ProgressStorageStatus::Damaged;
+            }
+            continue;
+        };
+        store.storage_status = if status == ProgressStorageStatus::ReadOnly {
+            status
+        } else if path == &backup {
+            match atomic_write_json(&primary, json, "进度存档", false) {
+                Ok(()) => ProgressStorageStatus::Recovered,
+                Err(_) => ProgressStorageStatus::ReadOnly,
+            }
+        } else if fs::read(&backup).as_deref().ok() != Some(json)
+            && atomic_write_json(&backup, json, "进度备份", false).is_err()
+        {
+            ProgressStorageStatus::BackupFailed
+        } else {
+            ProgressStorageStatus::Normal
+        };
+        return store;
+    }
+    ProgressStore { storage_status: status, ..ProgressStore::default() }
 }
 
-pub fn save_progress(data_dir: &Path, store: &ProgressStore) -> Result<(), String> {
+pub fn save_progress(data_dir: &Path, store: &ProgressStore) -> Result<ProgressStorageStatus, String> {
+    if store.storage_status == ProgressStorageStatus::ReadOnly {
+        return Err("存档读取异常，已暂停写入。请检查文件权限后重新启动。".into());
+    }
     fs::create_dir_all(data_dir).map_err(|e| format!("创建存档目录失败: {}", e))?;
     let p = progress_path(data_dir);
-    let json = serde_json::to_string_pretty(store).map_err(|e| e.to_string())?;
-    atomic_write_json(&p, &json, "进度存档")
+    let json = serde_json::to_vec_pretty(store).map_err(|e| e.to_string())?;
+    atomic_write_json(&p, &json, "进度存档", false)?;
+    let backup = data_dir.join("progress.backup.json");
+    Ok(if atomic_write_json(&backup, &json, "进度备份", false).is_err() {
+        ProgressStorageStatus::BackupFailed
+    } else {
+        ProgressStorageStatus::Normal
+    })
 }
 
 #[cfg(test)]
@@ -1361,6 +1480,73 @@ mod tests {
             target.elevation_overrides.get("RR0102").map(String::as_str),
             Some("indoor")
         );
+    }
+
+    #[test]
+    fn progress_recovers_latest_complete_save_after_corruption_or_loss() {
+        let dir = std::env::temp_dir().join(format!("sp_recover_{}_{}", std::process::id(), now_ms()));
+        let primary = progress_path(&dir);
+        let backup = dir.join("progress.backup.json");
+        let mut store = load_progress(&dir);
+        assert_eq!(store.storage_status, ProgressStorageStatus::Normal);
+        store.set_note("A", "桥下".into());
+        store.set_elevation_override("A", Some("low")).unwrap();
+        store.set_deferred("A", true, Some("回头"));
+        save_progress(&dir, &store).unwrap();
+        store.set_collected(&["B".into()], true, Some("batch"));
+        save_progress(&dir, &store).unwrap();
+        let expected = fs::read(&primary).unwrap();
+        assert_eq!(fs::read(&backup).unwrap(), expected);
+        fs::write(&primary, b"{broken").unwrap();
+        let recovered = load_progress(&dir);
+        assert_eq!(recovered.storage_status, ProgressStorageStatus::Recovered);
+        assert_eq!(serde_json::to_value(&recovered).unwrap(), serde_json::to_value(&store).unwrap());
+        assert_eq!(fs::read(&primary).unwrap(), expected);
+        assert!(fs::read_dir(&dir).unwrap().flatten().any(|entry| {
+            entry.file_name().to_string_lossy().starts_with("progress.json.corrupt.")
+                && fs::read(entry.path()).unwrap() == b"{broken"
+        }));
+        fs::remove_file(&primary).unwrap();
+        assert!(load_progress(&dir).collected_ids.contains("B"));
+        fs::remove_file(&backup).unwrap();
+        assert_eq!(load_progress(&dir).storage_status, ProgressStorageStatus::Normal);
+        assert_eq!(fs::read(&backup).unwrap(), expected);
+        fs::write(&primary, [0xff, 0x00]).unwrap();
+        fs::write(&backup, b"{}").unwrap();
+        assert_eq!(load_progress(&dir).storage_status, ProgressStorageStatus::Damaged);
+        assert_eq!(fs::read(&primary).unwrap(), [0xff, 0x00]);
+        assert_eq!(fs::read(&backup).unwrap(), b"{}");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn failed_commit_keeps_memory_and_valid_backup_intact() {
+        let dir = std::env::temp_dir().join(format!("sp_blocked_{}_{}", std::process::id(), now_ms()));
+        let primary = progress_path(&dir);
+        let backup = dir.join("progress.backup.json");
+        let mut store = ProgressStore::default();
+        store.set_collected(&["A".into()], true, None);
+        save_progress(&dir, &store).unwrap();
+        let original = fs::read(&backup).unwrap();
+        fs::remove_file(&primary).unwrap();
+        fs::create_dir(&primary).unwrap();
+        assert!(store.commit(&dir, |s| {
+            s.reset_all();
+            Ok(())
+        }).is_err());
+        assert!(store.collected_ids.contains("A"));
+        assert!(store.history.is_empty());
+        let blocked = load_progress(&dir);
+        assert!(blocked.collected_ids.contains("A"));
+        assert_eq!(blocked.storage_status, ProgressStorageStatus::ReadOnly);
+        assert!(save_progress(&dir, &blocked).is_err());
+        assert_eq!(fs::read(&backup).unwrap(), original);
+        fs::remove_dir(&primary).unwrap();
+        fs::remove_file(&backup).unwrap();
+        fs::create_dir(&backup).unwrap();
+        assert_eq!(save_progress(&dir, &store).unwrap(), ProgressStorageStatus::BackupFailed);
+        assert_eq!(fs::read(&primary).unwrap(), original);
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -1785,6 +1971,7 @@ mod tests {
             hotkey_quick_peek: Some("Alt+V".to_string()),
             quick_peek_mode: Some("toggle".to_string()),
             only_with_password: Some(true),
+            only_deferred: Some(true),
             quick_filter_collapsed: Some(true),
             custom_filter_presets: Some(many_presets),
             ..Default::default()
@@ -1792,6 +1979,7 @@ mod tests {
 
         assert_eq!(cfg.locale, "zh-TW");
         assert_eq!(cfg.quick_peek_mode, "toggle");
+        assert_eq!(serde_json::to_value(&cfg).unwrap()["onlyDeferred"], true);
         assert_eq!(cfg.custom_filter_presets.len(), MAX_CUSTOM_FILTER_PRESETS);
         assert_eq!(cfg.custom_filter_presets[0].elevation_filter, "elevated");
         assert_eq!(cfg.custom_filter_presets[0].hidden_item_ids, vec!["gather_whitesand".to_string()]);
@@ -1803,8 +1991,79 @@ mod tests {
         assert_eq!(reloaded.hotkey_quick_peek, "Alt+V");
         assert_eq!(reloaded.quick_peek_mode, "toggle");
         assert!(reloaded.only_with_password);
+        assert!(!reloaded.only_deferred);
         assert!(reloaded.quick_filter_collapsed);
         assert_eq!(reloaded.custom_filter_presets.len(), MAX_CUSTOM_FILTER_PRESETS);
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn ui_scale_defaults_clamps_and_persists_cleanly() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "sp_ui_scale_test_{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::create_dir_all(&tmp_dir);
+
+        let mut cfg = AppConfig::default();
+        assert!((cfg.ui_scale - 1.0).abs() < 1e-6);
+
+        cfg.apply_patch(ConfigPatch {
+            ui_scale: Some(0.2),
+            ..Default::default()
+        });
+        assert!((cfg.ui_scale - 0.5).abs() < 1e-6);
+
+        cfg.apply_patch(ConfigPatch {
+            ui_scale: Some(2.4),
+            ..Default::default()
+        });
+        assert!((cfg.ui_scale - 1.5).abs() < 1e-6);
+
+        cfg.apply_patch(ConfigPatch {
+            ui_scale: Some(f32::NAN),
+            ..Default::default()
+        });
+        assert!((cfg.ui_scale - 1.0).abs() < 1e-6);
+
+        cfg.apply_patch(ConfigPatch {
+            ui_scale: Some(1.25),
+            ..Default::default()
+        });
+        save_config(&tmp_dir, &cfg).unwrap();
+        let reloaded = load_config(&tmp_dir);
+        assert!((reloaded.ui_scale - 1.25).abs() < 1e-6);
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn last_seen_app_version_patch_sanitizes_and_persists() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "sp_last_seen_ver_test_{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::create_dir_all(&tmp_dir);
+
+        let mut cfg = AppConfig::default();
+        assert_eq!(cfg.last_seen_app_version, None);
+
+        cfg.apply_patch(ConfigPatch {
+            last_seen_app_version: Some(Some("  v1.4.0  ".to_string())),
+            ..Default::default()
+        });
+        assert_eq!(cfg.last_seen_app_version.as_deref(), Some("1.4.0"));
+
+        save_config(&tmp_dir, &cfg).unwrap();
+        let reloaded = load_config(&tmp_dir);
+        assert_eq!(reloaded.last_seen_app_version.as_deref(), Some("1.4.0"));
 
         let _ = fs::remove_dir_all(&tmp_dir);
     }

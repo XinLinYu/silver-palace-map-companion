@@ -169,6 +169,8 @@ pub struct IndoorPlacement {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RawMarkerRecord {
+    #[serde(default)]
+    pub errand: Option<serde_json::Value>,
     pub id: String,
     #[serde(default)]
     pub category_id: String,
@@ -203,6 +205,8 @@ pub struct RawMarkerRecord {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MarkerRecord {
+    #[serde(default)]
+    pub crystal: crate::crystals::Crystal,
     pub id: String,
     pub category_id: String,
     pub item_id: String,
@@ -255,6 +259,8 @@ pub struct IndoorEntry {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IndoorScene {
+    #[serde(default)]
+    pub region: Option<String>,
     pub id: String,
     pub name: String,
     #[serde(default)]
@@ -1606,6 +1612,15 @@ pub fn parse_pack_from_sources(
             let resolved_region = resolve_marker_region(&raw, &regions, &scene_names);
 
             MarkerRecord {
+                crystal: crate::crystals::resolve(
+                    &raw.id,
+                    &raw.item_id,
+                    &category_id,
+                    &rewards,
+                    raw.rewards.is_empty(),
+                    raw.errand.as_ref().and_then(|e| e.get("rewardPending"))
+                        .and_then(|v| v.as_bool()).unwrap_or(false),
+                ),
                 id: raw.id,
                 category_id,
                 item_id: raw.item_id,

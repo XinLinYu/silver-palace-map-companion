@@ -1,6 +1,6 @@
 use crate::pack_loader::{point_in_polygon, PackData};
 use crate::proximity_hud::{
-    format_hud_marker_name, matches_elevation_filter, resolve_marker_elevation, HudPoseInput,
+    format_hud_marker_name, matches_elevation_filter, matches_item_filter, resolve_marker_elevation, HudPoseInput,
     INDOOR_MINIMAP_R_PX, SURFACE_MINIMAP_R_PX,
 };
 use crate::storage::{
@@ -88,6 +88,10 @@ pub fn format_distance_meters(meters: Option<u32>, fallback_tier: &str) -> Strin
 }
 
 pub struct NavigationEngine {
+    pub(crate) route: Option<crate::routes::Plan>,
+    pub(crate) preview: Option<crate::routes::Plan>,
+    pub(crate) route_dirty: bool,
+    pub(crate) last_radar_route_key: Option<(bool, u64)>,
     pinned_marker_id: Option<String>,
     auto_mode: bool,
     skipped_ids: HashSet<String>,
@@ -103,6 +107,10 @@ impl Default for NavigationEngine {
 impl NavigationEngine {
     pub fn new() -> Self {
         Self {
+            route: None,
+            preview: None,
+            route_dirty: false,
+            last_radar_route_key: None,
             pinned_marker_id: None,
             auto_mode: false,
             skipped_ids: HashSet::new(),
@@ -194,25 +202,23 @@ impl NavigationEngine {
             if progress.collected_ids.contains(&marker.id) {
                 continue;
             }
-            if hidden_set.contains(marker.item_id.as_str()) {
-                continue;
-            }
-            if config.only_with_password && marker.passwords.is_empty() {
-                continue;
-            }
             if exclude_ids.contains(&marker.id) {
                 continue;
             }
 
             let is_deferred = progress.deferred.contains_key(&marker.id);
-            if is_deferred && deferred_mode == "hide" {
+            let hidden = hidden_set.contains(marker.item_id.as_str())
+                || (is_deferred && deferred_mode == "hide");
+            if !matches_item_filter(config, marker, is_deferred, hidden) {
                 continue;
             }
             let defer_rank: u8 = if is_deferred { 1 } else { 0 };
 
-            let elev = resolve_marker_elevation(marker, &progress.elevation_overrides);
-            if !matches_elevation_filter(&elev.level, &elev_filter) {
-                continue;
+            if !config.only_deferred && elev_filter != "all" {
+                let elev = resolve_marker_elevation(marker, &progress.elevation_overrides);
+                if !matches_elevation_filter(&elev.level, &elev_filter) {
+                    continue;
+                }
             }
 
             let (bucket, dist_px) = if ref_is_indoor {
@@ -272,12 +278,15 @@ impl NavigationEngine {
         progress: &ProgressStore,
         config: &AppConfig,
     ) -> Option<String> {
+        self.pause_route();
         self.skipped_ids.clear();
         let picked = self.pick_nearest_marker(pose_opt, pack, progress, config, &self.skipped_ids);
         if let Some(ref id) = picked {
             self.pinned_marker_id = Some(id.clone());
             self.auto_mode = true;
             self.last_region_key = region_key_for_pose(pose_opt, pack);
+        } else {
+            self.clear();
         }
         picked
     }
@@ -289,6 +298,12 @@ impl NavigationEngine {
         progress: &ProgressStore,
         config: &AppConfig,
     ) -> Option<String> {
+        if let Some(route) = self.route.as_mut().filter(|r| r.running) {
+            route.ids.retain(|id| Some(id) != self.pinned_marker_id.as_ref());
+            self.advance_route_with_pose(pack, progress, pose_opt);
+            self.route_dirty = true;
+            return self.pinned_marker_id.clone();
+        }
         let prev_id = self.pinned_marker_id.clone();
         if let Some(ref cur) = prev_id {
             self.skipped_ids.insert(cur.clone());
@@ -343,16 +358,23 @@ impl NavigationEngine {
         config: &AppConfig,
         newly_deferred_id: Option<&str>,
     ) -> bool {
+        let previous = self.pinned_marker_id.clone();
+        if self.advance_route_with_pose(pack, progress, pose_opt) {
+            return previous != self.pinned_marker_id;
+        }
         let Some(cur_id) = self.pinned_marker_id.clone() else {
             return false;
         };
         let is_collected = progress.collected_ids.contains(&cur_id);
         let hide_deferred = normalize_hud_deferred_mode(&config.hud_deferred_mode) == "hide";
-        let deferred_now = progress.deferred.contains_key(&cur_id) && hide_deferred;
+        let is_deferred = progress.deferred.contains_key(&cur_id);
         // Preserve manual tracking of an already-deferred marker when an unrelated marker is collected;
         // only react to deferral if auto-tracking OR the currently tracked marker was just deferred.
-        let deferred_triggered =
-            deferred_now && (self.auto_mode || newly_deferred_id == Some(cur_id.as_str()));
+        let deferred_triggered = if config.only_deferred {
+            !is_deferred
+        } else {
+            is_deferred && hide_deferred && (self.auto_mode || newly_deferred_id == Some(cur_id.as_str()))
+        };
         if !is_collected && !deferred_triggered {
             return false;
         }
@@ -492,6 +514,7 @@ impl NavigationEngine {
                 let ref_surface = pose_opt
                     .filter(|p| p.target_kind == "surface")
                     .map(|p| [p.lat, p.lng]);
+                let leaving = pose_opt.is_some_and(|p| p.target_kind == "indoor");
                 let picked_entry = pick_nearest_scene_entry(pack, &ind.s, ref_surface);
                 let entry_pos = picked_entry.map(|(_, e)| e.pos);
                 let entry_id = picked_entry.map(|(_, e)| e.id.clone());
@@ -532,7 +555,11 @@ impl NavigationEngine {
                     effective_lat_lng: entry_pos,
                     stage: "to_sewer_entry".to_string(),
                     stage_label: "先去下水道入口".to_string(),
-                    stage_subtext: Some(format!("进下水道后自动切 {}", floor_label)),
+                    stage_subtext: Some(if leaving {
+                        "返回地表后继续追踪".to_string()
+                    } else {
+                        format!("进下水道后自动切 {}", floor_label)
+                    }),
                     distance_meters: dist_m,
                     auto_mode: self.auto_mode,
                     entry_id,
@@ -653,6 +680,7 @@ mod tests {
             pos: [lat, lng],
             note: None,
             rewards: Vec::new(),
+            crystal: Default::default(),
             image: None,
             title: None,
             reward_note: None,
@@ -693,6 +721,7 @@ mod tests {
             ],
             indoor: IndoorData {
                 scenes: vec![IndoorScene {
+                    region: None,
                     id: "sewer_a".to_string(),
                     name: "商业区·下水道".to_string(),
                     floors: vec![
@@ -927,6 +956,43 @@ mod tests {
         );
         assert!(changed_on_defer);
         assert_eq!(nav.pinned_id(), None);
+    }
+
+    #[test]
+    fn deferred_view_limits_nearest_skip_and_auto_next_until_exit() {
+        let pack = make_pack(vec![
+            make_marker("A", "chest_white", "商业区", 500.0, 500.0, None),
+            make_marker("B", "chest_gold", "商业区", 500.0, 510.0, None),
+            make_marker("C", "chest_gold", "商业区", 500.0, 520.0, None),
+        ]);
+        let pose = HudPoseInput {
+            target_kind: "surface".into(), scene_id: None, floor_id: None,
+            lat: 500.0, lng: 500.0, heading_deg: 0.0, in_room: false,
+        };
+        let mut progress = ProgressStore::default();
+        let mut nav = NavigationEngine::new();
+        let mut cfg = AppConfig::default();
+        nav.pin_marker("A".into(), true);
+        cfg.only_deferred = true;
+        cfg.only_with_password = true;
+        cfg.hidden_item_ids.push("chest_gold".into());
+        cfg.elevation_filter = "elevated".into();
+        assert!(nav.find_nearest(Some(&pose), &pack, &progress, &cfg).is_none());
+        assert!(nav.pinned_id().is_none());
+        progress.set_deferred("B", true, None);
+        progress.set_deferred("C", true, Some("回头"));
+        assert_eq!(nav.find_nearest(Some(&pose), &pack, &progress, &cfg).as_deref(), Some("B"));
+        assert_eq!(nav.skip_current(Some(&pose), &pack, &progress, &cfg).as_deref(), Some("C"));
+        cfg.hud_deferred_mode = "demote".into();
+        nav.find_nearest(Some(&pose), &pack, &progress, &cfg);
+        progress.set_collected(&["B".into()], true, None);
+        assert!(nav.on_progress_mutated(Some(&pose), &pack, &progress, &cfg));
+        assert_eq!(nav.pinned_id(), Some("C"));
+        progress.set_deferred("C", false, None);
+        assert!(nav.on_progress_mutated(Some(&pose), &pack, &progress, &cfg));
+        assert!(nav.pinned_id().is_none());
+        cfg.only_deferred = false;
+        assert!(nav.find_nearest(Some(&pose), &pack, &progress, &cfg).is_none());
     }
 
     #[test]

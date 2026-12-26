@@ -1,11 +1,11 @@
 {
   "name": "silver-palace-map-companion",
-  "version": "1.3.3",
+  "version": "1.4.0",
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "vite",
-    "build": "tsc --noEmit && vite build",
+    "dev": "vite build --mode phone && vite",
+    "build": "tsc --noEmit && vite build && vite build --mode phone",
     "tauri": "tauri"
   },
   "dependencies": {

@@ -88,6 +88,18 @@ export class MapCanvas {
   private searchMatchIdSet: ReadonlySet<string> | null = null;
   private selectedId: string | null = null;
   private navigationState: NavigationStatePayload | null = null;
+  private routeIds: string[] = [];
+  private routeNumbers = new Map<string, number>();
+  private routePreview = false;
+  private routeById = new Map<string, MarkerRecord>();
+  private indoorEntriesByScene = new Map<string, { pos: [number, number] }[]>();
+  private cachedRouteViewKey = '';
+  private cachedRouteStaticStops: Array<{ lat: number; lng: number; num: number; entry?: boolean }> = [];
+  private cachedRouteHasPoseDependentFirst = false;
+  // Reusable flat scratch buffers for zero-GC 60fps route rendering ([x, y, num, isEntry] quads + arrows)
+  private routeStopBuf: number[] = [];
+  private routeArrowBuf: number[] = [];
+  private routeOccupiedSet = new Set<number>();
   private paused = false;
 
   private activeImgW = 6144;
@@ -310,6 +322,18 @@ export class MapCanvas {
     this.onlyDeferred = onlyDeferred;
   }
 
+  public setRoute(ids: string[], preview = false): void {
+    const sameIds =
+      ids.length === this.routeIds.length && ids.every((id, idx) => id === this.routeIds[idx]);
+    if (sameIds && preview === this.routePreview) return;
+    this.routeIds = ids;
+    this.routeNumbers = new Map(ids.map((id, index) => [id, index + 1]));
+    this.routePreview = preview;
+    this.cachedRouteViewKey = '';
+    if (this.pack) this.renderMarkers();
+    this.scheduleTrackRedraw();
+  }
+
   public setNavigationState(nav: NavigationStatePayload | null): void {
     this.navigationState = nav;
     this.scheduleTrackRedraw();
@@ -393,6 +417,10 @@ export class MapCanvas {
     this.callbacks.onBoxSelectMarkers(ids);
   }
 
+  public getPlayerPose(): PlayerPosePayload | null {
+    return this.playerPose;
+  }
+
   public getTrailSegmentCount(): number {
     return this.playerPose?.segments.length ?? 0;
   }
@@ -458,7 +486,11 @@ export class MapCanvas {
     }
   }
 
-  public centerOnPlayerNow(adjustZoom = true, smooth = false): boolean {
+  public centerOnPlayerNow(
+    adjustZoom = true,
+    smooth = false,
+    preferredZoom?: { surface: [number, number]; indoor: [number, number] },
+  ): boolean {
     const pose = this.playerPose;
     if (!this.pack || this.poseUnavailable || !pose || !this.isPlayablePose(pose) || !pose.latLng) {
       return false;
@@ -497,13 +529,23 @@ export class MapCanvas {
     }
 
     const viewChanged = nextView !== null;
-    const isCompactIndoor =
-      (nextView ? nextView.kind === 'indoor' : this.activeView.kind === 'indoor') &&
-      Math.min(nextW, nextH) <= 1200;
-    const minTargetZoom = isCompactIndoor ? 0.45 : 0.15;
+    const isIndoorView = (nextView ? nextView.kind : this.activeView.kind) === 'indoor';
+    const isCompactIndoor = isIndoorView && Math.min(nextW, nextH) <= 1200;
+    const minTargetZoom = preferredZoom
+      ? isIndoorView
+        ? preferredZoom.indoor[0]
+        : preferredZoom.surface[0]
+      : isCompactIndoor
+        ? 0.45
+        : 0.15;
+    const maxTargetZoom = preferredZoom
+      ? isIndoorView
+        ? preferredZoom.indoor[1]
+        : preferredZoom.surface[1]
+      : 1.25;
     const shouldAdjustZoom = adjustZoom || viewChanged;
     const targetZoom = shouldAdjustZoom
-      ? Math.min(1.25, Math.max(minTargetZoom, curZoom))
+      ? Math.min(maxTargetZoom, Math.max(minTargetZoom, curZoom))
       : Math.max(-3.0, Math.min(2.0, curZoom));
 
     if (nextView) {
@@ -655,9 +697,13 @@ export class MapCanvas {
   private rebuildLayerMarkerPartitions(pack: PackData): void {
     this.searchHaystackById.clear();
     this.markerLatLngById.clear();
+    this.routeById = new Map(pack.markers.map(m => [m.id, m]));
+    this.indoorEntriesByScene.clear();
+    this.cachedRouteViewKey = '';
     this.lastRumorKey = '';
     const floorHeightByKey = new Map<string, number>();
     for (const sc of pack.indoor.scenes) {
+      this.indoorEntriesByScene.set(sc.id, sc.entries);
       for (const fl of sc.floors) {
         floorHeightByKey.set(`${sc.id}::${fl.id}`, fl.h);
       }
@@ -1404,13 +1450,14 @@ export class MapCanvas {
       const isCollected = this.collectedSet.has(m.id);
       if (!isGuideShowcase && this.hideCollected && isCollected && m.id !== this.selectedId) continue;
 
-      if (!isGuideShowcase && this.onlyDeferred) {
+      const showTarget = isGuideShowcase || this.routeNumbers.has(m.id);
+      if (!showTarget && this.onlyDeferred) {
         const isDef = Object.prototype.hasOwnProperty.call(this.deferredMap, m.id) && !isCollected;
         if (!isDef && m.id !== this.selectedId) continue;
       }
 
       const elev = resolveMarkerElevation(m, this.elevationOverrides);
-      if (!isGuideShowcase && this.searchQuery) {
+      if (!showTarget && this.searchQuery) {
         if (this.searchMatchIdSet) {
           if (!this.searchMatchIdSet.has(m.id)) continue;
         } else {
@@ -1424,7 +1471,7 @@ export class MapCanvas {
       }
 
       if (
-        !isGuideShowcase &&
+        !showTarget &&
         !this.onlyDeferred &&
         this.hiddenItems.has(m.itemId) &&
         m.id !== this.selectedId &&
@@ -1434,7 +1481,7 @@ export class MapCanvas {
       }
 
       if (
-        !isGuideShowcase &&
+        !showTarget &&
         !this.onlyDeferred &&
         !matchesElevationFilter(elev.level, this.elevationFilter) &&
         m.id !== this.selectedId
@@ -1443,7 +1490,7 @@ export class MapCanvas {
       }
 
       if (
-        !isGuideShowcase &&
+        !showTarget &&
         !this.onlyDeferred &&
         this.onlyWithPassword &&
         m.passwords.length === 0 &&
@@ -1655,7 +1702,7 @@ export class MapCanvas {
       return null;
     })();
 
-    if (!poseOnActiveView && !hasActiveSegments && !navTargetOnActiveView) {
+    if (!poseOnActiveView && !hasActiveSegments && !navTargetOnActiveView && !this.routeIds.length) {
       if (this.trackCanvasDirty) {
         const dpr = Math.min(window.devicePixelRatio || 1, 2.0);
         this.trackCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
@@ -1691,8 +1738,180 @@ export class MapCanvas {
     const sx = L.CRS.Simple.scale(this.map.getZoom());
     const sy = -sx;
 
+    if (this.routeIds.length) {
+      const isSurfaceView = this.activeView.kind === 'surface';
+      const viewKey =
+        this.activeView.kind === 'surface'
+          ? 'surface'
+          : `indoor:${this.activeView.sceneId}:${this.activeView.floorId}`;
+      if (this.cachedRouteViewKey !== viewKey) {
+        this.cachedRouteViewKey = viewKey;
+        const staticStops: Array<{ lat: number; lng: number; num: number; entry?: boolean }> = [];
+        let hasPoseDependentFirst = false;
+        for (const [id, num] of this.routeNumbers) {
+          const marker = this.routeById.get(id);
+          if (!marker) continue;
+          const indoor = marker.indoor;
+          if (indoor && isSurfaceView) {
+            const previous = num >= 2 ? this.routeById.get(this.routeIds[num - 2]) : undefined;
+            const from = previous?.indoor ? null : previous?.pos ?? null;
+            if (!from && num === 1) {
+              hasPoseDependentFirst = true;
+              continue;
+            }
+            const entries = this.indoorEntriesByScene.get(indoor.s);
+            if (from && entries && entries.length > 0) {
+              let bestPos = entries[0].pos;
+              let bestDistSq =
+                (from[0] - bestPos[0]) * (from[0] - bestPos[0]) +
+                (from[1] - bestPos[1]) * (from[1] - bestPos[1]);
+              for (let ei = 1; ei < entries.length; ei++) {
+                const ep = entries[ei].pos;
+                const dLat = from[0] - ep[0];
+                const dLng = from[1] - ep[1];
+                const dSq = dLat * dLat + dLng * dLng;
+                if (dSq < bestDistSq) {
+                  bestDistSq = dSq;
+                  bestPos = ep;
+                }
+              }
+              staticStops.push({ lat: bestPos[0], lng: bestPos[1], num, entry: true });
+            }
+            continue;
+          }
+          if (!this.segmentMatchesActiveView(indoor ? 'indoor' : 'surface', indoor?.s ?? null, indoor?.f ?? null)) continue;
+          const ll = this.markerLatLngById.get(id);
+          if (ll) staticStops.push({ lat: ll.lat, lng: ll.lng, num });
+        }
+        this.cachedRouteStaticStops = staticStops;
+        this.cachedRouteHasPoseDependentFirst = hasPoseDependentFirst;
+      }
+
+      const buf = this.routeStopBuf;
+      buf.length = 0;
+      if (poseOnActiveView && pose?.latLng) {
+        buf.push(ox + pose.latLng[1] * sx, oy + pose.latLng[0] * sy, 0, 0);
+        if (this.cachedRouteHasPoseDependentFirst) {
+          const firstMarker = this.routeById.get(this.routeIds[0]);
+          const entries = firstMarker?.indoor
+            ? this.indoorEntriesByScene.get(firstMarker.indoor.s)
+            : undefined;
+          if (entries && entries.length > 0) {
+            const from = pose.latLng;
+            let bestPos = entries[0].pos;
+            let bestDistSq =
+              (from[0] - bestPos[0]) * (from[0] - bestPos[0]) +
+              (from[1] - bestPos[1]) * (from[1] - bestPos[1]);
+            for (let ei = 1; ei < entries.length; ei++) {
+              const ep = entries[ei].pos;
+              const dLat = from[0] - ep[0];
+              const dLng = from[1] - ep[1];
+              const dSq = dLat * dLat + dLng * dLng;
+              if (dSq < bestDistSq) {
+                bestDistSq = dSq;
+                bestPos = ep;
+              }
+            }
+            buf.push(ox + bestPos[1] * sx, oy + bestPos[0] * sy, 1, 1);
+          }
+        }
+      }
+      for (let i = 0; i < this.cachedRouteStaticStops.length; i++) {
+        const s = this.cachedRouteStaticStops[i];
+        buf.push(ox + s.lng * sx, oy + s.lat * sy, s.num, s.entry ? 1 : 0);
+      }
+
+      ctx.save();
+      ctx.lineJoin = 'round';
+      const color = this.routePreview ? '#fcd34d' : '#5eead4';
+      const pad = 64;
+      const viewW = size.x;
+      const viewH = size.y;
+      const arrowBuf = this.routeArrowBuf;
+      arrowBuf.length = 0;
+
+      ctx.beginPath();
+      for (let i = 4; i < buf.length; i += 4) {
+        const aEntry = buf[i - 1];
+        const aNum = buf[i - 2];
+        const bNum = buf[i + 2];
+        if (aEntry || aNum + 1 !== bNum) continue;
+        const ax = buf[i - 4];
+        const ay = buf[i - 3];
+        const bx = buf[i];
+        const by = buf[i + 1];
+        if (
+          (ax < -pad && bx < -pad) ||
+          (ax > viewW + pad && bx > viewW + pad) ||
+          (ay < -pad && by < -pad) ||
+          (ay > viewH + pad && by > viewH + pad)
+        ) {
+          continue;
+        }
+        ctx.moveTo(ax, ay);
+        ctx.lineTo(bx, by);
+        const dxRaw = bx - ax;
+        const dyRaw = by - ay;
+        const lenSq = dxRaw * dxRaw + dyRaw * dyRaw;
+        if (lenSq < 2916) continue;
+        const mx = (ax + bx) * 0.5;
+        const my = (ay + by) * 0.5;
+        if (mx < -16 || mx > viewW + 16 || my < -16 || my > viewH + 16) continue;
+        const invLen = 1 / Math.sqrt(lenSq);
+        arrowBuf.push(mx, my, dxRaw * invLen, dyRaw * invLen);
+      }
+      ctx.lineWidth = 5;
+      ctx.strokeStyle = '#0c1321bb';
+      ctx.stroke();
+      ctx.lineWidth = 2.2;
+      ctx.strokeStyle = color;
+      ctx.stroke();
+
+      if (arrowBuf.length > 0) {
+        ctx.fillStyle = color;
+        ctx.beginPath();
+        for (let i = 0; i < arrowBuf.length; i += 4) {
+          const mx = arrowBuf[i];
+          const my = arrowBuf[i + 1];
+          const dx = arrowBuf[i + 2];
+          const dy = arrowBuf[i + 3];
+          ctx.moveTo(mx + 6 * dx, my + 6 * dy);
+          ctx.lineTo(mx - 4 * dx + 4 * dy, my - 4 * dy - 4 * dx);
+          ctx.lineTo(mx - 4 * dx - 4 * dy, my - 4 * dy + 4 * dx);
+          ctx.closePath();
+        }
+        ctx.fill();
+      }
+
+      ctx.font = 'bold 11px "Segoe UI Variable", "Segoe UI", system-ui, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      const occupied = this.routeOccupiedSet;
+      occupied.clear();
+      for (let i = 0; i < buf.length; i += 4) {
+        const x = buf[i];
+        const y = buf[i + 1];
+        const num = buf[i + 2];
+        if (!num || x < -30 || x > viewW + 30 || y < 0 || y > viewH + 50) continue;
+        const gx = Math.floor(x / 48) + 2048;
+        const gy = Math.floor(y / 35) + 2048;
+        const key = (gx << 14) | (gy & 0x3fff);
+        if (occupied.has(key) || (num > 5 && sx < 0.65 && num % 10 !== 0)) continue;
+        occupied.add(key);
+        const label = String(num);
+        const w = Math.max(21, label.length * 7 + 10);
+        ctx.fillStyle = num === 1 ? '#fff' : color;
+        ctx.beginPath();
+        ctx.roundRect(x - w / 2, y - 42, w, 17, 6);
+        ctx.fill();
+        ctx.fillStyle = '#101921';
+        ctx.fillText(label, x, y - 33);
+      }
+      ctx.restore();
+    }
+
     // 0. Active tracking dashed guide line & target halo ring
-    if (navTargetOnActiveView) {
+    if (navTargetOnActiveView && !this.routePreview) {
       const tx = ox + navTargetOnActiveView.latLng[1] * sx;
       const ty = oy + navTargetOnActiveView.latLng[0] * sy;
       const accentColor = navTargetOnActiveView.isSewerEntry ? '#2dd4bf' : '#60a5fa';

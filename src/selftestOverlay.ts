@@ -2,6 +2,8 @@
 import { emitTo, listen } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 
+let heldPhoto: HTMLImageElement | null = null;
+
 function checkLayout(name: string): string[] {
   const issues: string[] = [];
   const root = document.querySelector<HTMLElement>('#hudRoot, #radarCard, #miniPillOrb, #peekCard');
@@ -25,13 +27,30 @@ function checkLayout(name: string): string[] {
   const required = [
     '.hud-header-badge', '.hud-kbd', '.hud-elev-chip', '.hud-row-dir', '.hud-tier-sep',
     '.hud-tier-strong', '.hud-pwd-code', '.hud-pin-act-btn', '.hud-undo-btn',
-    '.radar-topbar-btns', '.radar-mini-btn', '.radar-tip-code', '.radar-tip-hint', '.peek-pwd-code',
+    '.hud-route-strip', '.hud-route-meta',
+    '.radar-topbar-btns', '.radar-mini-btn', '.radar-tip-code', '.radar-tip-hint',
+    '.radar-route-pill', '.peek-pwd-code',
   ];
   for (const el of document.querySelectorAll<HTMLElement>(required.join(','))) {
-    if (!el.getClientRects().length) continue;
+    if (!el.getClientRects().length || getComputedStyle(el).opacity === '0') continue;
     const r = el.getBoundingClientRect();
     if (el.scrollWidth > el.clientWidth + 1 || r.left < 0 || r.right > innerWidth + 1) {
       issues.push(`${el.className} clipped (${el.scrollWidth}/${el.clientWidth})`);
+    }
+  }
+  const routePill = document.getElementById('radarRoutePill');
+  if (routePill && !routePill.hidden && getComputedStyle(routePill).opacity !== '0') {
+    const pr = routePill.getBoundingClientRect();
+    for (const id of ['radarNorth', 'radarCompassDial', 'radarTopBar', 'radarHoverTip', 'radarStatusStrip']) {
+      const other = document.getElementById(id);
+      if (!other || other.hidden || getComputedStyle(other).opacity === '0') continue;
+      const or = other.getBoundingClientRect();
+      if (or.width <= 0 || or.height <= 0) continue;
+      const ox = Math.min(pr.right, or.right) - Math.max(pr.left, or.left);
+      const oy = Math.min(pr.bottom, or.bottom) - Math.max(pr.top, or.top);
+      if (ox > 1 && oy > 1) {
+        issues.push(`radarRoutePill overlaps ${id}`);
+      }
     }
   }
   const hud = document.getElementById('hudWindow');
@@ -64,6 +83,13 @@ function checkLayout(name: string): string[] {
   }
   const photo = document.querySelector<HTMLImageElement>('#peekImg');
   if (root.id === 'peekCard' && !photo?.naturalWidth) issues.push('preview photo missing');
+  if (name.includes('sewer_hold')) {
+    if (!document.querySelector('#peekRoot.is-visible .peek-source-badge.is-sewer') || !photo?.src.includes('SE1202')) {
+      issues.push('sewer preview hidden or wrong entry');
+    }
+    if (name.endsWith('begin')) heldPhoto = photo;
+    else if (photo !== heldPhoto) issues.push('held photo replaced during HUD refresh');
+  }
   return issues;
 }
 

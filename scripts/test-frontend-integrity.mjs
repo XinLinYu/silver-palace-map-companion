@@ -252,6 +252,11 @@ const tsFiles = [
   'src/components/FloatingMinimap.ts',
   'src/components/MiniPill.ts',
   'src/components/ProximityHud.ts',
+  'src/components/CollectionPanel.ts',
+  'src/components/AlertModal.ts',
+  'src/components/WhatsNewModal.ts',
+  'src/releaseNotes.ts',
+  'src/mobile.ts',
 ];
 const emojiRegex = /[\u{1F300}-\u{1FAFF}]/u;
 for (const rel of tsFiles) {

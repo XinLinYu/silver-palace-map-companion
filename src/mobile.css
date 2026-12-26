@@ -1,0 +1,365 @@
+.phone { margin:0; height:100dvh; color:var(--ink-primary); background:var(--bg-void); }
+.phone #mapCanvas { position:absolute; inset:0; }
+.phone #phoneBar, .phone #phoneTools, .phone #phoneStatus, .phone-sheet {
+  position:fixed;
+  z-index:900;
+  background: var(--bg-panel);
+  border: 1px solid var(--hairline-strong);
+  border-radius:14px;
+  box-shadow:var(--shadow-panel);
+  font-size:14px;
+}
+.phone #phoneBar, .phone #phoneTools, .phone-sheet {
+  width:min(94%,460px);
+  left:50%;
+  transform:translateX(-50%);
+  padding:8px;
+}
+.phone #phoneBar { top: max(10px,env(safe-area-inset-top)); display:flex; align-items:center; gap:6px; }
+.phone #phoneBar .phone-view-select { width:44%; flex-shrink:0; }
+.phone #phoneBar .phone-view-select .sp-select-trigger {
+  height: 36px;
+  border-radius: 8px;
+  padding: 0 8px 0 10px;
+  font-size: 13.5px;
+  font-weight: 500;
+}
+.phone #phoneBar input { flex:1; font-size:16px; min-height:36px; }
+.phone #phoneTools { bottom:max(10px,env(safe-area-inset-bottom)); }
+.phone .sp-row button { min-height:42px; font-size:14px; }
+
+/* Active Navigation + Route Strip above bottom bar */
+.phone .phone-nav-strip {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  margin-bottom: 7px;
+}
+.phone .phone-nav-main {
+  flex: 1;
+  min-width: 0;
+  min-height: 38px;
+  padding: 5px 9px;
+  justify-content: flex-start;
+  gap: 6px;
+  overflow: hidden;
+  text-align: left;
+  background: var(--accent-soft);
+  border-color: var(--accent-ring);
+  color: var(--ink-primary);
+}
+.phone .phone-nav-route-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1.5px 6px;
+  border-radius: 5px;
+  background: var(--teal-soft);
+  color: var(--teal-ink);
+  font-size: 11.5px;
+  font-weight: 650;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.phone .phone-nav-stage {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--accent-ink);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.phone .phone-nav-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13px;
+  font-weight: 600;
+}
+.phone .phone-nav-pwd {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1.5px 6px;
+  border-radius: 5px;
+  background: var(--pwd-bg);
+  color: var(--pwd-code);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 700;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.phone .phone-nav-act {
+  flex: none;
+  width: 38px;
+  min-height: 38px;
+  padding: 0;
+}
+
+.phone #phoneStatus {
+  top:calc(max(10px,env(safe-area-inset-top)) + 62px);
+  left:3%;
+  padding:5px 10px;
+  color:var(--amber-ink);
+  font-size:12px;
+  pointer-events:none;
+}
+.phone #phoneStatus.live { color:var(--teal-ink); }
+
+.phone .phone-sheet {
+  max-height:64dvh;
+  bottom:max(10px,env(safe-area-inset-bottom));
+  z-index:950;
+  overflow:auto;
+  overscroll-behavior:contain;
+  padding:0 14px 16px;
+  user-select:text;
+}
+.phone .phone-sheet-body > * + * {
+  margin-block-start: 10px;
+}
+.phone .phone-sheet.is-entering {
+  animation: spPhoneSheetReveal 0.2s var(--ease-standard) both;
+}
+@keyframes spPhoneSheetReveal {
+  0% {
+    opacity: 0;
+    transform: translate3d(-50%, 8px, 0);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(-50%, 0, 0);
+  }
+}
+
+/* PC-Parity DetailPopover mounted as mobile bottom sheet */
+.phone .phone-detail-sheet {
+  position: fixed;
+  top: auto;
+  right: auto;
+  left: 50%;
+  bottom: max(10px, env(safe-area-inset-bottom));
+  transform: translateX(-50%);
+  width: min(94%, 460px);
+  max-width: min(94%, 460px);
+  max-height: 70dvh;
+  z-index: 955;
+  padding: 14px;
+  border-radius: 14px;
+  overscroll-behavior: contain;
+}
+.phone .phone-detail-sheet.is-open {
+  animation: spPhoneSheetReveal 0.2s var(--ease-standard) both;
+}
+.phone .phone-detail-sheet.is-switching {
+  animation: none;
+}
+.phone .phone-detail-sheet.is-closing {
+  animation: spPhoneSheetHide 0.14s var(--ease-exit) both;
+}
+@keyframes spPhoneSheetHide {
+  0% { opacity: 1; transform: translate3d(-50%, 0, 0); }
+  100% { opacity: 0; transform: translate3d(-50%, 10px, 0); }
+}
+/* Ensure DetailPopover's native .tb-btn / .elev-opt-btn / .sibling-tab styles win over generic .phone button rules */
+.phone .phone-detail-sheet .tb-btn {
+  min-height: 36px;
+  padding: 0 11px;
+}
+.phone .phone-detail-sheet .tb-btn.icon-only {
+  width: 34px;
+  height: 34px;
+  min-height: 34px;
+  padding: 0;
+}
+.phone .phone-detail-sheet .tb-btn.primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-on);
+}
+.phone .phone-detail-sheet .detail-qa-btn.active {
+  background: var(--accent-soft);
+  border-color: var(--accent-ring);
+  color: var(--accent-ink);
+}
+.phone .phone-detail-sheet .detail-qa-btn.is-deferred-active {
+  background: var(--amber-soft);
+  border-color: var(--amber);
+  color: var(--amber-ink);
+}
+.phone .phone-detail-sheet .detail-reason-pill {
+  min-height: 30px;
+  padding: 3px 10px;
+  font-size: 12.5px;
+}
+.phone .phone-detail-sheet .detail-reason-pill.active {
+  background: var(--amber-soft);
+  border-color: var(--amber);
+  color: var(--amber-ink);
+}
+.phone .phone-detail-sheet .elev-opt-btn {
+  height: 34px;
+  min-height: 34px;
+  padding: 0 4px;
+  font-size: 12.5px;
+}
+.phone .phone-detail-sheet .elev-reset-btn {
+  min-height: 24px;
+  padding: 0 4px;
+  border: none;
+  background: transparent;
+  color: var(--accent-ink);
+}
+.phone .phone-detail-sheet .sibling-tab {
+  min-height: 30px;
+  padding: 4px 9px;
+}
+.phone .phone-detail-sheet .note-editor-row input {
+  font-size: 16px;
+  min-height: 38px;
+}
+.phone .phone-detail-sheet .detail-footer .tb-btn {
+  height: 42px;
+  min-height: 42px;
+  font-size: 15px;
+}
+
+/* Mobile Toast / Undo Notification */
+.phone .phone-toast {
+  position: fixed;
+  left: 50%;
+  top: calc(max(10px, env(safe-area-inset-top)) + 94px);
+  transform: translateX(-50%);
+  z-index: 990;
+  width: max-content;
+  max-width: min(92vw, 420px);
+  padding: 8px 12px;
+  border-radius: 10px;
+  background: var(--bg-panel);
+  border: 1px solid var(--hairline-strong);
+  box-shadow: var(--shadow-float);
+  color: var(--ink-primary);
+  font-size: 13.5px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.phone .phone-toast-text {
+  min-width: 0;
+  line-height: 1.4;
+}
+.phone .phone-toast-undo {
+  flex: none;
+  height: 30px;
+  min-height: 30px;
+  padding: 0 10px;
+  font-size: 13px;
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-on);
+}
+.phone .phone-lightbox {
+  z-index: 1050;
+  padding: 16px;
+}
+html[data-mobile] .sp-alert-backdrop {
+  z-index: 1010;
+}
+
+.phone-sheet[hidden], .phone #phoneBar:empty, .phone #phoneTools:empty,
+.phone .sp-canvas-tooltip, .phone .sewer-entry-preview { display:none; }
+.phone-sheet-body > button { width:100%; justify-content:flex-start; text-align:left; min-height:40px; }
+.phone-sheet .phone-route-stops {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.phone-sheet .sp-stop {
+  width: 100%;
+  text-align: left;
+  justify-content: flex-start;
+  gap: 10px;
+  min-height: 44px;
+}
+.phone-sheet .sp-select { width: 100%; }
+.phone-sheet .sp-select .sp-select-trigger {
+  height: 40px;
+  border-radius: 8px;
+  padding: 0 10px 0 11px;
+  font-size: 14px;
+  font-weight: 500;
+}
+.phone-sheet .phone-route-limit {
+  justify-content: space-between;
+  font-size: 13.5px;
+}
+.phone-sheet .phone-route-limit input[type=number] {
+  width: 84px;
+  min-height: 36px;
+  font-size: 16px;
+}
+.phone-sheet .phone-route-check {
+  font-size: 13.5px;
+}
+.phone-sheet input[type=checkbox]:not(.sp-switch) { width:18px; height:18px; }
+.phone-sheet p { white-space:pre-line; }
+.phone-sheet .phone-hide-toggle {
+  justify-content: space-between;
+  padding: 2px 2px 0;
+  font-size: 13.5px;
+  font-weight: 500;
+  color: var(--ink-primary);
+}
+.phone-sheet .phone-filter-groups {
+  margin-block-start: 4px;
+  user-select: none;
+}
+.phone-sheet .sp-pager-btn {
+  flex: none;
+  width: 30px;
+  height: 30px;
+  min-height: 30px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--ink-secondary);
+}
+.phone-sheet .sp-pager-btn:disabled {
+  opacity: 0.36;
+}
+html[data-mobile] .sp-select-option {
+  min-height: 38px;
+  padding: 7px 10px;
+  font-size: 14px;
+}
+html[data-mobile] .sp-alert-btn {
+  height: 42px;
+  font-size: 14.5px;
+}
+.phone .sp-district-label { font-size:12px; }
+@media (orientation:landscape) and (max-height:560px) {
+  .phone #phoneBar, .phone #phoneTools, .phone .phone-sheet, .phone .phone-detail-sheet {
+    width: 44%;
+    left: 10px;
+    transform: none;
+  }
+  .phone #phoneTools .sp-row button {
+    gap: 4px;
+    padding-inline: 5px;
+    font-size: 12.5px;
+  }
+  .phone .phone-sheet, .phone .phone-detail-sheet {
+    max-height: calc(100dvh - 24px);
+    left: auto;
+    right: 10px;
+    bottom: 10px;
+  }
+  .phone .phone-sheet.is-entering,
+  .phone .phone-detail-sheet.is-open {
+    animation: spTabReveal 0.2s var(--ease-standard) both;
+  }
+  .phone .phone-detail-sheet.is-closing {
+    animation: spBackdropOut 0.14s var(--ease-exit) both;
+  }
+}

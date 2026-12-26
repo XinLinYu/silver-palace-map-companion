@@ -197,6 +197,8 @@ export function getPackAssetRevision(): string {
 export function packAssetUrl(relPath: string): string {
   const clean = relPath.replace(/^\.\//, '').replace(/^\/+/, '');
   const scheme = window.location.protocol === 'https:' ? 'https' : 'http';
-  const base = `${scheme}://sppack.localhost/${encodeURI(clean)}`;
+  const base = document.documentElement.hasAttribute('data-mobile')
+    ? `/media/${clean.split('/').map(encodeURIComponent).join('/')}`
+    : `${scheme}://sppack.localhost/${encodeURI(clean)}`;
   return activePackAssetRevision ? `${base}?v=${activePackAssetRevision}` : base;
 }

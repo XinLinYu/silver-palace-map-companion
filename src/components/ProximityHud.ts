@@ -337,6 +337,8 @@ export class ProximityHud {
     const showKbd = this.snapshot.hotkeyEnabled && pinned.slotIndex !== null;
     const conflictSet = new Set(this.snapshot.hotkeyConflictSlots ?? []);
     const isConflict = pinned.slotIndex !== null && conflictSet.has(pinned.slotIndex);
+    const route = this.snapshot.route ?? null;
+    const routeStructKey = route ? route.mode : '';
     const key = [
       loc,
       pinned.markerId,
@@ -355,11 +357,12 @@ export class ProximityHud {
       showKbd ? '1' : '0',
       isConflict ? '1' : '0',
       this.snapshot.hotkeyModifier,
+      routeStructKey,
     ].join('|');
 
     this.pinHostEl.hidden = false;
     if (key === this.lastPinStructureKey) {
-      this.patchPinnedMetricsInPlace(pinned);
+      this.patchPinnedMetricsInPlace(pinned, route);
       return;
     }
     this.lastPinStructureKey = key;
@@ -380,8 +383,9 @@ export class ProximityHud {
         : '';
 
     const locFloor = pinned.floorLabel ? localizeFloor(pinned.floorLabel, loc) : '';
-    const stageLabelLoc =
-      pinned.stage === 'to_sewer_entry'
+    const stageLabelLoc = pinned.stageSubtext === '返回地表后继续追踪'
+      ? t('hud.stageReturnSurface')
+      : pinned.stage === 'to_sewer_entry'
         ? t('hud.stageToSewer')
         : pinned.stage === 'switch_floor'
           ? t('hud.stageSwitchFloor', { floor: locFloor || pinned.stageLabel })
@@ -433,8 +437,19 @@ export class ProximityHud {
            </div>`
         : '';
 
+    const routeStripHtml = route
+      ? `<div class="hud-route-strip" id="hudRouteStrip">
+           <span class="hud-route-left">
+             <span class="hud-route-ic">${iconHtml('route', 11)}</span>
+             <span class="hud-route-mode">${escapeHtml(t(`run.${route.mode}`))}</span>
+           </span>
+           <span class="hud-route-meta">${escapeHtml(t('hud.routeRemain', { count: route.remainingStops }))}${route.meters > 0 ? ` · ≈${route.meters.toLocaleString()}m` : ''}</span>
+         </div>`
+      : '';
+
     this.pinHostEl.innerHTML = `
       <div class="hud-pin-card" data-pin-marker-id="${escapeHtml(pinned.markerId)}">
+        ${routeStripHtml}
         <div class="hud-pin-head">
           <div class="hud-pin-status">
             <span class="hud-pin-ic">${iconHtml('navigation', 12)}</span>
@@ -475,7 +490,19 @@ export class ProximityHud {
     });
   }
 
-  private patchPinnedMetricsInPlace(pinned: ProximityHudPinnedItem): void {
+  private patchPinnedMetricsInPlace(
+    pinned: ProximityHudPinnedItem,
+    route: ProximityHudPayload['route'],
+  ): void {
+    if (route) {
+      const routeMetaEl = this.pinHostEl.querySelector<HTMLElement>('.hud-route-meta');
+      if (routeMetaEl) {
+        const nextRouteMeta = `${t('hud.routeRemain', { count: route.remainingStops })}${route.meters > 0 ? ` · ≈${route.meters.toLocaleString()}m` : ''}`;
+        if (routeMetaEl.textContent !== nextRouteMeta) {
+          routeMetaEl.textContent = nextRouteMeta;
+        }
+      }
+    }
     const dirEl = this.pinHostEl.querySelector<HTMLElement>('.hud-pin-dir');
     if (!dirEl) return;
     const mode = pinned.showArrow ? 'arrow' : 'text';

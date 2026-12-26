@@ -1,6 +1,7 @@
 import { defineConfig } from 'vite';
 
-export default defineConfig({
+export default defineConfig(({ mode }) => ({
+  base: mode === 'phone' ? '/phone/' : '/',
   clearScreen: false,
   server: {
     port: 1420,
@@ -9,9 +10,10 @@ export default defineConfig({
   },
   build: {
     target: 'es2022',
-    outDir: 'dist',
+    outDir: mode === 'phone' ? 'dist/phone' : 'dist',
     emptyOutDir: true,
     rollupOptions: {
+      input: mode === 'phone' ? 'mobile.html' : 'index.html',
       output: {
         manualChunks(id) {
           if (id.includes('node_modules/leaflet')) {
@@ -25,4 +27,4 @@ export default defineConfig({
       },
     },
   },
-});
+}));

@@ -39,6 +39,10 @@ export interface FeatureGuideStep {
   preferredPlacement: GuidePlacement;
   /** Ensure the left sidebar is expanded on the 'legend' tab before spotlighting. */
   requireSidebarLegend?: boolean;
+  /** Ensure the left sidebar is expanded before spotlighting (without forcing legend tab). */
+  requireSidebarOpen?: boolean;
+  /** Prepare the CollectionPanel in a deterministic non-destructive guide demo state. */
+  collectionGuideMode?: 'entry' | 'route-form' | 'phone-start' | 'phone-qr';
   /** Scroll target elements into view inside any scrollable modal/panel before measuring. */
   scrollTargetIntoView?: boolean;
   /** Optional static screenshot override (e.g. '/onboarding/hud.webp'). */
@@ -201,6 +205,137 @@ export const FEATURE_GUIDE_STEPS: readonly FeatureGuideStep[] = [
       ),
     renderPreview: (cfg) => renderHotkeysSummaryPreview(cfg),
   },
+  {
+    id: 'v140_route_entry',
+    addedIn: '1.4.0',
+    title: '路线规划：一键排好清图顺序',
+    getTitle: () =>
+      pickL('路线规划：一键排好清图顺序', '路線規劃：一鍵排好清圖順序', 'Route Planning: Optimal Sweep Order'),
+    targetSelectors: ['#btnOpenRoutePanel'],
+    spotlightPadding: 3,
+    preferredPlacement: 'right',
+    requireSidebarOpen: true,
+    collectionGuideMode: 'entry',
+    renderDescription: () =>
+      pickL(
+        `点击左侧这里的<strong>路线规划</strong>，即可根据你的实时位置自动规划收集路径，接下来一步步看怎么设置。`,
+        `點擊左側這裡的<strong>路線規劃</strong>，即可依你的即時位置自動規劃收集路徑，接下來一步步看怎麼設定。`,
+        `Click <strong>Plan route</strong> here to automatically optimize your collection order from your live position. Let's walk through the setup.`,
+      ),
+  },
+  {
+    id: 'v140_route_mode',
+    addedIn: '1.4.0',
+    title: '第一步：选择路线规划模式',
+    getTitle: () =>
+      pickL('第一步：选择路线规划模式', '第一步：選擇路線規劃模式', 'Step 1: Choose Route Mode'),
+    targetSelectors: ['#spRouteModeSelect'],
+    spotlightPadding: 3,
+    preferredPlacement: 'right',
+    requireSidebarOpen: true,
+    scrollTargetIntoView: true,
+    collectionGuideMode: 'route-form',
+    renderDescription: () =>
+      pickL(
+        `先在这里选择规划策略：支持<strong>最短清图</strong>、<strong>最高价值</strong>与<strong>收益优先</strong>；选择后两种模式时，还可以自定义目标点数上限。`,
+        `先在這裡選擇規劃策略：支援<strong>最短清圖</strong>、<strong>最高價值</strong>與<strong>收益優先</strong>；選擇後兩種模式時，還可以自訂目標點數上限。`,
+        `Pick your strategy here: <strong>Short sweep</strong>, <strong>Highest value</strong>, or <strong>Crystals per metre</strong>. Value and efficiency modes also let you cap the number of stops.`,
+      ),
+  },
+  {
+    id: 'v140_route_options',
+    addedIn: '1.4.0',
+    title: '第二步：设置范围、层级与筛选',
+    getTitle: () =>
+      pickL('第二步：设置范围、层级与筛选', '第二步：設定範圍、層級與篩選', 'Step 2: Set Scope, Layer & Filter'),
+    targetSelectors: ['#spRouteOptionsGroup'],
+    spotlightPadding: 4,
+    preferredPlacement: 'right',
+    requireSidebarOpen: true,
+    scrollTargetIntoView: true,
+    collectionGuideMode: 'route-form',
+    renderDescription: () =>
+      pickL(
+        `下面这三个选项依次用来决定：要跑的<strong>城区范围</strong>（当前城区 / 自选城区 / 全地图）、<strong>地表或地下层级</strong>，以及<strong>跟随筛选 / 忽略筛选 / 只跑稍后再拿</strong>。`,
+        `下面這三個選項依序用來決定：要跑的<strong>城區範圍</strong>（目前城區 / 自選城區 / 全地圖）、<strong>地表或地下層級</strong>，以及<strong>跟隨篩選 / 忽略篩選 / 只跑稍後再拿</strong>。`,
+        `Configure these three controls in order: <strong>District scope</strong> (Here / Choose / City), <strong>Map layer</strong> (All / Surface / Underground), and <strong>Marker filter</strong> (Follow filters / Ignore / Deferred only).`,
+      ),
+  },
+  {
+    id: 'v140_route_preview',
+    addedIn: '1.4.0',
+    title: '第三步：点击「预览路线」',
+    getTitle: () =>
+      pickL('第三步：点击「预览路线」', '第三步：點擊「預覽路線」', 'Step 3: Preview & Start Route'),
+    targetSelectors: ['#btnRoutePreview'],
+    spotlightPadding: 3,
+    preferredPlacement: 'right',
+    requireSidebarOpen: true,
+    scrollTargetIntoView: true,
+    collectionGuideMode: 'route-form',
+    renderDescription: () =>
+      pickL(
+        `选好条件后点击<strong>预览路线</strong>，就能在地图上看到路线连线、点数、里程与晶体预估；点击开始后，大地图、HUD、悬浮小地图和手机端会同步追踪第一站，收完自动推进。`,
+        `選好條件後點擊<strong>預覽路線</strong>，就能在地圖上看到路線連線、點數、里程與晶體預估；點擊開始後，大地圖、HUD、懸浮小地圖和手機端會同步追蹤第一站，收完自動推進。`,
+        `Click <strong>Preview</strong> to inspect the path, stops, distance, and crystal total. Once started, the main map, HUD, floating minimap, and phone stay synced and auto-advance as you collect.`,
+      ),
+  },
+  {
+    id: 'v140_phone_entry',
+    addedIn: '1.4.0',
+    title: '手机地图：局域网扫码同步',
+    getTitle: () =>
+      pickL('手机地图：局域网扫码同步', '手機地圖：區域網路掃碼同步', 'Phone Map: Sync to Your Phone'),
+    targetSelectors: ['#btnOpenPhonePanel'],
+    spotlightPadding: 3,
+    preferredPlacement: 'right',
+    requireSidebarOpen: true,
+    collectionGuideMode: 'entry',
+    renderDescription: () =>
+      pickL(
+        `想在手机上同步看白银城大地图？点击左侧的<strong>手机地图</strong>，无需安装任何 App，局域网扫码就能直接用。`,
+        `想在手機上同步看白銀城大地圖？點擊左側的<strong>手機地圖</strong>，無需安裝任何 App，區域網路掃碼就能直接用。`,
+        `Want the interactive map on your phone? Click <strong>Phone map</strong> here — no app install needed, just scan over your local Wi-Fi.`,
+      ),
+  },
+  {
+    id: 'v140_phone_start',
+    addedIn: '1.4.0',
+    title: '第一步：点击「开启共享」',
+    getTitle: () =>
+      pickL('第一步：点击「开启共享」', '第一步：點擊「開啟共享」', 'Step 1: Start Sharing'),
+    targetSelectors: ['#btnPhoneShare'],
+    spotlightPadding: 3,
+    preferredPlacement: 'right',
+    requireSidebarOpen: true,
+    scrollTargetIntoView: true,
+    collectionGuideMode: 'phone-start',
+    renderDescription: () =>
+      pickL(
+        `确保电脑和手机连在同一 Wi-Fi 或热点下，选好上方局域网地址后点击<strong>开启共享</strong>，软件会立即生成专属配对二维码。`,
+        `確保電腦和手機連在同一 Wi-Fi 或熱點下，選好上方區域網路位址後點擊<strong>開啟共享</strong>，軟體會立即產生專屬配對行動條碼。`,
+        `Make sure your PC and phone share the same Wi-Fi or hotspot, pick your LAN address above, and click <strong>Start sharing</strong> to generate a one-time pairing QR code.`,
+      ),
+  },
+  {
+    id: 'v140_phone_qr',
+    addedIn: '1.4.0',
+    title: '第二步：用手机扫描二维码',
+    getTitle: () =>
+      pickL('第二步：用手机扫描二维码', '第二步：用手機掃描行動條碼', 'Step 2: Scan the QR Code'),
+    targetSelectors: ['#spPhoneQrImg'],
+    spotlightPadding: 4,
+    preferredPlacement: 'right',
+    requireSidebarOpen: true,
+    scrollTargetIntoView: true,
+    collectionGuideMode: 'phone-qr',
+    renderDescription: () =>
+      pickL(
+        `用手机相机或浏览器扫描这个<strong>二维码</strong>即可连接。在手机上同样可以追踪、稍后再拿、标收集、写备忘和规划路线，所有操作与电脑实时同步。`,
+        `用手機相機或瀏覽器掃描這個<strong>行動條碼</strong>即可連線。在手機上同樣可以追蹤、稍後再拿、標收集、寫備忘和規劃路線，所有操作與電腦即時同步。`,
+        `Scan this <strong>QR code</strong> with your phone camera or browser to pair. You can track, defer, mark collected, write notes, and plan routes right from your phone with real-time sync.`,
+      ),
+  },
 ];
 
 export const CALIBRATION_GUIDE_STEPS: readonly FeatureGuideStep[] = [
@@ -314,6 +449,20 @@ export const CALIBRATION_ENTRY_GUIDE_STEPS: readonly FeatureGuideStep[] = [
 export function getUnseenGuideSteps(seenIds: readonly string[]): FeatureGuideStep[] {
   const seen = new Set(seenIds);
   return FEATURE_GUIDE_STEPS.filter((step) => !seen.has(step.id));
+}
+
+export function getGuideStepsAddedInVersion(
+  version: string,
+  seenIds: readonly string[] = [],
+): FeatureGuideStep[] {
+  const cleanVer = version.trim().replace(/^[vV]/, '');
+  const seen = new Set(seenIds);
+  return FEATURE_GUIDE_STEPS.filter((step) => step.addedIn === cleanVer && !seen.has(step.id));
+}
+
+export function getGuideStepIdsBeforeVersion(version: string): string[] {
+  const cleanVer = version.trim().replace(/^[vV]/, '');
+  return FEATURE_GUIDE_STEPS.filter((step) => step.addedIn !== cleanVer).map((s) => s.id);
 }
 
 export function getUnseenCalibrationGuideSteps(seenIds: readonly string[]): FeatureGuideStep[] {
@@ -715,20 +864,52 @@ export class FeatureGuide {
     }
 
     requestAnimationFrame(() => {
+      if (!this.visible) return;
       this.reposition();
-      // Re-measure after sidebar slide transition (300ms) or modal entrance animation (240ms spModalRise)
-      // finishes so spotlight cutout aligns to the exact final pixel.
-      if (step.requireSidebarLegend) {
+      // Re-measure after sidebar slide transition (300ms transform) or modal entrance animation (240ms)
+      // finishes so spotlight cutout aligns to the exact final pixel without transition lag.
+      if (step.requireSidebarLegend || step.requireSidebarOpen) {
         const sb = document.querySelector<HTMLElement>('.sidebar');
-        const onEnd = () => {
+        const readSidebarTx = (): number => {
+          if (!sb) return 0;
+          const tr = getComputedStyle(sb).transform;
+          if (!tr || tr === 'none') return 0;
+          try {
+            return Math.abs(new DOMMatrixReadOnly(tr).m41);
+          } catch {
+            return 0;
+          }
+        };
+        const isSliding = readSidebarTx() > 0.5;
+        if (isSliding && this.ringEl) {
+          const ring = this.ringEl;
+          ring.style.transition = 'none';
+          const deadline = performance.now() + 420;
+          const trackSlide = () => {
+            if (!this.visible) return;
+            this.reposition();
+            if (readSidebarTx() > 0.5 && performance.now() < deadline) {
+              requestAnimationFrame(trackSlide);
+            } else {
+              this.reposition();
+              requestAnimationFrame(() => {
+                if (this.ringEl === ring) ring.style.transition = '';
+              });
+            }
+          };
+          requestAnimationFrame(trackSlide);
+        }
+        const onEnd = (ev: TransitionEvent) => {
+          if (ev.target !== sb || ev.propertyName !== 'transform') return;
+          sb?.removeEventListener('transitionend', onEnd);
           if (this.visible) this.reposition();
         };
-        sb?.addEventListener('transitionend', onEnd, { once: true });
+        sb?.addEventListener('transitionend', onEnd);
         this.settleTimer = window.setTimeout(() => {
           this.settleTimer = null;
           sb?.removeEventListener('transitionend', onEnd);
           this.reposition();
-        }, 340);
+        }, 380);
       } else if (step.scrollTargetIntoView || step.targetSelectors?.length) {
         const modalCard = document.querySelector<HTMLElement>('.modal-backdrop.is-open .modal-card');
         const onAnimEnd = () => {
@@ -773,9 +954,12 @@ export class FeatureGuide {
     }
     if (matchedEls.length === 0) return null;
 
-    if (step.requireSidebarLegend || step.scrollTargetIntoView) {
-      // Scroll primary target first; if multiple targets span a container, keep the primary in view
-      matchedEls[0].scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    if (step.requireSidebarLegend || step.requireSidebarOpen || step.scrollTargetIntoView) {
+      // Center target vertically inside scrollable panels so sticky headers never cover the top edge
+      matchedEls[0].scrollIntoView({
+        block: step.scrollTargetIntoView ? 'center' : 'nearest',
+        inline: 'nearest',
+      });
     }
 
     // Pass 2: measure every matched element clipped to any scrollable/clipped ancestor container
@@ -808,7 +992,14 @@ export class FeatureGuide {
               r = Math.min(r, ar.right);
             }
             if (clipY) {
-              t = Math.max(t, ar.top);
+              let topBound = ar.top;
+              if (anc.classList.contains('sp-panel')) {
+                const stickyHdr = anc.querySelector<HTMLElement>(':scope > header');
+                if (stickyHdr) {
+                  topBound = Math.max(topBound, stickyHdr.getBoundingClientRect().bottom);
+                }
+              }
+              t = Math.max(t, topBound);
               b = Math.min(b, ar.bottom);
             }
           }

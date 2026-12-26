@@ -8,15 +8,19 @@ import {
   CALIBRATION_ENTRY_GUIDE_STEPS,
   CALIBRATION_GUIDE_STEPS,
   FEATURE_GUIDE_STEPS,
+  getGuideStepIdsBeforeVersion,
+  getGuideStepsAddedInVersion,
   getUnseenCalibrationEntryGuideSteps,
   getUnseenCalibrationGuideSteps,
   getUnseenGuideSteps,
   type FeatureGuide,
   type FeatureGuideStep,
 } from './components/FeatureGuide';
+import type { CollectionGuideDemoMode } from './components/CollectionPanel';
 import type { TopToolbar } from './components/TopToolbar';
+import type { WhatsNewModal } from './components/WhatsNewModal';
 import { getBuiltinElevationCount, isValidElevationLevel, resolveMarkerElevation } from './elevation';
-import { getResolvedLocale, loadLocalePreference } from './i18n';
+import { getResolvedLocale, loadLocalePreference, localizeDistrict, t } from './i18n';
 import { mergePlayerTrail } from './playerTrail';
 import type { MapCanvas } from './MapCanvas';
 import { DEFAULT_HIDDEN_REFRESHABLE_ITEMS, ITEM_VISUALS, packAssetUrl } from './markerVisuals';
@@ -40,6 +44,8 @@ import type {
   ProgressSummary,
   ProximityHudPayload,
   QuickPeekPayload,
+  RadarRoutePayload,
+  RoutePlan,
   ThemeMode,
   TrackingAvailabilityPayload,
   TrackingDiagnosticSnapshot,
@@ -94,8 +100,16 @@ export interface SelfTestAppHost {
   recenterFabEl: HTMLButtonElement;
   lightboxEl: HTMLElement;
   toolbar: TopToolbar;
+  collection: {
+    onPlayerPose(): void;
+    close(): boolean;
+    dismissModal(): boolean;
+    setGuideDemoMode(mode: CollectionGuideDemoMode): void;
+    getActiveRoute(): RoutePlan | null;
+  };
   setupModal: DataSetupModal;
   diagnosticModal: DiagnosticCalibrationModal | null;
+  whatsNewModal: WhatsNewModal;
   featureGuide: FeatureGuide;
   mapCanvas: MapCanvas;
   ensureDiagnosticModal(): Promise<DiagnosticCalibrationModal>;
@@ -250,13 +264,13 @@ export async function runAutomatedSelfTest(this: SelfTestAppHost): Promise<void>
       ok: isMaxInit,
       detail: `isMaximized=${isMaxInit}, viewport=${window.innerWidth}x${window.innerHeight}`,
     };
-    checks.framelessToolbarAndWindowControls = checkAllToolbarButtonsVisible(window.innerWidth <= 1660);
+    checks.framelessToolbarAndWindowControls = checkAllToolbarButtonsVisible(window.innerWidth <= 1780);
 
     // Verify animated cubic-bezier unmaximize -> windowed (2-row pinned controls + left-aligned Row 2) -> narrow 680px -> animated maximize
     const animUnmaxRes = await invoke<boolean>('animate_toggle_maximize');
     await new Promise((r) => window.setTimeout(r, 120));
     const isMaxAfterAnimUnmax = await win.isMaximized();
-    const windowedCheck = checkAllToolbarButtonsVisible(window.innerWidth <= 1660);
+    const windowedCheck = checkAllToolbarButtonsVisible(window.innerWidth <= 1780);
 
     await win.setSize(new LogicalSize(680, 460));
     await new Promise((r) => window.setTimeout(r, 200));
@@ -298,6 +312,32 @@ export async function runAutomatedSelfTest(this: SelfTestAppHost): Promise<void>
       ok: totalMarkers >= 1500,
       detail: `totalMarkers=${totalMarkers}, regions=${this.pack?.regions.length ?? 0}`,
     };
+
+    const clickPanel = (action: string) =>
+      document.querySelector<HTMLButtonElement>(`#sidebar [data-act="${action}"]`)?.click();
+    clickPanel('title');
+    const crystalRows = document.querySelectorAll('#sidebar .sp-audit-row').length;
+    clickPanel('district');
+    const districtRows = document.querySelectorAll('#sidebar .sp-audit-row').length;
+    clickPanel('route');
+    clickPanel('pick');
+    const pickSelectTrigger = document.querySelector<HTMLButtonElement>(
+      '#sidebar [data-sp-select="districts"] .sp-select-trigger',
+    );
+    pickSelectTrigger?.click();
+    const scopeCount = document.querySelectorAll('.sp-select-menu.is-multiple .sp-select-option').length;
+    pickSelectTrigger?.click();
+    clickPanel('close');
+    checks.crystalAndRouteControls = {
+      ok: crystalRows > 0 && districtRows > 0 && scopeCount >= 12,
+      detail: `types=${crystalRows}, regions=${districtRows}, districtsDropdown=${scopeCount}`,
+    };
+    try {
+      const paired = await invoke<boolean>('selftest_phone');
+      checks.phoneLoopback = { ok: paired, detail: 'assets, pairing, snapshot, access control, live events' };
+    } catch (err) {
+      checks.phoneLoopback = { ok: false, detail: String(err) };
+    }
 
     // Default refreshable gathering items hidden on init (Bug #5)
     const allGatherHidden = DEFAULT_HIDDEN_REFRESHABLE_ITEMS.every((id) =>
@@ -487,6 +527,42 @@ export async function runAutomatedSelfTest(this: SelfTestAppHost): Promise<void>
     checks.sidebarEyePreservesScrollTop = {
       ok: beforeScroll >= 80 && Math.abs(afterScroll - beforeScroll) <= 2,
       detail: `beforeScroll=${Math.round(beforeScroll)}px, afterEyeClick=${Math.round(afterScroll)}px`,
+    };
+
+    const chestGroup = scrollHost.querySelector<HTMLElement>('[data-group-id="chest"]')!;
+    const chestEye = chestGroup.querySelector<HTMLButtonElement>('[data-group-eye]')!;
+    const mail = chestGroup.querySelector<HTMLButtonElement>('[data-item-toggle="MailBox"]')!;
+    const chestItems = [...chestGroup.querySelectorAll<HTMLButtonElement>('[data-item-toggle]')];
+    const readFilter = () => ({
+      visible: this.mapCanvas.getVisibleMarkerCount(),
+      crystals: this.sidebarEl.querySelectorAll('.sp-account strong')[1]?.textContent,
+      hidden: chestItems.filter(b => b.classList.contains('hidden-item')).length,
+      eye: chestEye.dataset.showAll,
+    });
+    const beforeFilter = readFilter();
+    mail.querySelector<HTMLElement>('.item-chip-num')!.click();
+    await new Promise(r => window.setTimeout(r, 150));
+    const oneHidden = readFilter();
+    const mailHidden = mail.classList.contains('hidden-item') && this.config.hiddenItemIds.includes('MailBox');
+    mail.click();
+    await new Promise(r => window.setTimeout(r, 150));
+    const oneShownAgain = readFilter();
+    const mailShownAgain = !mail.classList.contains('hidden-item') && !this.config.hiddenItemIds.includes('MailBox');
+    mail.querySelector<HTMLElement>('.item-chip-num')!.click();
+    await new Promise(r => window.setTimeout(r, 150));
+    chestEye.click();
+    await new Promise(r => window.setTimeout(r, 150));
+    const groupHidden = readFilter();
+    chestEye.click();
+    await new Promise(r => window.setTimeout(r, 150));
+    const restored = readFilter();
+    checks.sidebarItemAndGroupVisibility = {
+      ok: mailHidden && mailShownAgain && JSON.stringify(oneShownAgain) === JSON.stringify(beforeFilter) &&
+        oneHidden.hidden === 1 && oneHidden.visible < beforeFilter.visible &&
+        oneHidden.crystals !== beforeFilter.crystals && groupHidden.hidden === chestItems.length &&
+        groupHidden.eye === '1' && groupHidden.visible < oneHidden.visible &&
+        groupHidden.crystals !== oneHidden.crystals && JSON.stringify(restored) === JSON.stringify(beforeFilter),
+      detail: JSON.stringify({ beforeFilter, oneHidden, oneShownAgain, groupHidden, restored }),
     };
 
     // Verify cubic-bezier motion tokens & active transitions on key interactive elements
@@ -1289,6 +1365,7 @@ export async function runAutomatedSelfTest(this: SelfTestAppHost): Promise<void>
         'topToolbar',
         'sidebar',
         'quickFilterBar',
+        'phoneShareBar',
         'floorBar',
         'activeNavBar',
         'poseUnavailableToast',
@@ -1611,9 +1688,11 @@ export async function runAutomatedSelfTest(this: SelfTestAppHost): Promise<void>
     {
       const distTabBtn = document.querySelector<HTMLButtonElement>('.sidebar-tab[data-tab="districts"]');
       distTabBtn?.click();
+      await new Promise((r) => window.setTimeout(r, 200));
       await captureShot('09_districts_tab_sidebar');
       const legendTabBtn = document.querySelector<HTMLButtonElement>('.sidebar-tab[data-tab="legend"]');
       legendTabBtn?.click();
+      await new Promise((r) => window.setTimeout(r, 120));
     }
 
     // Check 35: Seamless B1 -> B2 -> B3 -> B4 -> 11801 -> Surface live player switch & underground screenshot
@@ -1984,7 +2063,7 @@ export async function runAutomatedSelfTest(this: SelfTestAppHost): Promise<void>
         const maxRight = Math.max(...rects.map((x) => x.r.right));
         const sameLine = maxTop - minTop <= 2;
         const noClip = maxRight <= window.innerWidth + 1 && rects.every((x) => x.r.width > 0 && x.r.height > 0);
-        const heightOk = expectTwoRow ? tbRect.height <= 98 : tbRect.height <= 54;
+        const heightOk = expectTwoRow ? tbRect.height <= 108 : tbRect.height <= 58;
         const leftAligned = !expectTwoRow || Math.abs(rects[0].r.left - sbRect.left) <= 3;
         const orderOk = rects[0].r.right <= rects[1].r.left + 1;
         // Ensure no pairwise overlap between adjacent action buttons
@@ -2001,7 +2080,7 @@ export async function runAutomatedSelfTest(this: SelfTestAppHost): Promise<void>
 
       const bpResults: Array<{ ok: boolean; detail: string }> = [];
       // 1920 maximized: single row + open update popover
-      bpResults.push(verifyRowWithUpdate('max', window.innerWidth <= 1660));
+      bpResults.push(verifyRowWithUpdate('max', window.innerWidth <= 1780));
       document.getElementById('btnUpdateReady')?.click();
       await new Promise((r) => window.setTimeout(r, 120));
       const pop1920 = document.getElementById('updatePopover')!.getBoundingClientRect();
@@ -2702,8 +2781,8 @@ export async function runAutomatedSelfTest(this: SelfTestAppHost): Promise<void>
 
       checks.featureGuideSpotlightIncrementalAndRestore = {
         ok:
-          allUnseen.length === 8 &&
-          deltaUnseen.length === 2 &&
+          allUnseen.length === FEATURE_GUIDE_STEPS.length &&
+          deltaUnseen.length === FEATURE_GUIDE_STEPS.length - 6 &&
           started &&
           skipTextOk &&
           markerSpot2Ok &&
@@ -3647,7 +3726,7 @@ export async function runAutomatedSelfTest(this: SelfTestAppHost): Promise<void>
             if (cxDiff > 1.5) {
               issues.push(`${loc}:railGuideIconOffset=${cxDiff.toFixed(1)}px`);
             }
-            if (guideBtn.getBoundingClientRect().height > 36) {
+            if (guideBtn.getBoundingClientRect().height > 42) {
               issues.push(`${loc}:railGuideWrapH=${Math.round(guideBtn.getBoundingClientRect().height)}`);
             }
           }
@@ -3681,7 +3760,7 @@ export async function runAutomatedSelfTest(this: SelfTestAppHost): Promise<void>
           } else {
             const sRect = supportBtn.getBoundingClientRect();
             const rowRect = supportBtn.closest('.ios-row')?.getBoundingClientRect();
-            if (sRect.height > 36) {
+            if (sRect.height > 42) {
               issues.push(`${loc}:supportBtnWrappedH=${Math.round(sRect.height)}`);
             }
             if (rowRect && sRect.right > rowRect.right + 2) {
@@ -3725,7 +3804,7 @@ export async function runAutomatedSelfTest(this: SelfTestAppHost): Promise<void>
           const supportBtn = document.getElementById('btnSettingsSupportGithub');
           if (supportBtn) {
             const sr = supportBtn.getBoundingClientRect();
-            if (sr.height > 36 || sr.right > window.innerWidth + 1) {
+            if (sr.height > 42 || sr.right > window.innerWidth + 1) {
               issues.push(`${loc}:narrow680SupportBtn(h=${Math.round(sr.height)},r=${Math.round(sr.right)})`);
             }
           }
@@ -3794,13 +3873,13 @@ export async function runAutomatedSelfTest(this: SelfTestAppHost): Promise<void>
         if (pRect.left < -1 || pRect.right > window.innerWidth + 1 || pRect.bottom > window.innerHeight + 1) {
           issues.push(`${tag}:popOutOfViewport(${Math.round(pRect.left)}..${Math.round(pRect.right)}/${window.innerWidth})`);
         }
-        if (sRect.height > 36 || sRect.right > pRect.right + 1) {
+        if (sRect.height > 40 || sRect.right > pRect.right + 1) {
           issues.push(`${tag}:starBtnClipOrWrap(h=${Math.round(sRect.height)},r=${Math.round(sRect.right)}/${Math.round(pRect.right)})`);
         }
         if (labelSpan && labelSpan.scrollWidth > labelSpan.clientWidth + 1) {
           issues.push(`${tag}:starLabelTruncated(${labelSpan.scrollWidth}/${labelSpan.clientWidth})`);
         }
-        if (iRect.height > 38 || iRect.right > pRect.right + 1) {
+        if (iRect.height > 42 || iRect.right > pRect.right + 1) {
           issues.push(`${tag}:installBtnClipOrWrap(h=${Math.round(iRect.height)})`);
         }
         if (testStarClick) {
@@ -3874,7 +3953,7 @@ export async function runAutomatedSelfTest(this: SelfTestAppHost): Promise<void>
         } else {
           const ppRect = packPop.getBoundingClientRect();
           const pbRect = packInstallBtn.getBoundingClientRect();
-          if (ppRect.left < -1 || ppRect.right > window.innerWidth + 1 || pbRect.height > 38) {
+          if (ppRect.left < -1 || ppRect.right > window.innerWidth + 1 || pbRect.height > 42) {
             issues.push(`zh-CN-1920:packPopClip(l=${Math.round(ppRect.left)},r=${Math.round(ppRect.right)},h=${Math.round(pbRect.height)})`);
           }
         }
@@ -4515,6 +4594,20 @@ export async function runAutomatedSelfTest(this: SelfTestAppHost): Promise<void>
         const p2 = await invoke<boolean>('selftest_preview_peek', { show: true, payload: peekPayload });
         await new Promise((r) => window.setTimeout(r, 400));
         await captureShot('58f_peek_zhcn_dark', 'peek');
+        const sewer = this.pack.indoor.scenes.find(sc => sc.id === 'current_indoor_116');
+        const entry = sewer?.entries.find(e => e.id === 'SE1202');
+        if (!sewer || !entry?.img) throw new Error('Missing sewer entry test photo');
+        const held: QuickPeekPayload = {
+          ...peekPayload, sourceKind: 'pinned_sewer_entry', stage: 'to_sewer_entry',
+          entryId: entry.id, image: entry.img, entrySceneName: sewer.name, floorLabel: sewer.floors[0].label,
+        };
+        await invoke('selftest_preview_peek', { show: true, payload: held });
+        await captureShot('58g_sewer_hold_begin', 'peek');
+        for (let i = 0; i < 8; i++) {
+          await emitTo('peek', 'quick-peek-updated', { ...held, distanceMeters: 23 - i });
+          await new Promise(resolve => window.setTimeout(resolve, 125));
+        }
+        await captureShot('58h_sewer_hold_end', 'peek');
         await invoke<boolean>('selftest_preview_peek', { show: false });
 
         okAll = h1 && h2 && r1 && r2 && p1 && p2;
@@ -4595,6 +4688,1279 @@ export async function runAutomatedSelfTest(this: SelfTestAppHost): Promise<void>
         ok: issues.length === 0,
         detail: issues.length === 0
           ? `3 new collectible types verified in categories/detail + IPC staged-apply error recovery clean (${origPackCount} markers intact)`
+          : issues.join('; '),
+      };
+    }
+
+    // Check 67: Full-width Start Sharing button + Top-right Phone Share Floating Bar (click opens Phone panel, Stop closes sharing, zero overlap with DetailPopover)
+    {
+      const issues: string[] = [];
+      this.setSidebarCollapsed(false);
+      await new Promise((r) => window.setTimeout(r, 120));
+      document.querySelector<HTMLButtonElement>('#sidebar [data-act="phone"]')?.click();
+      await new Promise((r) => window.setTimeout(r, 220));
+      const shareBtn = document.querySelector<HTMLButtonElement>('#sidebar .sp-panel [data-act="share"]');
+      const addrSel = document.querySelector<HTMLElement>('#sidebar .sp-panel [data-sp-select="address"]');
+      if (!shareBtn || !addrSel) {
+        issues.push(`missing shareBtn=${Boolean(shareBtn)} addrSel=${Boolean(addrSel)}`);
+      } else {
+        const btnW = shareBtn.getBoundingClientRect().width;
+        const selW = addrSel.getBoundingClientRect().width;
+        if (btnW < selW - 4) {
+          issues.push(`shareBtn not full width (${Math.round(btnW)} < ${Math.round(selW)})`);
+        }
+        shareBtn.click();
+        await new Promise((r) => window.setTimeout(r, 260));
+        const shareBar = document.getElementById('phoneShareBar');
+        const addrBtn = document.getElementById('btnPhoneShareAddr');
+        const stopBtn = document.getElementById('btnPhoneShareStop');
+        if (!shareBar || shareBar.hidden || !addrBtn || !stopBtn) {
+          issues.push('phoneShareBar not shown after start');
+        } else {
+          const shareText = addrBtn.textContent?.trim() ?? '';
+          if (!shareText.startsWith('http://127.0.0.1:')) {
+            issues.push(`unexpected share origin: ${shareText}`);
+          }
+          const stageR = this.mapStageEl.getBoundingClientRect();
+          const barR = shareBar.getBoundingClientRect();
+          if (Math.abs(barR.right - (stageR.right - 12)) > 4 || barR.top - stageR.top > 18) {
+            issues.push(`shareBar not top-right (${Math.round(barR.right)}/${Math.round(stageR.right)}, top=${Math.round(barR.top - stageR.top)})`);
+          }
+          // Open DetailPopover simultaneously and verify zero HUD overlap
+          if (this.pack && this.pack.markers.length > 0) {
+            this.selectedMarker = this.pack.markers[0];
+            this.selectedSiblings = [this.pack.markers[0]];
+            this.renderDetail();
+            await new Promise((r) => window.setTimeout(r, 220));
+            const ov = checkNoHudOverlapInCurrentViewport('share+detail');
+            if (!ov.ok) issues.push(ov.detail);
+            this.clearSelectedMarkerFast();
+          }
+          // Close phone panel and collapse sidebar, then click shared address -> must expand sidebar & open phone panel
+          document.querySelector<HTMLButtonElement>('#sidebar .sp-panel [data-act="close"]')?.click();
+          this.setSidebarCollapsed(true);
+          await new Promise((r) => window.setTimeout(r, 220));
+          addrBtn.click();
+          await new Promise((r) => window.setTimeout(r, 260));
+          const phonePanelOpen =
+            !this.sidebarCollapsed &&
+            Boolean(document.querySelector('#sidebar .sp-panel [data-sp-select="address"]'));
+          if (!phonePanelOpen) {
+            issues.push(`clicking share addr did not open phone panel (collapsed=${this.sidebarCollapsed})`);
+          }
+          // Click Stop sharing on floating bar -> must hide floating bar and stop sharing
+          stopBtn.click();
+          await new Promise((r) => window.setTimeout(r, 260));
+          if (!shareBar.hidden) {
+            issues.push('phoneShareBar still visible after stop');
+          }
+          document.querySelector<HTMLButtonElement>('#sidebar .sp-panel [data-act="close"]')?.click();
+        }
+      }
+      checks.phoneShareButtonAndFloatingBar = {
+        ok: issues.length === 0,
+        detail: issues.length === 0 ? 'full-width share button, top-right floating bar, click-to-open panel, stop & zero overlap OK' : issues.join('; '),
+      };
+    }
+
+    // Check 68: UI Scale (50% ~ 150%) in Hotkeys & Appearance Settings — Zero Clipping / Misalignment / Overlap
+    {
+      const issues: string[] = [];
+      const baseW = window.innerWidth;
+      const origScale = this.config.uiScale ?? 1.0;
+
+      const checkVisibleToolbarFit = (tag: string) => {
+        const tb = document.getElementById('topToolbar');
+        if (!tb) return `${tag}:missing topToolbar`;
+        const tbR = tb.getBoundingClientRect();
+        const btns = tb.querySelectorAll<HTMLElement>('.tb-btn, .sp-select, .search-combo, .win-btn');
+        for (const el of btns) {
+          if (el.offsetParent === null) continue;
+          const r = el.getBoundingClientRect();
+          if (r.width <= 0 || r.height <= 0) continue;
+          if (r.left < -1 || r.right > window.innerWidth + 1 || r.bottom > tbR.bottom + 2) {
+            return `${tag}:tbClip(${el.id || el.className} r=${Math.round(r.right)}/${window.innerWidth})`;
+          }
+        }
+        return null;
+      };
+
+      const checkSettingsModalFit = (tag: string) => {
+        const card = document.querySelector<HTMLElement>('#setupModalHost .ios-settings-modal');
+        if (!card) return `${tag}:missing modal`;
+        const r = card.getBoundingClientRect();
+        if (r.left < -1 || r.top < -1 || r.right > window.innerWidth + 1 || r.bottom > window.innerHeight + 1) {
+          return `${tag}:modalOob(${Math.round(r.left)},${Math.round(r.top)},${Math.round(r.right)},${Math.round(r.bottom)} in ${window.innerWidth}x${window.innerHeight})`;
+        }
+        return null;
+      };
+
+      try {
+        this.setupModal.setActiveTab('keys');
+        this.modalVisible = true;
+        this.renderModal();
+        await new Promise((r) => window.setTimeout(r, 120));
+        const rng = document.getElementById('rngUiScale') as HTMLInputElement | null;
+        const txt = document.getElementById('txtUiScale');
+        const rst = document.getElementById('btnResetUiScale') as HTMLButtonElement | null;
+        if (!rng || rng.min !== '50' || rng.max !== '150' || rng.value !== '100' || txt?.textContent !== '100%' || !rst?.disabled) {
+          issues.push(`slider init mismatch (min=${rng?.min}, max=${rng?.max}, val=${rng?.value}, txt=${txt?.textContent})`);
+        }
+
+        // 150% scale at maximized
+        await this.patchConfig({ uiScale: 1.5 });
+        await new Promise((r) => window.setTimeout(r, 280));
+        const w150 = window.innerWidth;
+        if (!(w150 < baseW * 0.75)) {
+          issues.push(`150% zoom did not scale viewport (base=${baseW}, w150=${w150})`);
+        }
+        const m150 = checkSettingsModalFit('max@150%');
+        if (m150) issues.push(m150);
+        const tb150 = checkVisibleToolbarFit('max@150%');
+        if (tb150) issues.push(tb150);
+
+        this.modalVisible = false;
+        this.renderModal();
+        await new Promise((r) => window.setTimeout(r, 160));
+        const ov150Max = checkNoHudOverlapInCurrentViewport('max@150%');
+        if (!ov150Max.ok) issues.push(ov150Max.detail);
+
+        // 150% scale at minimum 680x460 window (~453x307 CSS px)
+        await invoke<boolean>('animate_toggle_maximize');
+        await win.setSize(new LogicalSize(680, 460));
+        await new Promise((r) => window.setTimeout(r, 260));
+        this.setSidebarCollapsed(true);
+        await new Promise((r) => window.setTimeout(r, 380));
+        const tb150Narrow = checkVisibleToolbarFit('680@150%');
+        if (tb150Narrow) issues.push(tb150Narrow);
+        const ov150Narrow = checkNoHudOverlapInCurrentViewport('680@150%');
+        if (!ov150Narrow.ok) issues.push(ov150Narrow.detail);
+        this.modalVisible = true;
+        this.renderModal();
+        await new Promise((r) => window.setTimeout(r, 140));
+        const m150Narrow = checkSettingsModalFit('680@150%');
+        if (m150Narrow) issues.push(m150Narrow);
+        this.modalVisible = false;
+        this.renderModal();
+
+        // 50% scale at maximized
+        await invoke<boolean>('animate_toggle_maximize');
+        await this.patchConfig({ uiScale: 0.5 });
+        await new Promise((r) => window.setTimeout(r, 280));
+        const w50 = window.innerWidth;
+        if (!(w50 > baseW * 1.75)) {
+          issues.push(`50% zoom did not scale viewport (base=${baseW}, w50=${w50})`);
+        }
+        this.setSidebarCollapsed(false);
+        const expandDeadline = Date.now() + 1400;
+        while (Date.now() < expandDeadline) {
+          await new Promise((r) => window.setTimeout(r, 50));
+          const sbLeft = this.sidebarEl.getBoundingClientRect().left;
+          if (sbLeft >= 0) break;
+        }
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r(undefined))));
+        const tb50 = checkVisibleToolbarFit('max@50%');
+        if (tb50) issues.push(tb50);
+        const ov50 = checkNoHudOverlapInCurrentViewport('max@50%');
+        if (!ov50.ok) issues.push(ov50.detail);
+
+        // Restore 100% scale via Reset button in Settings
+        this.setupModal.setActiveTab('keys');
+        this.modalVisible = true;
+        this.renderModal();
+        await new Promise((r) => window.setTimeout(r, 120));
+        document.getElementById('btnResetUiScale')?.click();
+        await new Promise((r) => window.setTimeout(r, 280));
+        const w100 = window.innerWidth;
+        if (Math.abs(w100 - baseW) > 6) {
+          issues.push(`100% restore mismatch (base=${baseW}, w100=${w100})`);
+        }
+      } finally {
+        this.modalVisible = false;
+        this.renderModal();
+        if ((this.config.uiScale ?? 1.0) !== origScale) {
+          await this.patchConfig({ uiScale: origScale });
+          await new Promise((r) => window.setTimeout(r, 220));
+        }
+        if (!(await win.isMaximized())) {
+          await invoke<boolean>('animate_toggle_maximize');
+          await new Promise((r) => window.setTimeout(r, 160));
+        }
+        this.setSidebarCollapsed(false);
+      }
+
+      checks.uiScale50To150ZeroOverlapAndEllipsis = {
+        ok: issues.length === 0,
+        detail: issues.length === 0 ? `50%/100%/150% (incl. 680x460 @ 150%) toolbar, modal & HUDs clean` : issues.join('; '),
+      };
+    }
+
+    // Check 69: Crystal Summary Card (No Logo + Big Heading + Symmetric 2-Col Stats) + Active `.chosen` Highlight + Removed "点位勘误" Copy + ~10% Scaled UI No-Overflow Audit
+    {
+      const issues: string[] = [];
+      this.setSidebarCollapsed(false);
+      await new Promise((r) => window.setTimeout(r, 120));
+
+      const acc = document.querySelector<HTMLButtonElement>('#sidebar .sp-collect .sp-account');
+      if (!acc) {
+        issues.push('missing .sp-account');
+      } else {
+        const accR = acc.getBoundingClientRect();
+        const svgs = Array.from(acc.querySelectorAll<SVGElement>('svg'));
+        const titleEl = acc.querySelector<HTMLElement>('.sp-account-title');
+        const chevEl = acc.querySelector<HTMLElement>('.sp-account-chev');
+        const cells = Array.from(acc.querySelectorAll<HTMLElement>('.sp-account-cell'));
+        const labels = Array.from(acc.querySelectorAll<HTMLElement>('.sp-account-label'));
+        const vals = Array.from(acc.querySelectorAll<HTMLElement>('strong'));
+        // Must have NO diamond logo SVG (only the single right chevron icon)
+        if (svgs.length !== 1) {
+          issues.push(`sp-account svg count=${svgs.length} (expected 1 chevron only, no logo)`);
+        }
+        if (!titleEl || titleEl.textContent?.trim() !== '反应釜晶体统计') {
+          issues.push(`sp-account title mismatch (${titleEl?.textContent?.trim()})`);
+        }
+        if (cells.length !== 2 || labels.length !== 2 || vals.length !== 2) {
+          issues.push(`sp-account cells mismatch (cells=${cells.length}, labels=${labels.length}, vals=${vals.length})`);
+        } else {
+          if (labels[0].textContent?.trim() !== '全图预估剩余' || labels[1].textContent?.trim() !== '筛选预估剩余') {
+            issues.push(`sp-account labels mismatch (${labels[0].textContent}/${labels[1].textContent})`);
+          }
+          if (!vals[0].textContent?.startsWith('≈') || !vals[1].textContent?.startsWith('≈')) {
+            issues.push(`sp-account vals missing ≈ (${vals[0].textContent}/${vals[1].textContent})`);
+          }
+          const rTitle = titleEl!.getBoundingClientRect();
+          const rChev = chevEl!.getBoundingClientRect();
+          const rCol1 = cells[0].getBoundingClientRect();
+          const rCol2 = cells[1].getBoundingClientRect();
+          if (rTitle.bottom > rCol1.top + 1) {
+            issues.push('sp-account title overlaps stat row');
+          }
+          if (rCol1.right > rCol2.left + 1) {
+            issues.push('sp-account stat columns overlapping');
+          }
+          if (Math.abs(rCol1.width - rCol2.width) > 12 || rCol1.width < 110) {
+            issues.push(`sp-account columns unbalanced (${Math.round(rCol1.width)}/${Math.round(rCol2.width)})`);
+          }
+          if (accR.right - rChev.right > 24) {
+            issues.push(`sp-account chevron not right-pinned (gap=${Math.round(accR.right - rChev.right)}px)`);
+          }
+          for (const [idx, el] of [...labels, ...vals].entries()) {
+            if (el.scrollWidth > el.clientWidth + 1) {
+              issues.push(`sp-account text[${idx}] truncated (${el.scrollWidth}/${el.clientWidth})`);
+            }
+          }
+        }
+        // Verify opening crystal breakdown restores `.chosen` accent highlight (not overridden by base rule)
+        acc.click();
+        await new Promise((r) => window.setTimeout(r, 80));
+        const chosenBtn = document.querySelector<HTMLButtonElement>('#sidebar .sp-panel button.chosen');
+        const unchosenBtn = document.querySelector<HTMLButtonElement>('#sidebar .sp-panel .sp-row button:not(.chosen)');
+        if (!chosenBtn || !unchosenBtn) {
+          issues.push('missing chosen/unchosen panel buttons');
+        } else if (getComputedStyle(chosenBtn).backgroundColor === getComputedStyle(unchosenBtn).backgroundColor) {
+          issues.push(`button.chosen highlight overridden (${getComputedStyle(chosenBtn).backgroundColor})`);
+        }
+        document.querySelector<HTMLButtonElement>('#sidebar .sp-panel [data-act="close"]')?.click();
+      }
+
+      // Verify ~10% scaled baseline typography & container dimensions + zero overflow in sidebar & detail popover
+      const sbWidth = this.sidebarEl.getBoundingClientRect().width;
+      const tbBtnFs = parseFloat(getComputedStyle(document.getElementById('btnSettings')!).fontSize);
+      if (sbWidth < 355 || tbBtnFs < 14) {
+        issues.push(`scaled UI baseline mismatch (sbW=${Math.round(sbWidth)}, tbBtnFs=${tbBtnFs})`);
+      }
+      if (this.pack && this.pack.markers.length > 0) {
+        this.selectedMarker = this.pack.markers[0];
+        this.selectedSiblings = [this.pack.markers[0]];
+        this.renderDetail();
+        await new Promise((r) => window.setTimeout(r, 120));
+        const dp = document.getElementById('detailPopover');
+        if (dp && dp.scrollWidth > dp.clientWidth + 2) {
+          issues.push(`detailPopover horizontal overflow (${dp.scrollWidth}/${dp.clientWidth})`);
+        }
+        const elevBtns = Array.from(document.querySelectorAll<HTMLElement>('#detailPopover .elev-opt-btn'));
+        for (const eb of elevBtns) {
+          if (eb.scrollWidth > eb.clientWidth + 1) {
+            issues.push(`elevOptBtn truncated (${eb.textContent}: ${eb.scrollWidth}/${eb.clientWidth})`);
+          }
+        }
+        this.clearSelectedMarkerFast();
+      }
+
+      // Verify "点位勘误" removed from Support & Feedback copy in zh-CN & zh-TW
+      const origLoc = this.config.locale;
+      try {
+        for (const loc of ['zh-CN', 'zh-TW'] as const) {
+          await loadLocalePreference(loc);
+          const sub = t('settings.supportSub');
+          if (sub.includes('点位勘误') || sub.includes('點位勘誤')) {
+            issues.push(`${loc}:supportSub still contains 点位勘误`);
+          }
+        }
+      } finally {
+        await loadLocalePreference(origLoc);
+      }
+
+      checks.crystalCardGridAndScaledUiNoTruncation = {
+        ok: issues.length === 0,
+        detail: issues.length === 0
+          ? `sp-account no-logo title + 2-col stats + chosen accent + supportSub clean + ~10% scaled UI (sbW=${Math.round(sbWidth)}px, tbFs=${tbBtnFs}px)`
+          : issues.join('; '),
+      };
+    }
+
+    // Check 70: All 5 New UI Refinements End-to-End (Sidebar Transitions, District Dropdown + Current District Default, 3-Col Route Stats, Flat Pagination, Dark/Light/Narrow Visuals)
+    {
+      const issues: string[] = [];
+      const origTheme = this.config.themeMode;
+      const origAccent = this.config.accentPreset;
+      const origCollapsed = this.sidebarCollapsed;
+      const clickAct = (act: string) =>
+        document.querySelector<HTMLButtonElement>(`#sidebar [data-act="${act}"]`)?.click();
+
+      try {
+        this.setSidebarCollapsed(false);
+        await new Promise((r) => window.setTimeout(r, 260));
+
+        // 70.1 Sidebar switch animations on all 3 new modules + return to main sidebar pane
+        const panelEl = document.querySelector<HTMLElement>('#sidebar .sp-panel');
+        if (!panelEl) {
+          issues.push('missing #sidebar .sp-panel');
+        } else {
+          for (const mod of ['title', 'route', 'phone'] as const) {
+            clickAct(mod);
+            const hasEnter = panelEl.classList.contains('is-entering');
+            const animName = getComputedStyle(panelEl).animationName;
+            if (!hasEnter || animName !== 'spTabReveal') {
+              issues.push(`module=${mod} missing spTabReveal (class=${hasEnter}, anim=${animName})`);
+            }
+            if (mod === 'title') {
+              await captureShot('70a_crystal_card_and_panel_dark');
+            } else if (mod === 'phone') {
+              await captureShot('70e_phone_panel_dark');
+            }
+            await new Promise((r) => window.setTimeout(r, 260));
+          }
+          clickAct('close');
+          const paneEl = document.querySelector<HTMLElement>('#sidebar .sidebar-scroll > .sidebar-pane');
+          if (!paneEl || !paneEl.classList.contains('is-entering') || getComputedStyle(paneEl).animationName !== 'spTabReveal') {
+            issues.push(`close->sidebar-pane missing spTabReveal (anim=${paneEl ? getComputedStyle(paneEl).animationName : 'null'})`);
+          }
+          await new Promise((r) => window.setTimeout(r, 260));
+        }
+
+        // 70.2 自选城区 dropdown + default selection to player's current district (surface & indoor)
+        if (this.pack && this.pack.regions.length >= 2) {
+          const targetReg = this.pack.regions[1];
+          const regMarker = this.pack.markers.find(
+            (m) => !m.indoor && m.resolvedRegion === targetReg.name,
+          );
+          let cLat = regMarker ? regMarker.pos[0] : 2048;
+          let cLng = regMarker ? regMarker.pos[1] : 3072;
+          if (!regMarker) {
+            let sumLat = 0;
+            let sumLng = 0;
+            for (const pt of targetReg.points) {
+              sumLat += pt[0];
+              sumLng += pt[1];
+            }
+            cLat = sumLat / targetReg.points.length;
+            cLng = sumLng / targetReg.points.length;
+          }
+
+          const surfacePose: PlayerPosePayload = {
+            matched: true,
+            trackingActive: true,
+            targetKind: 'surface',
+            sceneId: null,
+            floorId: null,
+            latLng: [cLat, cLng],
+            headingDeg: 0,
+            confidence: 0.99,
+            teleported: false,
+            updatedAtMs: Date.now(),
+            segments: [],
+          };
+          this.mapCanvas.updatePlayerPose(surfacePose, false);
+          this.collection.onPlayerPose();
+          await invoke<boolean>('selftest_seed_live_pose', {
+            targetKind: 'surface',
+            lat: cLat,
+            lng: cLng,
+          });
+
+          clickAct('route');
+          await new Promise((r) => window.setTimeout(r, 120));
+          clickAct('pick');
+          await new Promise((r) => window.setTimeout(r, 120));
+
+          const legacyBoxes = document.querySelectorAll('#sidebar input[name="district"]').length;
+          if (legacyBoxes > 0) {
+            issues.push(`legacy district checkboxes still present (${legacyBoxes})`);
+          }
+          const distHost = document.querySelector<HTMLElement>('#sidebar .sp-panel [data-sp-select="districts"]');
+          const distTrigger = distHost?.querySelector<HTMLButtonElement>('.sp-select-trigger');
+          const distLabel = distHost?.querySelector<HTMLElement>('.sp-select-label');
+          const expectedLabel = localizeDistrict(targetReg.name, getResolvedLocale());
+          if (!distTrigger || !distLabel) {
+            issues.push('missing districts dropdown trigger/label');
+          } else {
+            if (distLabel.textContent?.trim() !== expectedLabel) {
+              issues.push(`districts dropdown did not default to current surface district (got=${distLabel.textContent?.trim()}, expected=${expectedLabel})`);
+            }
+            distTrigger.click();
+            await new Promise((r) => window.setTimeout(r, 180));
+            const menu = document.querySelector<HTMLElement>('.sp-select-menu.is-multiple.is-open');
+            if (!menu) {
+              issues.push('districts multi-select dropdown failed to open');
+            } else {
+              const opts = Array.from(menu.querySelectorAll<HTMLButtonElement>('.sp-select-option'));
+              const selectedOpts = opts.filter((o) => o.classList.contains('is-selected'));
+              const mRect = menu.getBoundingClientRect();
+              if (opts.length < 12) issues.push(`districts options too few (${opts.length})`);
+              if (selectedOpts.length !== 1 || selectedOpts[0].dataset.optVal !== targetReg.name) {
+                issues.push(`districts menu initial selection mismatch (${selectedOpts.map((o) => o.dataset.optVal).join(',')})`);
+              }
+              if (mRect.left < 0 || mRect.right > window.innerWidth + 1 || mRect.bottom > window.innerHeight + 1) {
+                issues.push(`districts menu out of bounds (${Math.round(mRect.left)},${Math.round(mRect.right)},${Math.round(mRect.bottom)})`);
+              }
+              await captureShot('70b_route_pick_dropdown_open_dark');
+
+              // Verify live map state updates do NOT close or destroy the open multi-select dropdown
+              this.syncMapState();
+              if (!menu.classList.contains('is-open')) {
+                issues.push('syncMapState unexpectedly closed open districts dropdown');
+              }
+
+              // Multi-select a second district -> menu stays open, 2 selected
+              const otherOpt = opts.find((o) => o.dataset.optVal !== targetReg.name);
+              otherOpt?.click();
+              await new Promise((r) => window.setTimeout(r, 60));
+              if (!menu.classList.contains('is-open')) {
+                issues.push('multi-select dropdown unexpectedly closed after toggling option');
+              }
+              if (menu.querySelectorAll('.sp-select-option.is-selected').length !== 2) {
+                issues.push('multi-select toggle did not select 2 districts');
+              }
+              // Clear -> 0 selected, then test indoor pose auto-defaulting on fresh pick
+              menu.querySelector<HTMLButtonElement>('[data-multi-act="clear"]')?.click();
+              if (menu.querySelectorAll('.sp-select-option.is-selected').length !== 0) {
+                issues.push('multi-select clear failed');
+              }
+              menu.querySelector<HTMLButtonElement>('[data-multi-act="all"]')?.click();
+              if (menu.querySelectorAll('.sp-select-option.is-selected').length !== opts.length) {
+                issues.push('multi-select all failed');
+              }
+              menu.querySelector<HTMLButtonElement>('[data-multi-act="clear"]')?.click();
+              distTrigger.click();
+              await new Promise((r) => window.setTimeout(r, 160));
+            }
+          }
+
+          // Also verify indoor pose auto-defaults to the indoor scene's district
+          const indoorSc = this.pack.indoor.scenes.find((s) => Boolean(s.region));
+          if (indoorSc && indoorSc.floors.length > 0 && indoorSc.region) {
+            const fl = indoorSc.floors[0];
+            this.mapCanvas.updatePlayerPose(
+              {
+                matched: true,
+                trackingActive: true,
+                targetKind: 'indoor',
+                sceneId: indoorSc.id,
+                floorId: fl.id,
+                latLng: [fl.h * 0.5, fl.w * 0.5],
+                headingDeg: 0,
+                confidence: 0.99,
+                teleported: false,
+                updatedAtMs: Date.now(),
+                segments: [],
+              },
+              false,
+            );
+            clickAct('current');
+            await new Promise((r) => window.setTimeout(r, 40));
+            clickAct('pick');
+            await new Promise((r) => window.setTimeout(r, 80));
+            const indoorLbl = document
+              .querySelector<HTMLElement>('#sidebar .sp-panel [data-sp-select="districts"] .sp-select-label')
+              ?.textContent?.trim();
+            const expectedIndoorLbl = localizeDistrict(indoorSc.region, getResolvedLocale());
+            if (indoorLbl !== expectedIndoorLbl) {
+              issues.push(`indoor pose district default mismatch (got=${indoorLbl}, expected=${expectedIndoorLbl})`);
+            }
+            // Restore surface pose for route preview & start
+            this.mapCanvas.updatePlayerPose(surfacePose, false);
+          }
+
+          // 70.3 Real End-to-End Route Preview (World scope -> >60 stops -> 3-Equal-Col Stats + Minimalist Flat Pagination)
+          clickAct('world');
+          await new Promise((r) => window.setTimeout(r, 80));
+          clickAct('preview');
+          const previewDeadline = Date.now() + 5000;
+          while (Date.now() < previewDeadline && !document.querySelector('#sidebar .sp-panel .sp-balances')) {
+            await new Promise((r) => window.setTimeout(r, 80));
+          }
+          const bal = document.querySelector<HTMLElement>('#sidebar .sp-panel .sp-balances');
+          if (!bal) {
+            issues.push('route preview did not render .sp-balances');
+          } else {
+            const cells = Array.from(bal.querySelectorAll<HTMLElement>('.sp-balance-cell'));
+            if (cells.length !== 3) {
+              issues.push(`sp-balances expected 3 cells, got ${cells.length}`);
+            } else {
+              const r0 = cells[0].getBoundingClientRect();
+              const r1 = cells[1].getBoundingClientRect();
+              const r2 = cells[2].getBoundingClientRect();
+              if (Math.abs(r0.top - r1.top) > 2 || Math.abs(r1.top - r2.top) > 2) {
+                issues.push(`sp-balances not single row (tops=${Math.round(r0.top)},${Math.round(r1.top)},${Math.round(r2.top)})`);
+              }
+              if (Math.abs(r0.width - r1.width) > 4 || Math.abs(r1.width - r2.width) > 4) {
+                issues.push(`sp-balances not equal width (${Math.round(r0.width)},${Math.round(r1.width)},${Math.round(r2.width)})`);
+              }
+              const l0 = cells[0].querySelector('.sp-balance-label')?.textContent?.trim();
+              const l1 = cells[1].querySelector('.sp-balance-label')?.textContent?.trim();
+              const l2 = cells[2].querySelector('.sp-balance-label')?.textContent?.trim();
+              if (l0 !== '目标数' || l1 !== '晶体价值' || l2 !== '米数') {
+                issues.push(`sp-balances labels mismatch (${l0}|${l1}|${l2})`);
+              }
+              if (bal.textContent?.includes('/ 100 m')) {
+                issues.push('sp-balances still contains removed / 100 m stat');
+              }
+              for (const [ci, c] of cells.entries()) {
+                const v = c.querySelector<HTMLElement>('.sp-balance-val');
+                if (v && v.scrollWidth > v.clientWidth + 1) {
+                  issues.push(`sp-balances val[${ci}] truncated (${v.textContent})`);
+                }
+              }
+            }
+          }
+
+          // 70.4 Minimalist Flat Pagination check + Next/Prev interaction
+          const pager = document.querySelector<HTMLElement>('#sidebar .sp-panel .sp-pager');
+          if (!pager) {
+            issues.push('missing .sp-pager on >30-stop preview route');
+          } else {
+            const prevBtn = pager.querySelector<HTMLButtonElement>('[data-act="prev"]');
+            const nextBtn = pager.querySelector<HTMLButtonElement>('[data-act="nextPage"]');
+            const curEl = pager.querySelector<HTMLElement>('.sp-pager-cur');
+            const pageEl = pager.querySelector<HTMLElement>('.sp-pager-page');
+            if (!prevBtn || !nextBtn || !curEl || !pageEl) {
+              issues.push('sp-pager missing expected sub-elements');
+            } else {
+              const pRect = prevBtn.getBoundingClientRect();
+              const nRect = nextBtn.getBoundingClientRect();
+              const prevStyle = getComputedStyle(prevBtn);
+              if (pRect.width > 34 || nRect.width > 34) {
+                issues.push(`sp-pager buttons too wide (${Math.round(pRect.width)}/${Math.round(nRect.width)})`);
+              }
+              if (prevStyle.borderTopStyle !== 'none' && parseFloat(prevStyle.borderTopWidth) > 0) {
+                issues.push(`sp-pager button still has heavy border (${prevStyle.borderTopWidth})`);
+              }
+              if (!prevBtn.disabled || nextBtn.disabled || curEl.textContent?.trim() !== '1–30') {
+                issues.push(`sp-pager initial state wrong (prevDis=${prevBtn.disabled}, nextDis=${nextBtn.disabled}, cur=${curEl.textContent})`);
+              }
+              await captureShot('70c_route_preview_stats_pager_dark');
+
+              // Click Next -> 31–60 (Page 2), then Prev -> 1–30 (Page 1)
+              nextBtn.click();
+              await new Promise((r) => window.setTimeout(r, 80));
+              const cur2 = document.querySelector<HTMLElement>('#sidebar .sp-panel .sp-pager-cur')?.textContent?.trim();
+              const page2 = document.querySelector<HTMLElement>('#sidebar .sp-panel .sp-pager-page')?.textContent?.trim();
+              if (cur2 !== '31–60' || !page2?.startsWith('2 /')) {
+                issues.push(`sp-pager nextPage failed (cur=${cur2}, page=${page2})`);
+              }
+              document.querySelector<HTMLButtonElement>('#sidebar .sp-panel .sp-pager [data-act="prev"]')?.click();
+              await new Promise((r) => window.setTimeout(r, 80));
+              const cur1 = document.querySelector<HTMLElement>('#sidebar .sp-panel .sp-pager-cur')?.textContent?.trim();
+              if (cur1 !== '1–30') {
+                issues.push(`sp-pager prev failed (cur=${cur1})`);
+              }
+
+              // Light mode visual capture of crystal card + 3-col route stats + flat pager
+              this.applyTheme('light', origAccent);
+              await new Promise((r) => window.setTimeout(r, 120));
+              await captureShot('70d_route_preview_stats_pager_light');
+              this.applyTheme(origTheme, origAccent);
+              await new Promise((r) => window.setTimeout(r, 80));
+            }
+          }
+
+          // Refresh live pose before Start & verify real active route lifecycle (Start -> Pause -> Resume -> End) with zero modal error
+          await invoke<boolean>('selftest_seed_live_pose', {
+            targetKind: 'surface',
+            lat: cLat,
+            lng: cLng,
+          });
+          clickAct('start');
+          await new Promise((r) => window.setTimeout(r, 220));
+          const alertShown = Boolean(document.querySelector('#appShell > .sp-alert-backdrop:not([hidden])'));
+          if (alertShown) {
+            issues.push('unexpected AlertModal shown during route start');
+            this.collection.dismissModal();
+          }
+          const pauseBtn = document.querySelector<HTMLButtonElement>('#sidebar .sp-panel [data-act="pause"]');
+          if (!pauseBtn) {
+            issues.push('route start did not transition to active running state with Pause button');
+          }
+          const activeCells = document.querySelectorAll('#sidebar .sp-panel .sp-balances .sp-balance-cell').length;
+          if (activeCells !== 3) {
+            issues.push(`active route sp-balances cells=${activeCells} (expected 3)`);
+          }
+          clickAct('pause');
+          await new Promise((r) => window.setTimeout(r, 160));
+          if (!document.querySelector('#sidebar .sp-panel [data-act="resume"]')) {
+            issues.push('route pause did not show Resume button');
+          }
+          clickAct('end');
+          await new Promise((r) => window.setTimeout(r, 180));
+          if (!document.querySelector('#sidebar .sp-panel [data-act="preview"]')) {
+            issues.push('route end did not return to route config form');
+          }
+          clickAct('close');
+
+          // Verify all 3 locales render crystal card & labels with zero horizontal truncation
+          const origLoc = this.config.locale;
+          try {
+            for (const loc of ['en-US', 'zh-TW', 'zh-CN'] as const) {
+              await loadLocalePreference(loc);
+              this.syncMapState();
+              await new Promise((r) => window.setTimeout(r, 40));
+              const accEls = Array.from(
+                document.querySelectorAll<HTMLElement>('#sidebar .sp-account-title, #sidebar .sp-account-label, #sidebar .sp-account strong'),
+              );
+              for (const el of accEls) {
+                if (el.scrollWidth > el.clientWidth + 1) {
+                  issues.push(`${loc}:sp-account text clipped (${el.textContent}: ${el.scrollWidth}/${el.clientWidth})`);
+                }
+              }
+            }
+          } finally {
+            await loadLocalePreference(origLoc);
+            this.syncMapState();
+          }
+
+          // Narrow 680x460 visual check for crystal card with zero truncation & zero modal
+          await invoke<boolean>('animate_toggle_maximize');
+          await win.setSize(new LogicalSize(680, 460));
+          await new Promise((r) => window.setTimeout(r, 260));
+          const narrowAccLabels = Array.from(document.querySelectorAll<HTMLElement>('#sidebar .sp-account-label, #sidebar .sp-account strong, #sidebar .sp-account-title'));
+          for (const el of narrowAccLabels) {
+            if (el.scrollWidth > el.clientWidth + 1) {
+              issues.push(`narrow680 sp-account text clipped (${el.textContent}: ${el.scrollWidth}/${el.clientWidth})`);
+            }
+          }
+          await captureShot('70f_crystal_card_narrow_680');
+          await invoke<boolean>('animate_toggle_maximize');
+          await new Promise((r) => window.setTimeout(r, 200));
+        }
+      } finally {
+        await invoke<boolean>('selftest_seed_live_pose', { clear: true });
+        this.applyTheme(origTheme, origAccent);
+        clickAct('close');
+        this.setSidebarCollapsed(origCollapsed);
+      }
+
+      checks.collectionUiRefinementsAndTransitions = {
+        ok: issues.length === 0,
+        detail: issues.length === 0
+          ? '3-module spTabReveal transitions, multi-select district dropdown w/ current-district default, 3-col equal stats, flat pager & dark/light/680 layouts verified'
+          : issues.join('; '),
+      };
+    }
+
+    // Check 71: v1.4.0 Release Notes Upgrade Modal (Title, Concise Highlights, Full-Width OK Button, Light/Dark/680 Layout, Upgrade-Only Guide Routing)
+    {
+      const issues: string[] = [];
+      const origTheme = this.config.themeMode;
+      const origAccent = this.config.accentPreset;
+      const origLoc = this.config.locale;
+      try {
+        // Verify upgrade vs brand-new user guide routing
+        const olderIds = getGuideStepIdsBeforeVersion('1.4.0');
+        const v140Only = getGuideStepsAddedInVersion('1.4.0', olderIds);
+        const freshAll = getUnseenGuideSteps([]);
+        const expectedV140Ids = [
+          'v140_route_entry',
+          'v140_route_mode',
+          'v140_route_options',
+          'v140_route_preview',
+          'v140_phone_entry',
+          'v140_phone_start',
+          'v140_phone_qr',
+        ];
+        if (JSON.stringify(v140Only.map((s) => s.id)) !== JSON.stringify(expectedV140Ids)) {
+          issues.push(`v140 upgrade steps mismatch: ${v140Only.map((s) => s.id).join(',')}`);
+        }
+        if (freshAll.length !== FEATURE_GUIDE_STEPS.length || freshAll.length < 15) {
+          issues.push(`fresh user guide count mismatch: ${freshAll.length}`);
+        }
+
+        const verifyWhatsNewLayout = (tag: string, expectedTitleSub: string, expectedOk: string) => {
+          const card = document.getElementById('whatsNewCard');
+          const titleEl = document.getElementById('whatsNewTitle');
+          const items = document.querySelectorAll('#whatsNewList .sp-whatsnew-item');
+          const okBtn = document.getElementById('btnWhatsNewOk') as HTMLButtonElement | null;
+          if (!card || !titleEl || !okBtn) {
+            issues.push(`${tag}:missing modal DOM`);
+            return;
+          }
+          if (!titleEl.textContent?.includes(expectedTitleSub)) {
+            issues.push(`${tag}:title mismatch (${titleEl.textContent})`);
+          }
+          if (items.length < 2 || items.length > 5) {
+            issues.push(`${tag}:unexpected highlight count=${items.length}`);
+          }
+          if (okBtn.textContent?.trim() !== expectedOk) {
+            issues.push(`${tag}:okBtn text mismatch (${okBtn.textContent})`);
+          }
+          const cr = card.getBoundingClientRect();
+          const br = okBtn.getBoundingClientRect();
+          const padL = parseFloat(getComputedStyle(card).paddingLeft) || 0;
+          const padR = parseFloat(getComputedStyle(card).paddingRight) || 0;
+          const expectedInnerW = cr.width - padL - padR;
+          if (br.width < expectedInnerW - 6) {
+            issues.push(`${tag}:okBtn not full width (${Math.round(br.width)}/${Math.round(expectedInnerW)})`);
+          }
+          if (cr.left < 0 || cr.top < 0 || cr.right > window.innerWidth + 1 || cr.bottom > window.innerHeight + 1) {
+            issues.push(`${tag}:modal out of bounds (${Math.round(cr.width)}x${Math.round(cr.height)} in ${window.innerWidth}x${window.innerHeight})`);
+          }
+          if (card.scrollWidth > card.clientWidth + 2) {
+            issues.push(`${tag}:modal horizontal overflow (${card.scrollWidth}/${card.clientWidth})`);
+          }
+        };
+
+        await loadLocalePreference('zh-CN');
+        this.applyTheme('dark', origAccent);
+        this.whatsNewModal.show('1.4.0', true);
+        await new Promise((r) => window.setTimeout(r, 120));
+        verifyWhatsNewLayout('zh-dark', 'v1.4.0 版本更新成功', '好的');
+        await captureShot('71a_whatsnew_zhcn_dark');
+
+        this.applyTheme('light', origAccent);
+        await new Promise((r) => window.setTimeout(r, 260));
+        verifyWhatsNewLayout('zh-light', 'v1.4.0 版本更新成功', '好的');
+        await captureShot('71b_whatsnew_zhcn_light');
+
+        // Narrow 680x460 check
+        await invoke<boolean>('animate_toggle_maximize');
+        await win.setSize(new LogicalSize(680, 460));
+        await new Promise((r) => window.setTimeout(r, 260));
+        verifyWhatsNewLayout('zh-680', 'v1.4.0 版本更新成功', '好的');
+        const listEl680 = document.getElementById('whatsNewList');
+        if (listEl680 && listEl680.scrollHeight > listEl680.clientHeight + 2) {
+          issues.push(`zh-680:whatsNewList overflowed vertically(${listEl680.scrollHeight}/${listEl680.clientHeight})`);
+        }
+        await captureShot('71c_whatsnew_narrow_680');
+
+        // en-US check
+        await loadLocalePreference('en-US');
+        this.whatsNewModal.refreshLocale();
+        await new Promise((r) => window.setTimeout(r, 80));
+        verifyWhatsNewLayout('en-680', 'Updated to v1.4.0', 'OK');
+
+        // Clicking OK closes modal cleanly
+        document.getElementById('btnWhatsNewOk')?.click();
+        await new Promise((r) => window.setTimeout(r, 220));
+        if (this.whatsNewModal.isVisible() || !document.getElementById('whatsNewModalHost')?.hidden) {
+          issues.push('whatsNewModal did not close after clicking OK');
+        }
+      } finally {
+        if (this.whatsNewModal.isVisible()) this.whatsNewModal.confirm(true);
+        if (!(await win.isMaximized())) {
+          await invoke<boolean>('animate_toggle_maximize');
+          await new Promise((r) => window.setTimeout(r, 180));
+        }
+        this.applyTheme(origTheme, origAccent);
+        await loadLocalePreference(origLoc);
+      }
+      checks.whatsNewModalAndUpgradeGuideRouting = {
+        ok: issues.length === 0,
+        detail: issues.length === 0
+          ? 'WhatsNewModal zh/en dark/light/680 full-width OK button + upgrade-only 7-step vs fresh 15-step guide routing verified'
+          : issues.join('; '),
+      };
+    }
+
+    // Check 72: Deep v1.4.0 Onboarding Guide (Route Planning 4 Steps + Phone Map 3 Steps incl. Accurate QR Spotlight Box + Backward/Restore)
+    {
+      const issues: string[] = [];
+      const origCollapsed = this.sidebarCollapsed;
+      const origTheme = this.config.themeMode;
+      const origAccent = this.config.accentPreset;
+      const v140Steps = getGuideStepsAddedInVersion('1.4.0', getGuideStepIdsBeforeVersion('1.4.0'));
+      const stepTargets: Record<string, string> = {
+        v140_route_entry: '#btnOpenRoutePanel',
+        v140_route_mode: '#spRouteModeSelect',
+        v140_route_options: '#spRouteOptionsGroup',
+        v140_route_preview: '#btnRoutePreview',
+        v140_phone_entry: '#btnOpenPhonePanel',
+        v140_phone_start: '#btnPhoneShare',
+        v140_phone_qr: '#spPhoneQrImg',
+      };
+      const shotMap: Record<string, string> = {
+        v140_route_mode: '72a_guide_route_mode',
+        v140_route_options: '72b_guide_route_options',
+        v140_route_preview: '72c_guide_route_preview',
+        v140_phone_start: '72d_guide_phone_start',
+        v140_phone_qr: '72e_guide_phone_qr',
+      };
+
+      const verifySpotlightForStep = (stepId: string, tag: string) => {
+        const sel = stepTargets[stepId];
+        const target = document.querySelector<HTMLElement>(sel);
+        const ring = document.getElementById('guideSpotlightRing');
+        const card = document.getElementById('guideCard');
+        if (!target || !ring || !card) {
+          issues.push(`${tag}:missing DOM(target=${Boolean(target)},ring=${Boolean(ring)},card=${Boolean(card)})`);
+          return;
+        }
+        const tr = target.getBoundingClientRect();
+        const rr = ring.getBoundingClientRect();
+        const cr = card.getBoundingClientRect();
+        if (tr.width < 20 || tr.height < 20 || rr.width < 20 || rr.height < 20) {
+          issues.push(`${tag}:collapsed rect(t=${Math.round(tr.width)}x${Math.round(tr.height)},r=${Math.round(rr.width)}x${Math.round(rr.height)})`);
+          return;
+        }
+        // Spotlight ring must closely frame target DOM element (within padding tolerance <= 8px on each edge)
+        const dl = Math.abs(rr.left - tr.left);
+        const dt = Math.abs(rr.top - tr.top);
+        const dr = Math.abs(rr.right - tr.right);
+        const db = Math.abs(rr.bottom - tr.bottom);
+        if (dl > 10 || dt > 10 || dr > 10 || db > 10) {
+          issues.push(`${tag}:spotlight misaligned(dL=${Math.round(dl)},dT=${Math.round(dt)},dR=${Math.round(dr)},dB=${Math.round(db)})`);
+        }
+        if (stepId === 'v140_phone_qr') {
+          if (Math.abs(tr.width - tr.height) > 4 || tr.width < 140) {
+            issues.push(`${tag}:QR image not square/sized(${Math.round(tr.width)}x${Math.round(tr.height)})`);
+          }
+          // Must not be hidden behind sticky .sp-panel header
+          const hdr = document.querySelector<HTMLElement>('#sidebar .sp-panel > header');
+          if (hdr && tr.top < hdr.getBoundingClientRect().bottom - 2) {
+            issues.push(`${tag}:QR top under sticky header(${Math.round(tr.top)}<${Math.round(hdr.getBoundingClientRect().bottom)})`);
+          }
+        }
+        // Guide card must stay within viewport and not overlap spotlight ring
+        if (cr.left < 0 || cr.top < 0 || cr.right > window.innerWidth + 1 || cr.bottom > window.innerHeight + 1) {
+          issues.push(`${tag}:guide card out of bounds`);
+        }
+        const ox = Math.min(cr.right, rr.right) - Math.max(cr.left, rr.left);
+        const oy = Math.min(cr.bottom, rr.bottom) - Math.max(cr.top, rr.top);
+        if (ox > 4 && oy > 4) {
+          issues.push(`${tag}:guide card overlaps spotlight(${Math.round(ox)}x${Math.round(oy)})`);
+        }
+      };
+
+      try {
+        // Start with sidebar collapsed to verify guide auto-expands sidebar & re-measures after slide transition!
+        this.applyTheme('dark', origAccent);
+        this.setSidebarCollapsed(true);
+        await new Promise((r) => window.setTimeout(r, 340));
+
+        const started = this.openFeatureGuide(false, v140Steps);
+        if (!started) {
+          issues.push('failed to start v140 feature guide');
+        } else {
+          for (let i = 0; i < v140Steps.length; i++) {
+            const st = v140Steps[i];
+            await new Promise((r) => window.setTimeout(r, i === 0 ? 480 : 320));
+            verifySpotlightForStep(st.id, st.id);
+            if (shotMap[st.id]) {
+              await captureShot(shotMap[st.id]);
+            }
+            if (i < v140Steps.length - 1) {
+              this.featureGuide.next();
+            }
+          }
+          // Verify stepping backward (Prev from QR -> phone_start) works cleanly
+          this.featureGuide.prev();
+          await new Promise((r) => window.setTimeout(r, 160));
+          verifySpotlightForStep('v140_phone_start', 'v140_phone_start_back');
+          this.featureGuide.next();
+          await new Promise((r) => window.setTimeout(r, 160));
+          // Finish guide -> sidebar restores collapsed state cleanly and demo mode clears
+          this.featureGuide.next();
+          await new Promise((r) => window.setTimeout(r, 220));
+          if (this.featureGuide.isVisible()) {
+            issues.push('featureGuide still visible after finish');
+          }
+          if (!this.sidebarCollapsed) {
+            issues.push('sidebar collapsed state not restored after guide finish');
+          }
+          if (document.querySelector('#sidebar .sp-panel:not([hidden])')) {
+            issues.push('collection panel still open after guide finish');
+          }
+        }
+      } finally {
+        if (this.featureGuide.isVisible()) this.featureGuide.skip(true);
+        this.collection.setGuideDemoMode(null);
+        this.setSidebarCollapsed(origCollapsed);
+        this.applyTheme(origTheme, origAccent);
+        await new Promise((r) => window.setTimeout(r, 180));
+      }
+
+      checks.v140DeepGuideSpotlightsAndQrAccuracy = {
+        ok: issues.length === 0,
+        detail: issues.length === 0
+          ? 'All 7 v1.4.0 route + phone guide spotlights (incl. square QR box, prev/next & state restore) verified'
+          : issues.join('; '),
+      };
+    }
+
+    // Check 73: Route Planning Collect First / Middle / Last Stop Keeps Route Active & Tracks First Stop (+ Collect During Preview)
+    {
+      const issues: string[] = [];
+      const collectedDuringTest: string[] = [];
+      try {
+        await invoke<boolean>('selftest_seed_live_pose', {
+          targetKind: 'surface',
+          lat: 2048,
+          lng: 3072,
+        });
+        const previewPlan = await invoke<RoutePlan>('preview_route', {
+          options: {
+            mode: 'value',
+            filter: 'all',
+            layer: 'surface',
+            current: false,
+            districts: [],
+            limit: 6,
+            excludePending: false,
+          },
+          reorder: false,
+        });
+        if (previewPlan.remaining.length < 5) {
+          issues.push(`preview stops too few (${previewPlan.remaining.length})`);
+        } else {
+          // 1. Start route -> must pin remaining[0] & show route pill on #activeNavBar
+          const started = await invoke<RoutePlan | null>('route_action', {
+            action: 'start',
+            token: previewPlan.token,
+          });
+          await new Promise((r) => window.setTimeout(r, 160));
+          if (!started || !started.running || started.remaining.length < 5) {
+            issues.push(`route start failed (${JSON.stringify(started)})`);
+          } else {
+            const origFirst = started.remaining[0];
+            const origSecond = started.remaining[1];
+            const origMid = started.remaining[2];
+            const origLast = started.remaining[started.remaining.length - 1];
+            if (!this.navigationState.active || this.navigationState.markerId !== origFirst) {
+              issues.push(`initial pin mismatch (got=${this.navigationState.markerId}, expected=${origFirst})`);
+            }
+            if (!document.querySelector('#activeNavBar .active-nav-route-pill')) {
+              issues.push('missing .active-nav-route-pill on active route');
+            }
+
+            // 2. Collect MIDDLE stop -> route stays running, stop #1 stays pinned, middle stop removed
+            const sumMid = await invoke<ProgressSummary>('set_markers_collected', {
+              ids: [origMid],
+              collected: true,
+              snapshotReason: null,
+            });
+            collectedDuringTest.push(origMid);
+            this.applyProgress(sumMid);
+            await new Promise((r) => window.setTimeout(r, 160));
+            const routeAfterMid = await invoke<RoutePlan | null>('route_state');
+            if (
+              !routeAfterMid?.running ||
+              routeAfterMid.remaining.includes(origMid) ||
+              routeAfterMid.remaining[0] !== origFirst ||
+              this.navigationState.markerId !== origFirst
+            ) {
+              issues.push(`middle collect broke route (run=${routeAfterMid?.running}, first=${routeAfterMid?.remaining[0]}, pin=${this.navigationState.markerId})`);
+            }
+
+            // 3. Collect LAST stop -> route stays running, stop #1 stays pinned, last stop removed
+            const sumLast = await invoke<ProgressSummary>('set_markers_collected', {
+              ids: [origLast],
+              collected: true,
+              snapshotReason: null,
+            });
+            collectedDuringTest.push(origLast);
+            this.applyProgress(sumLast);
+            await new Promise((r) => window.setTimeout(r, 160));
+            const routeAfterLast = await invoke<RoutePlan | null>('route_state');
+            if (
+              !routeAfterLast?.running ||
+              routeAfterLast.remaining.includes(origLast) ||
+              routeAfterLast.remaining[0] !== origFirst ||
+              this.navigationState.markerId !== origFirst
+            ) {
+              issues.push(`last collect broke route (run=${routeAfterLast?.running}, first=${routeAfterLast?.remaining[0]}, pin=${this.navigationState.markerId})`);
+            }
+
+            // 4. Collect FIRST stop -> route stays running, pinned advances to origSecond!
+            const sumFirst = await invoke<ProgressSummary>('set_markers_collected', {
+              ids: [origFirst],
+              collected: true,
+              snapshotReason: null,
+            });
+            collectedDuringTest.push(origFirst);
+            this.applyProgress(sumFirst);
+            await new Promise((r) => window.setTimeout(r, 160));
+            const routeAfterFirst = await invoke<RoutePlan | null>('route_state');
+            if (
+              !routeAfterFirst?.running ||
+              routeAfterFirst.remaining.includes(origFirst) ||
+              routeAfterFirst.remaining[0] !== origSecond ||
+              this.navigationState.markerId !== origSecond
+            ) {
+              issues.push(`first collect failed to advance (run=${routeAfterFirst?.running}, first=${routeAfterFirst?.remaining[0]}, pin=${this.navigationState.markerId}, expected=${origSecond})`);
+            }
+          }
+          await invoke<RoutePlan | null>('route_action', { action: 'end', token: null });
+          await new Promise((r) => window.setTimeout(r, 120));
+        }
+      } finally {
+        await invoke<RoutePlan | null>('route_action', { action: 'end', token: null }).catch(() => {});
+        if (collectedDuringTest.length > 0) {
+          const restored = await invoke<ProgressSummary>('set_markers_collected', {
+            ids: collectedDuringTest,
+            collected: false,
+            snapshotReason: null,
+          });
+          this.applyProgress(restored);
+          this.renderAll();
+        }
+        await invoke<boolean>('selftest_seed_live_pose', { clear: true }).catch(() => {});
+      }
+
+      checks.routeCollectPreservesStateAndTracksFirstStop = {
+        ok: issues.length === 0,
+        detail: issues.length === 0
+          ? 'Route preserved on middle/last/first stop collect, first stop always tracked & activeNavBar route pill verified'
+          : issues.join('; '),
+      };
+    }
+
+    // Check 74: HUD & Floating Minimap Route Info + On-Map Path Sync Visual Audit (Dark/Light, 268/236 HUD, 220/160 Radar, Rotate-Heading)
+    if (this.pack) {
+      const issues: string[] = [];
+      const origLocale = this.config.locale;
+      const origTheme = this.config.themeMode;
+      const origAccent = this.config.accentPreset;
+      const origRot = this.config.radarRotateWithHeading;
+      try {
+        const surfMarkers = this.pack.markers
+          .filter((m) => !m.indoor && !this.collectedSet.has(m.id))
+          .slice(0, 4);
+        const m0 = surfMarkers[0];
+        const baseLat = m0 ? m0.pos[0] : 2200;
+        const baseLng = m0 ? m0.pos[1] : 3100;
+
+        const hudRoutePayload: ProximityHudPayload = {
+          visible: true,
+          inRoom: false,
+          regionLabel: m0?.resolvedRegion ?? '桥前区',
+          hotkeyEnabled: true,
+          hotkeyModifier: 'Alt',
+          hotkeyConflictSlots: [],
+          undoHotkeyConflict: false,
+          route: {
+            mode: 'efficiency',
+            totalStops: 16,
+            remainingStops: 12,
+            completedStops: 4,
+            remainingCrystals: 215,
+            meters: 480,
+            nextStopName: surfMarkers[1]?.name ?? null,
+          },
+          pinned: {
+            markerId: m0?.id ?? 'ROUTE_PIN_1',
+            slotIndex: 0,
+            inProximity: true,
+            itemId: m0?.itemId ?? 'chest_gold',
+            name: m0?.name ?? '珍藏宝箱-桥前区',
+            region: m0?.resolvedRegion ?? '桥前区',
+            elevationLevel: 'high',
+            elevationShortLabel: '高处',
+            stage: 'direct',
+            stageLabel: '直达目标',
+            stageSubtext: null,
+            floorLabel: null,
+            relDeg: 28,
+            sectorIdx: 1,
+            dirLabel: '右前',
+            distanceMeters: 34,
+            distanceText: '约 34m',
+            showArrow: true,
+            passwords: ['4826'],
+            warningText: null,
+            noteExcerpt: null,
+            image: null,
+          },
+          items: [
+            {
+              id: surfMarkers[1]?.id ?? 'ROUTE_ITEM_2',
+              slotIndex: 1,
+              itemId: surfMarkers[1]?.itemId ?? 'chest_white',
+              name: surfMarkers[1]?.name ?? '普通宝箱-桥前区',
+              region: surfMarkers[1]?.resolvedRegion ?? '桥前区',
+              elevationLevel: 'ground',
+              elevationShortLabel: '平层',
+              elevationDetailTag: '地面',
+              relDeg: -42,
+              sectorIdx: 7,
+              dirLabel: '左前',
+              distanceTierKey: 'close',
+              distanceTier: '很近',
+              showArrow: true,
+              deadzone: false,
+              inRoom: false,
+              passwords: [],
+              warningText: null,
+              noteExcerpt: null,
+              image: null,
+              isDemoted: false,
+              isDeferred: false,
+            },
+          ],
+          undo: null,
+          updatedAtMs: Date.now(),
+        };
+
+        await this.patchConfig({ locale: 'zh-CN', themeMode: 'dark' }, false);
+        await loadLocalePreference('zh-CN');
+        await new Promise((r) => window.setTimeout(r, 140));
+        await invoke<boolean>('selftest_preview_hud', {
+          show: true,
+          interactive: true,
+          width: 268,
+          maxHeight: 420,
+          visibleHeight: 420,
+          snapshot: hudRoutePayload,
+        });
+        await new Promise((r) => window.setTimeout(r, 260));
+        await captureShot('74a_hud_route_zhcn_268', 'hud');
+
+        await this.patchConfig({ locale: 'en-US', themeMode: 'light' }, false);
+        await loadLocalePreference('en-US');
+        await new Promise((r) => window.setTimeout(r, 140));
+        await invoke<boolean>('selftest_preview_hud', {
+          show: true,
+          interactive: true,
+          width: 236,
+          maxHeight: 420,
+          visibleHeight: 420,
+          snapshot: hudRoutePayload,
+        });
+        await new Promise((r) => window.setTimeout(r, 240));
+        await captureShot('74b_hud_route_en_236', 'hud');
+        await invoke<boolean>('selftest_preview_hud', { show: false });
+
+        // Floating Minimap with active route path + numbered stop pills + bottom route pill
+        await this.patchConfig({ locale: 'zh-CN', themeMode: 'dark', radarRotateWithHeading: false }, false);
+        await loadLocalePreference('zh-CN');
+        await new Promise((r) => window.setTimeout(r, 140));
+
+        const nowMs = Date.now();
+        const routeRadarPose: PlayerPosePayload = {
+          matched: true,
+          trackingActive: true,
+          targetKind: 'surface',
+          sceneId: null,
+          floorId: null,
+          latLng: [baseLat - 18, baseLng - 24],
+          headingDeg: 40,
+          confidence: 0.95,
+          teleported: false,
+          updatedAtMs: nowMs,
+          segments: [],
+        };
+        const routeRadarNav: NavigationStatePayload = {
+          active: true,
+          markerId: m0?.id ?? 'ROUTE_STOP_1',
+          itemId: m0?.itemId ?? 'chest_gold',
+          name: m0?.name ?? '珍藏宝箱',
+          region: m0?.resolvedRegion ?? '桥前区',
+          elevationLevel: 'ground',
+          elevationShortLabel: '平层',
+          passwords: [],
+          targetKind: 'surface',
+          sceneId: null,
+          floorId: null,
+          floorLabel: null,
+          markerLatLng: [baseLat, baseLng],
+          effectiveKind: 'surface',
+          effectiveLatLng: [baseLat, baseLng],
+          stage: 'direct',
+          stageLabel: '直达目标',
+          stageSubtext: null,
+          distanceMeters: 22,
+          autoMode: false,
+        };
+        const routeRadarPayload: RadarRoutePayload = {
+          active: true,
+          mode: 'shortest',
+          remainingCount: 12,
+          totalCount: 16,
+          remainingCrystals: 215,
+          meters: 480,
+          stops: [
+            { id: m0?.id ?? 'S1', lat: baseLat, lng: baseLng, sceneId: null, floorId: null, isEntry: false, num: 1 },
+            { id: 'S2', lat: baseLat + 34, lng: baseLng + 44, sceneId: null, floorId: null, isEntry: false, num: 2 },
+            { id: 'S3', lat: baseLat + 72, lng: baseLng + 12, sceneId: null, floorId: null, isEntry: false, num: 3 },
+            { id: 'S4', lat: baseLat + 46, lng: baseLng - 58, sceneId: null, floorId: null, isEntry: false, num: 4 },
+          ],
+        };
+        const avail: TrackingAvailabilityPayload = { status: 'tracking', episodeId: 0 };
+
+        await invoke<boolean>('selftest_preview_radar', {
+          show: true,
+          interactive: false,
+          size: 220,
+          pose: routeRadarPose,
+          nav: routeRadarNav,
+          availability: avail,
+          route: routeRadarPayload,
+        });
+        await new Promise((r) => window.setTimeout(r, 340));
+        await captureShot('74c_radar_route_220_passthrough', 'radar');
+
+        await this.patchConfig({ radarRotateWithHeading: true }, false);
+        await new Promise((r) => window.setTimeout(r, 120));
+        await invoke<boolean>('selftest_preview_radar', {
+          show: true,
+          interactive: true,
+          size: 220,
+          pose: routeRadarPose,
+          nav: routeRadarNav,
+          availability: avail,
+          route: routeRadarPayload,
+        });
+        await new Promise((r) => window.setTimeout(r, 340));
+        await captureShot('74d_radar_route_220_rotate_heading', 'radar');
+
+        await invoke<boolean>('selftest_preview_radar', {
+          show: true,
+          interactive: false,
+          size: 160,
+          pose: routeRadarPose,
+          nav: routeRadarNav,
+          availability: avail,
+          route: routeRadarPayload,
+        });
+        await new Promise((r) => window.setTimeout(r, 280));
+        await captureShot('74e_radar_route_160_narrow', 'radar');
+        await invoke<boolean>('selftest_preview_radar', { show: false });
+      } catch (err) {
+        issues.push(String(err));
+      } finally {
+        await invoke<boolean>('selftest_preview_hud', { show: false }).catch(() => {});
+        await invoke<boolean>('selftest_preview_radar', { show: false }).catch(() => {});
+        await this.patchConfig(
+          { locale: origLocale, themeMode: origTheme, radarRotateWithHeading: origRot },
+          false,
+        );
+        this.applyTheme(origTheme, origAccent);
+        await loadLocalePreference(origLocale);
+        await new Promise((r) => window.setTimeout(r, 140));
+      }
+
+      checks.hudAndRadarRouteVisualSyncAudit = {
+        ok: issues.length === 0,
+        detail: issues.length === 0
+          ? 'HUD route strip (zh-CN 268 & en-US 236) + Radar route polyline/pills (220 passthrough, 220 rotate, 160 narrow) layout clean'
           : issues.join('; '),
       };
     }

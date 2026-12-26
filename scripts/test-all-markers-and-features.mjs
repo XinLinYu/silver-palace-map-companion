@@ -327,6 +327,12 @@ for (const m of markers) {
 
 assert.equal(elevMeta.BC1220.l, 'high', 'Visually audited BC1220 must be high');
 assert.equal(elevMeta.BC1220.t, '高处木架', 'Visually audited BC1220 tag must be 高处木架');
+for (const [id, level] of Object.entries({
+  PG0403: 'high', EG1102: 'ground', SC0801: 'high', BK0701: 'ground',
+  ST0802: 'high', EF0401: 'indoor', RM0108: 'low',
+})) {
+  assert.equal(elevMeta[id]?.l, level, `Verified height changed for ${id}`);
+}
 assert.equal(skyAirCount, 30, 'Expected 30 sky balloon chests == air');
 assert.equal(mailboxGroundCount, 64, 'Expected 64 mailboxes == ground');
 assert.equal(phonoIndoorCount, 16, 'Expected 16 phonographs == indoor');
@@ -337,6 +343,23 @@ const rewardNoteMarkers = markers.filter((m) => m.rewardNote && m.rewardNote.tri
 const objectiveMarkers = markers.filter((m) => m.objective && m.objective.trim());
 assert.ok(rewardNoteMarkers.length >= 20, `Expected >= 20 rewardNote markers, got ${rewardNoteMarkers.length}`);
 assert.ok(objectiveMarkers.length >= 10, `Expected >= 10 objective markers, got ${objectiveMarkers.length}`);
+
+const audit = JSON.parse(fs.readFileSync(path.join(projectRoot, 'src-tauri/src/crystal-audit.json'), 'utf8'));
+const markersById = new Map(markers.map(m => [m.id, m]));
+for (const [type, rule] of Object.entries(audit.types)) {
+  assert.ok(validItemIds.has(type), `Unknown reward type ${type}`);
+  assert.ok(Number.isSafeInteger(rule.value) && rule.value >= 0, `Invalid crystal amount for ${type}`);
+  assert.ok(audit.sources[rule.source], `Missing reward source for ${type}`);
+}
+for (const [id, rule] of Object.entries(audit.points)) {
+  assert.equal(markersById.get(id)?.itemId, rule.itemId, `Check reward mapping after pack update for ${id}`);
+  assert.ok(rule.source?.trim(), `Missing reward evidence for ${id}`);
+  assert.ok(['verified', 'disputed'].includes(rule.status), `Unexpected override status for ${id}`);
+  if (rule.status === 'verified') {
+    assert.ok(Number.isSafeInteger(rule.value) && rule.value >= 0, `Invalid measured value for ${id}`);
+    assert.ok(rule.gameVersion && rule.checked, `Missing observation version or date for ${id}`);
+  }
+}
 
 // 7. Zero-emoji audit across all frontend source files & styles
 const scanDirs = [path.join(projectRoot, 'src')];

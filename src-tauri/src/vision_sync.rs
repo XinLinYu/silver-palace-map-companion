@@ -212,6 +212,8 @@ struct IndexedTarget {
     playable_rect: Option<[f32; 4]>,
     #[serde(skip)]
     playable_mask_coarse: Option<(u32, u32, f32, Vec<u8>)>,
+    #[serde(skip)]
+    floor_anchors: Vec<[f64; 2]>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1328,6 +1330,7 @@ fn build_target_index(
         fine_dense: Some(fine_dense),
         playable_rect: None,
         playable_mask_coarse: None,
+        floor_anchors: Vec::new(),
     }
 }
 
@@ -1596,6 +1599,28 @@ impl MapFeatureIndex {
         }
     }
 
+    // The same chamber is drawn on several floors. Only use local marker coverage
+    // to break a visual tie when no other floor has points in the surrounding area.
+    fn isolated_floor(&self, base: &IndexedTarget, mx: f64, my: f64) -> Option<usize> {
+        let mut supported = None;
+        let radius = f64::from(CANONICAL_HUD_R_INNER * CANONICAL_INDOOR_MAP_PX_PER_HUD_PX);
+        for (i, target) in self.targets.iter().enumerate() {
+            if target.scene_id != base.scene_id || target.img_w != base.img_w || target.img_h != base.img_h {
+                continue;
+            }
+            let nearest = target.floor_anchors.iter()
+                .map(|[x, y]| (x - mx).hypot(y - my))
+                .fold(f64::INFINITY, f64::min);
+            if nearest <= 3.5 * radius {
+                if supported.is_some() || nearest > 2.5 * radius {
+                    return None;
+                }
+                supported = Some(i);
+            }
+        }
+        supported
+    }
+
     fn populate_playable_bounds(&mut self, pack: &PackData) {
         for target in &mut self.targets {
             if target.target_kind == "surface" {
@@ -1720,6 +1745,12 @@ impl MapFeatureIndex {
                 }
             } else if target.target_kind == "indoor" {
                 if let (Some(sid), Some(fid)) = (&target.scene_id, &target.floor_id) {
+                    target.floor_anchors = pack.markers.iter()
+                        .filter(|m| !m.provisional)
+                        .filter_map(|m| m.indoor.as_ref())
+                        .filter(|p| &p.s == sid && &p.f == fid)
+                        .map(|p| [p.x, p.y])
+                        .collect();
                     let floor_box = pack
                         .indoor
                         .scenes
@@ -2136,6 +2167,7 @@ impl MapFeatureIndex {
                 fine_dense: None,
                 playable_rect: None,
                 playable_mask_coarse: None,
+                floor_anchors: Vec::new(),
             });
         }
         Some(Self { pack_dir, targets })
@@ -3906,6 +3938,7 @@ impl MapFeatureIndex {
                                 5,
                             );
                             let mut best_sib: Option<(usize, f32, f64, f64)> = None;
+                            let mut tied_sib = None;
                             for (sib_ti, sib) in self.targets.iter().enumerate() {
                                 if sib_ti == cur_ti
                                     || sib.target_kind != "indoor"
@@ -3940,10 +3973,17 @@ impl MapFeatureIndex {
                                         && best_sib.map(|b| s_raw > b.1).unwrap_or(true)
                                     {
                                         best_sib = Some((sib_ti, s_raw, s_mx, s_my));
+                                    } else if cur_raw >= 0.60 && s_min >= 0.36
+                                        && (s_raw - cur_raw).abs() < 0.01
+                                        && (s_mx - cur_mx).hypot(s_my - cur_my) <= 3.0
+                                        && self.isolated_floor(target, cur_mx, cur_my) == Some(sib_ti)
+                                        && indoor_texture_error(hud, fine, cur_mx, cur_my, cur_sc, cur_rot) >= 3.0
+                                    {
+                                        tied_sib = Some((sib_ti, s_raw, s_mx, s_my));
                                     }
                                 }
                             }
-                            if let Some((sib_ti, s_raw, s_mx, s_my)) = best_sib {
+                            if let Some((sib_ti, s_raw, s_mx, s_my)) = best_sib.or(tied_sib) {
                                 chosen = Some((sib_ti, s_raw, s_mx, s_my, cur_sc, cur_rot));
                             }
                         } else {
@@ -4235,6 +4275,7 @@ impl MapFeatureIndex {
                     // only for ambiguous cold starts, never during routine tracking.
                     if best.1 >= 0.60 && candidates.get(1).is_some_and(|c| best.1 - c.1 < 0.01) {
                         let mut min_error = 3.0;
+                        let supported = self.isolated_floor(win_target, best.4, best.5);
                         for &candidate in &candidates {
                             if best.1 - candidate.1 >= 0.01 || candidate.2 < 0.35 || candidate.3 < 0.36
                                 || (best.4 - candidate.4).hypot(best.5 - candidate.5) > 3.0
@@ -4243,8 +4284,8 @@ impl MapFeatureIndex {
                             }
                             let fine = self.targets[candidate.0].fine_dense.as_ref().unwrap();
                             let error = indoor_texture_error(hud, fine, best.4, best.5, hit.sc, hit.rot_deg);
-                            if error < min_error {
-                                min_error = error;
+                            if error < min_error || (min_error == 3.0 && supported == Some(candidate.0)) {
+                                min_error = min_error.min(error);
                                 selected = candidate;
                             }
                         }
@@ -6772,6 +6813,42 @@ mod tests {
         let res = idx.match_minimap(&black, None);
         assert!(!res.matched);
         assert!(res.occluded);
+    }
+
+    #[test]
+    fn central_toroid_b1_hud_replay() {
+        use crate::screen_capture::{compute_minimap_roi_spec, ScreenRect};
+        let Some(path) = std::env::var_os("SP_TEST_B1_IMG") else { return };
+        let app_dir = std::path::PathBuf::from(std::env::var_os("APPDATA").unwrap())
+            .join("com.silverpalace.mapcompanion");
+        let pack = crate::pack_loader::parse_pack_from_dir(&app_dir.join("pack-cache")).unwrap();
+        let index = MapFeatureIndex::load_or_build(&pack, &app_dir.join("feature_index_v3.bin")).unwrap();
+        let shot = image::open(path).unwrap().to_rgba8();
+        let spec = compute_minimap_roi_spec(ScreenRect { x: 0, y: 0, w: shot.width(), h: shot.height() });
+        let r = spec.capture_rect;
+        let crop = image::imageops::crop_imm(&shot, r.x as u32, r.y as u32, r.w, r.h).to_image();
+        let patch = extract_hud_minimap_patch(&crop, spec.nominal_cx_local, spec.nominal_cy_local, spec.nominal_r_inner).unwrap();
+        let result = index.match_hud_minimap(&patch, None, false);
+        let safe = pack.marker_by_id("SF1201").unwrap().indoor.as_ref().unwrap();
+        assert_eq!(result.floor_id.as_ref(), Some(&safe.f), "{result:?}");
+        let [mx, my] = result.map_pixel.unwrap();
+        assert!((mx - safe.x).hypot(my - safe.y) < 10.0);
+        for t in &index.targets {
+            if t.scene_id.as_ref() != Some(&safe.s) { continue; }
+            let hint = MinimapHint {
+                target_kind: "indoor".into(),
+                scene_id: t.scene_id.clone(),
+                floor_id: t.floor_id.clone(),
+                map_x: mx,
+                map_y: my,
+                scale_map_per_screen: result.scale_map_per_screen.unwrap(),
+                heading_rad: 0.0,
+                map_rot_deg: result.map_rot_deg,
+                roi_center: None,
+            };
+            let local = index.match_hud_minimap(&patch, Some(&hint), true);
+            assert_eq!(local.floor_id.as_ref(), Some(&safe.f), "hint: {:?}", t.floor_id);
+        }
     }
 
     #[test]

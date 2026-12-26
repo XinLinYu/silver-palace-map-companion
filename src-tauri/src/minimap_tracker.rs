@@ -349,6 +349,10 @@ impl MinimapTrackerCore {
         self.cold_start_pending.clear();
     }
 
+    pub(crate) fn teleported(&self) -> bool {
+        self.last_teleported
+    }
+
     pub fn has_recent_pose(&self, now_ms: u64, max_age_ms: u64) -> bool {
         self.filter
             .as_ref()

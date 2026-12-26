@@ -145,6 +145,48 @@ pub fn is_hotkey_main_vk_down(spec: &str) -> bool {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct PeekHold {
+    seen_main: bool,
+    released_samples: u8,
+}
+
+impl PeekHold {
+    pub fn released(&mut self, main_down: bool, modifiers_down: bool) -> bool {
+        self.seen_main |= main_down;
+        // A registered shortcut can arrive before the game exposes a usable main-key sample.
+        // Once the main key was observed, releasing it must work even while Alt stays down.
+        if main_down || (!self.seen_main && modifiers_down) {
+            self.released_samples = 0;
+        } else {
+            self.released_samples = self.released_samples.saturating_add(1);
+        }
+        self.released_samples >= 3
+    }
+
+    pub fn needs_fallback(&self) -> bool {
+        !self.seen_main
+    }
+}
+
+pub(crate) fn peek_modifiers_down(spec: &str) -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+            GetAsyncKeyState, MOD_ALT, MOD_CONTROL, MOD_SHIFT, VK_CONTROL, VK_MENU, VK_SHIFT,
+        };
+        let Ok(key) = parse_hotkey_spec(spec) else { return false };
+        let mods = key.modifiers & (MOD_ALT | MOD_CONTROL | MOD_SHIFT);
+        mods != 0 && [(MOD_ALT, VK_MENU), (MOD_CONTROL, VK_CONTROL), (MOD_SHIFT, VK_SHIFT)]
+            .iter().all(|&(mask, vk)| mods & mask == 0 || unsafe { GetAsyncKeyState(vk as i32) < 0 })
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = spec;
+        false
+    }
+}
+
 /// Strictly validates and canonicalizes a user-recorded primary hotkey:
 /// - Disallows `Win` / `Meta` modifier to prevent OS shell clashes.
 /// - Requires at least one modifier (`Ctrl` / `Alt` / `Shift`) unless the main key is `F1`–`F12`.
@@ -1206,6 +1248,30 @@ impl Drop for HotkeyController {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn peek_hold_survives_delayed_samples_and_releases() {
+        let mut hold = PeekHold::default();
+        for _ in 0..30 {
+            assert!(!hold.released(false, true));
+        }
+        assert!(!hold.released(true, true));
+        assert!(!hold.released(false, false));
+        assert!(!hold.released(false, true));
+        for _ in 0..1000 {
+            assert!(!hold.released(true, true));
+        }
+        assert!(!hold.needs_fallback());
+        assert!(!hold.released(false, true));
+        assert!(!hold.released(false, true));
+        assert!(hold.released(false, true));
+
+        let mut masked = PeekHold::default();
+        assert!(!masked.released(false, true));
+        assert!(!masked.released(false, false));
+        assert!(!masked.released(false, false));
+        assert!(masked.released(false, false));
+    }
 
     #[test]
     fn hotkey_parser_supports_standard_combinations() {

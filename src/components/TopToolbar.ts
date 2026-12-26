@@ -184,7 +184,7 @@ export class TopToolbar {
       <div class="toolbar-left" id="tbDragLeft">
         <button type="button" class="tb-btn icon-only" id="btnToggleSidebar" title="${escapeHtml(t('toolbar.expandSidebar'))}">${iconHtml('panelLeft', 17)}</button>
         <div class="brand-lockup" id="brandDragArea" title="${escapeHtml(t('app.windowDragTitle'))}">
-          ${brandEmblemSvg(26)}
+          ${brandEmblemSvg(28)}
           <span class="brand-title" id="tbBrandTitle">${escapeHtml(t('app.title'))}</span>
         </div>
         <div class="sp-select" id="selMapLayer"></div>
