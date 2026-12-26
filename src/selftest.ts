@@ -19,7 +19,7 @@ import { getBuiltinElevationCount, isValidElevationLevel, resolveMarkerElevation
 import { getResolvedLocale, loadLocalePreference } from './i18n';
 import { mergePlayerTrail } from './playerTrail';
 import type { MapCanvas } from './MapCanvas';
-import { DEFAULT_HIDDEN_REFRESHABLE_ITEMS, packAssetUrl } from './markerVisuals';
+import { DEFAULT_HIDDEN_REFRESHABLE_ITEMS, ITEM_VISUALS, packAssetUrl } from './markerVisuals';
 import { clusterByRadius } from './searchMatch';
 import type {
   AccentPreset,
@@ -34,6 +34,7 @@ import type {
   NavigationStatePayload,
   PackData,
   PackUpdatedPayload,
+  PackUpdateStatusPayload,
   PillWindowMetrics,
   PlayerPosePayload,
   ProgressSummary,
@@ -70,6 +71,7 @@ export interface SelfTestAppHost {
   calibrationOnboardingPending: boolean;
   calibrationSavedInCurrentOpen: boolean;
   updateStatus: UpdateStatusPayload;
+  packUpdateStatus: PackUpdateStatusPayload;
   dismissedUnavailableEpisode: number;
   localSeenGuideIds: Set<string>;
   sessionMarkedIds: Set<string>;
@@ -315,14 +317,15 @@ export async function runAutomatedSelfTest(this: SelfTestAppHost): Promise<void>
     const renderMs = this.mapCanvas.getLastCanvasRenderMs();
     const legacyDomSvgs = document.querySelectorAll('.sp-shape-svg').length;
     const canvasCount = document.querySelectorAll('.sp-marker-canvas').length;
+    const expectedIconCount = Object.keys(ITEM_VISUALS).length;
     checks.nativeIconsAndSingleCanvasPerf = {
       ok:
-        loadedIcons >= 38 &&
+        loadedIcons >= expectedIconCount &&
         visibleCount >= 900 &&
         canvasCount === 1 &&
         legacyDomSvgs === 0 &&
         renderMs < 35,
-      detail: `loadedNativeIcons=${loadedIcons}/39, visibleMarkers=${visibleCount}, canvasNodes=${canvasCount}, legacyDomSvgs=${legacyDomSvgs}, drawMs=${renderMs.toFixed(2)}ms`,
+      detail: `loadedNativeIcons=${loadedIcons}/${expectedIconCount}, visibleMarkers=${visibleCount}, canvasNodes=${canvasCount}, legacyDomSvgs=${legacyDomSvgs}, drawMs=${renderMs.toFixed(2)}ms`,
     };
 
     // Dual-layer semantic elevation dataset, sewer floor-relative datum, '?' fallback & override IPC
@@ -1013,9 +1016,13 @@ export async function runAutomatedSelfTest(this: SelfTestAppHost): Promise<void>
         this.pack!.markers.some((m) => m.itemId === id),
       );
       await this.patchConfig({ hiddenItemIds: recHidden, hideCollected: true });
+      const expectedSurfaceCount = this.pack!.markers.filter((m) => !m.indoor).length;
       checks.canvasFullSurfaceRenderBenchmark = {
-        ok: totalSurfaceRendered >= 1500 && avgMs < 8.0,
-        detail: `markers=${totalSurfaceRendered}, avg=${avgMs.toFixed(2)}ms/frame, max=${maxMs.toFixed(2)}ms (30 frames)`,
+        ok:
+          expectedSurfaceCount >= 1400 &&
+          totalSurfaceRendered === expectedSurfaceCount &&
+          avgMs < 8.0,
+        detail: `markers=${totalSurfaceRendered}/${expectedSurfaceCount}, avg=${avgMs.toFixed(2)}ms/frame, max=${maxMs.toFixed(2)}ms (30 frames)`,
       };
     }
 
@@ -3751,6 +3758,7 @@ export async function runAutomatedSelfTest(this: SelfTestAppHost): Promise<void>
       const origTheme = this.config.themeMode;
       const origAccent = this.config.accentPreset;
       const origUpd = { ...this.updateStatus };
+      const origPackUpd = { ...this.packUpdateStatus };
       const issues: string[] = [];
 
       const switchLocale = async (loc: 'zh-CN' | 'zh-TW' | 'en-US') => {
@@ -3821,6 +3829,11 @@ export async function runAutomatedSelfTest(this: SelfTestAppHost): Promise<void>
         await switchLocale('en-US');
         this.applyTheme('dark', origAccent);
         this.renderToolbar();
+        // Verify app-update popover auto-opened immediately on `ready` without clicking
+        const autoAppPop = document.getElementById('updatePopover');
+        if (!autoAppPop || autoAppPop.hidden) {
+          issues.push('en-US-1920-dark:appUpdatePopoverDidNotAutoOpen');
+        }
         await verifyUpdatePopover('en-US-1920-dark', false);
         await captureShot('56a_update_popover_en_dark_1920');
         await verifyUpdatePopover('en-US-1920-click', true);
@@ -3837,18 +3850,160 @@ export async function runAutomatedSelfTest(this: SelfTestAppHost): Promise<void>
         this.renderToolbar();
         await verifyUpdatePopover('zh-CN-1920-dark', true);
 
-        // Narrow 680x460 in en-US
+        // Verify map pack update auto-opens its topbar icon & popover bubble immediately on `ready`
+        this.updateStatus = origUpd;
+        this.packUpdateStatus = {
+          state: 'ready',
+          currentRef: '33431daba04306095e6c8f20132e719a9febf156',
+          latestRef: 'dcf0e7e87e89793ce8ba7c2fa4d2e11be8b2d69c',
+          totalMarkers: 1568,
+          previousMarkers: 1629,
+          progressPct: 100,
+          file: null,
+          stage: null,
+          error: null,
+          checkedAtMs: Date.now(),
+        };
+        this.renderToolbar();
+        await new Promise((r) => window.setTimeout(r, 120));
+        const packWrap = document.getElementById('packUpdateMenuWrap');
+        const packPop = document.getElementById('packUpdatePopover');
+        const packInstallBtn = document.getElementById('btnPopoverInstallPackUpdate');
+        if (!packWrap || packWrap.hidden || !packPop || packPop.hidden || !packInstallBtn) {
+          issues.push('zh-CN-1920:packUpdatePopoverDidNotAutoOpen');
+        } else {
+          const ppRect = packPop.getBoundingClientRect();
+          const pbRect = packInstallBtn.getBoundingClientRect();
+          if (ppRect.left < -1 || ppRect.right > window.innerWidth + 1 || pbRect.height > 38) {
+            issues.push(`zh-CN-1920:packPopClip(l=${Math.round(ppRect.left)},r=${Math.round(ppRect.right)},h=${Math.round(pbRect.height)})`);
+          }
+        }
+        // Dismiss pack popover and verify subsequent renderToolbar() does NOT re-auto-open same version
+        this.toolbar.dismissOpenPopovers();
+        await new Promise((r) => window.setTimeout(r, 60));
+        this.renderToolbar();
+        await new Promise((r) => window.setTimeout(r, 60));
+        if (packPop && !packPop.hidden) {
+          issues.push('zh-CN-1920:packUpdatePopoverReopenedAfterDismiss');
+        }
+
+        // Verify deferral while Settings modal is open -> auto-opens immediately upon modal close,
+        // plus DataSetupModal amber fallback alert vs red non-pack error differentiation
+        this.packUpdateStatus = origPackUpd;
+        this.renderToolbar();
+        this.modalVisible = true;
+        this.setupModal.setActiveTab('data');
+        this.packUpdateStatus = {
+          state: 'error',
+          currentRef: 'dcf0e7e87e89793ce8ba7c2fa4d2e11be8b2d69c',
+          latestRef: null,
+          totalMarkers: 1568,
+          previousMarkers: null,
+          progressPct: 0,
+          file: null,
+          stage: null,
+          error: 'Simulated upstream mirror timeout',
+          checkedAtMs: Date.now(),
+        };
+        this.modalError = null;
+        this.renderModal();
+        const fallbackAlert = document.querySelector('#setupModalHost .modal-alert.warn');
+        if (!fallbackAlert) {
+          issues.push('modal:missingAmberFallbackAlertOnPackError');
+        }
+        // Unrelated Data-tab error (e.g. import progress failure) must stay .danger, NOT fallback-wrapped
+        this.packUpdateStatus = origPackUpd;
+        this.modalError = 'Mock progress JSON parse error';
+        this.renderModal();
+        const dangerAlert = document.querySelector('#setupModalHost .modal-alert.danger');
+        if (!dangerAlert || !dangerAlert.textContent?.includes('Mock progress JSON parse error')) {
+          issues.push('modal:nonPackErrorMisclassifiedAsPackFallback');
+        }
+        this.modalError = null;
+        this.packUpdateStatus = {
+          state: 'ready',
+          currentRef: '33431daba04306095e6c8f20132e719a9febf156',
+          latestRef: '1111111111111111111111111111111111111111',
+          totalMarkers: 1568,
+          previousMarkers: 1560,
+          progressPct: 100,
+          file: null,
+          stage: null,
+          error: null,
+          checkedAtMs: Date.now(),
+        };
+        this.renderModal();
+        this.renderToolbar();
+        await new Promise((r) => window.setTimeout(r, 80));
+        if (packPop && !packPop.hidden) {
+          issues.push('modal:packPopoverOpenedWhileModalVisible');
+        }
+        // Close Settings modal -> deferred pack popover MUST auto-open immediately
+        this.modalVisible = false;
+        this.renderModal();
+        this.renderToolbar();
+        await new Promise((r) => window.setTimeout(r, 100));
+        if (!packPop || packPop.hidden) {
+          issues.push('modal:deferredPackPopoverDidNotOpenAfterModalClose');
+        }
+        this.toolbar.dismissOpenPopovers();
+
+        // Both app update AND pack update ready simultaneously at narrow 680x460 in en-US
+        this.updateStatus = {
+          state: 'ready',
+          currentVersion: '1.3.1',
+          latestVersion: '1.3.3',
+          notes: '1. AVX2+FMA vision sync & zero-alloc rendering upgrade\n2. Multi-locale UI & Star milestone polish',
+          pubDate: '2026-12-26',
+          progressPct: 100,
+          downloadedBytes: 12000000,
+          totalBytes: 12000000,
+          error: null,
+          stagedPath: 'C:/temp/mock_installer.exe',
+          checkedAtMs: Date.now(),
+        };
+
+        // Narrow 680x460 in en-US with BOTH update icons visible
         await invoke<boolean>('animate_toggle_maximize');
         await win.setSize(new LogicalSize(680, 460));
         await new Promise((r) => window.setTimeout(r, 160));
         await switchLocale('en-US');
         this.renderToolbar();
+        await new Promise((r) => window.setTimeout(r, 100));
+        const tbEl = document.getElementById('topToolbar');
+        const actionsEl = document.getElementById('tbDragRight');
+        if (tbEl && tbEl.scrollWidth > tbEl.clientWidth + 1) {
+          issues.push(`en-US-680-dual:toolbarOverflow(${tbEl.scrollWidth}/${tbEl.clientWidth})`);
+        }
+        if (actionsEl && actionsEl.scrollWidth > actionsEl.clientWidth + 1) {
+          issues.push(`en-US-680-dual:actionsOverflow(${actionsEl.scrollWidth}/${actionsEl.clientWidth})`);
+        }
         await verifyUpdatePopover('en-US-680-dark', false);
+        // Click pack icon while app popover is open -> must cleanly switch to pack popover without toggling shut
+        const packBtnNarrow = document.getElementById('btnPackUpdateReady');
+        if (packBtnNarrow) {
+          packBtnNarrow.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }));
+          packBtnNarrow.click();
+          await new Promise((r) => window.setTimeout(r, 100));
+          const pPopN = document.getElementById('packUpdatePopover');
+          if (!pPopN || pPopN.hidden) {
+            issues.push('en-US-680-dual:switchToPackPopoverFailed');
+          } else {
+            const pRectN = pPopN.getBoundingClientRect();
+            if (pRectN.left < -1 || pRectN.right > window.innerWidth + 1) {
+              issues.push(`en-US-680-dual:packPopClip(${Math.round(pRectN.left)}..${Math.round(pRectN.right)}/${window.innerWidth})`);
+            }
+          }
+        }
         await captureShot('56b_update_popover_en_narrow_680');
         this.toolbar.dismissOpenPopovers();
       } finally {
+        this.modalVisible = false;
+        this.modalError = null;
+        this.renderModal();
         this.toolbar.dismissOpenPopovers();
         this.updateStatus = origUpd;
+        this.packUpdateStatus = origPackUpd;
         this.renderToolbar();
         if (!(await win.isMaximized())) {
           await invoke<boolean>('animate_toggle_maximize');
@@ -4378,6 +4533,69 @@ export async function runAutomatedSelfTest(this: SelfTestAppHost): Promise<void>
       checks.multiLocaleHudRadarAndQuickPeekVisualAudit = {
         ok: okAll,
         detail: results.join('; '),
+      };
+    }
+
+    // Check 66: v1.0.3 New Collectibles (collect_special / catalog_book / catalog_story) +
+    // Real IPC `install_staged_pack_update` Failure Recovery Audit
+    {
+      const issues: string[] = [];
+      const newIds = ['collect_special', 'catalog_book', 'catalog_story'] as const;
+      const collectCat = this.pack?.categories.find((c) => c.id === 'collect');
+      if (!collectCat) {
+        issues.push('missing collect category');
+      } else {
+        for (const itemId of newIds) {
+          if (!collectCat.items.some((it) => it.id === itemId)) {
+            issues.push(`missing category item ${itemId}`);
+          }
+          const matchedMarkers = this.pack?.markers.filter((m) => m.itemId === itemId) ?? [];
+          if (matchedMarkers.length === 0) {
+            issues.push(`zero markers for ${itemId}`);
+          } else {
+            // Verify search & detail popover work cleanly for each new collectible type
+            const sample = matchedMarkers[0];
+            this.selectedMarker = sample;
+            this.selectedSiblings = [sample];
+            this.renderDetail();
+            const dpEl = document.getElementById('detailPopover');
+            if (!dpEl || dpEl.hidden || !dpEl.textContent?.includes(sample.title ?? sample.id)) {
+              issues.push(`detailPopover failed for ${itemId} (${sample.id})`);
+            }
+          }
+        }
+        this.clearSelectedMarkerFast();
+      }
+
+      // Verify real IPC `install_staged_pack_update` when no staged dir exists:
+      // must return Err cleanly, transition backend status out of `ready` into `error`,
+      // and preserve the loaded active pack untouched!
+      const origPackCount = this.pack?.totalMarkers ?? 0;
+      const origPackStatus = { ...this.packUpdateStatus };
+      let ipcErrored = false;
+      try {
+        await invoke<PackUpdateStatusPayload>('install_staged_pack_update');
+      } catch {
+        ipcErrored = true;
+      }
+      const postSt = await invoke<PackUpdateStatusPayload>('get_pack_update_status');
+      if (!ipcErrored) {
+        issues.push('install_staged_pack_update unexpectedly succeeded without staged dir');
+      }
+      if (postSt.state !== 'error' || !postSt.error) {
+        issues.push(`expected backend status=error after missing staged apply, got ${postSt.state}`);
+      }
+      if ((this.pack?.totalMarkers ?? 0) !== origPackCount || origPackCount < 1500) {
+        issues.push(`active pack corrupted after failed staged apply: ${this.pack?.totalMarkers}`);
+      }
+      this.packUpdateStatus = origPackStatus;
+      this.renderToolbar();
+
+      checks.newCollectiblesAndStagedPackUpdateE2E = {
+        ok: issues.length === 0,
+        detail: issues.length === 0
+          ? `3 new collectible types verified in categories/detail + IPC staged-apply error recovery clean (${origPackCount} markers intact)`
+          : issues.join('; '),
       };
     }
 

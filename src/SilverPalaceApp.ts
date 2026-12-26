@@ -192,7 +192,7 @@ export class SilverPalaceApp {
   private dismissedUnavailableEpisode = -1;
   private updateStatus: UpdateStatusPayload = {
     state: 'idle',
-    currentVersion: '1.3.2',
+    currentVersion: '1.3.3',
     latestVersion: null,
     notes: null,
     pubDate: null,
@@ -218,6 +218,7 @@ export class SilverPalaceApp {
   private modalVisible = false;
   private autoOpenedModalForMissingPack = false;
   private downloading = false;
+  private installingPackUpdate = false;
   private downloadProgress: DownloadProgress | null = null;
   private modalError: string | null = null;
   private hotkeyWarning: string | null = null;
@@ -365,6 +366,7 @@ export class SilverPalaceApp {
       if (window.innerWidth > 100 && window.innerHeight > 100) {
         this.miniPillMode = false;
         this.mapCanvas.setPaused(false);
+        this.renderToolbar();
         this.maybeScheduleStarMilestoneNudge(1400);
       }
     };
@@ -413,6 +415,7 @@ export class SilverPalaceApp {
         this.autoOpenedModalForMissingPack = false;
         this.renderModal();
         this.renderEmptyState();
+        this.renderToolbar();
         this.resumeDeferredStarNudge(1200);
         return;
       }
@@ -563,6 +566,9 @@ export class SilverPalaceApp {
       onInstallUpdate: () => {
         void this.installStagedAppUpdate();
       },
+      onInstallPackUpdate: () => {
+        void this.installStagedPackUpdate();
+      },
       onOpenProjectGithub: () => {
         this.openProjectGithub(false);
       },
@@ -609,8 +615,10 @@ export class SilverPalaceApp {
         this.openFeatureGuide(true);
       },
       onOpenSettings: () => {
+        this.toolbar.dismissOpenPopovers();
         this.modalVisible = true;
         this.modalError = null;
+        this.renderToolbar();
         this.renderModal();
         void this.refreshDiagnosticSummary();
       },
@@ -724,6 +732,7 @@ export class SilverPalaceApp {
         this.autoOpenedModalForMissingPack = false;
         this.renderModal();
         this.renderEmptyState();
+        this.renderToolbar();
         if (!this.startupOnboardingAttempted && this.pack && !this.selftestMode) {
           this.scheduleAutoFeatureGuide();
         }
@@ -739,6 +748,9 @@ export class SilverPalaceApp {
       },
       onCheckPackUpdate: async () => {
         await this.checkPackUpdateManually();
+      },
+      onInstallPackUpdate: async () => {
+        await this.installStagedPackUpdate();
       },
       onSelectLocalPackDir: async (dirPath) => {
         await this.loadLocalPackDir(dirPath);
@@ -1105,6 +1117,7 @@ export class SilverPalaceApp {
             }
             this.showStatusBanner(t('toast.calibEntryDone'));
           }
+          this.renderToolbar();
           return;
         }
 
@@ -1116,6 +1129,7 @@ export class SilverPalaceApp {
               this.persistSeenGuideIds(presentedIds);
             }
           }
+          this.renderToolbar();
           return;
         }
 
@@ -1123,6 +1137,7 @@ export class SilverPalaceApp {
           if (reason === 'skip') {
             this.dismissAllOnboardingGuides();
             this.showStatusBanner(t('toast.guideSkipped'));
+            this.renderToolbar();
             return;
           }
           this.persistSeenGuideIds(presentedIds);
@@ -1152,8 +1167,11 @@ export class SilverPalaceApp {
             }, 190);
           } else {
             this.showStatusBanner(t('toast.guideCompleted'));
+            this.renderToolbar();
             this.resumeDeferredStarNudge(1200);
           }
+        } else {
+          this.renderToolbar();
         }
       },
     });
@@ -1247,8 +1265,8 @@ export class SilverPalaceApp {
     if (this.isMaximized !== ev.isMaximized) {
       this.isMaximized = ev.isMaximized;
       this.appShell.classList.toggle('is-maximized', ev.isMaximized);
-      this.renderToolbar();
     }
+    this.renderToolbar();
     this.applyTrackingAvailability(ev.trackingAvailability);
     this.mapCanvas.updatePlayerPose(ev.playerPose, ev.centerOnPlayer);
     this.mapCanvas.invalidateSize();
@@ -1506,6 +1524,7 @@ export class SilverPalaceApp {
           return;
         }
       }
+      this.renderToolbar();
       if (this.modalVisible) {
         this.renderModal();
       }
@@ -1609,6 +1628,7 @@ export class SilverPalaceApp {
       this.miniPillMode = ev.payload;
       this.mapCanvas.setPaused(this.miniPillMode);
       if (!this.miniPillMode) {
+        this.renderToolbar();
         requestAnimationFrame(() => {
           this.mapCanvas.invalidateSize();
           if (this.featureGuide?.isVisible()) {
@@ -2199,8 +2219,19 @@ export class SilverPalaceApp {
     const hadPack = Boolean(this.pack && this.pack.totalMarkers > 0);
     setPackAssetRevision(payload.revision);
     this.pack = payload.pack;
+    if (!payload.silent) {
+      this.modalError = null;
+    }
     this.rebuildSearchIndex();
     this.recomputeSearchMatches();
+
+    if (this.boxSelectedIds.length > 0) {
+      const pruned = this.boxSelectedIds.filter((id) => this.markerById.has(id));
+      if (pruned.length !== this.boxSelectedIds.length) {
+        this.boxSelectedIds = pruned;
+        this.renderBoxSelectBar();
+      }
+    }
 
     if (this.selectedMarker) {
       const refreshed = payload.pack.markers.find((m) => m.id === this.selectedMarker!.id) ?? null;
@@ -2236,10 +2267,12 @@ export class SilverPalaceApp {
     this.renderEmptyState();
     this.renderModal();
 
-    const shortRev = payload.revision ? ` (${payload.revision.slice(0, 7)})` : '';
-    this.showStatusBanner(
-      t('toast.packUpdated', { count: payload.totalMarkers }) + shortRev,
-    );
+    if (!payload.silent || this.packUpdateStatus.state !== 'error') {
+      const shortRev = payload.revision ? ` (${payload.revision.slice(0, 7)})` : '';
+      this.showStatusBanner(
+        t('toast.packUpdated', { count: payload.totalMarkers }) + shortRev,
+      );
+    }
     if (!hadPack && !this.modalVisible) {
       this.scheduleAutoFeatureGuide();
     }
@@ -2260,14 +2293,50 @@ export class SilverPalaceApp {
       if (res.state === 'upToDate') {
         const shortRev = res.currentRef ? ` (${res.currentRef.slice(0, 7)})` : '';
         this.showStatusBanner(t('toast.packUpToDate', { rev: shortRev }));
+      } else if (res.state === 'ready') {
+        this.showStatusBanner(t('toast.packUpdateReady'));
       } else if (res.state === 'error' && res.error) {
-        this.showStatusBanner(res.error);
+        if (this.pack && this.pack.totalMarkers > 0) {
+          this.showStatusBanner(t('toast.packUpdateFallback', { count: this.pack.totalMarkers }));
+        } else {
+          this.showStatusBanner(res.error);
+        }
       }
     } catch (err) {
       this.modalError = String(err);
-      this.showStatusBanner(String(err));
+      if (this.pack && this.pack.totalMarkers > 0) {
+        this.showStatusBanner(t('toast.packUpdateFallback', { count: this.pack.totalMarkers }));
+      } else {
+        this.showStatusBanner(String(err));
+      }
     } finally {
       this.downloadProgress = null;
+      this.renderToolbar();
+      if (this.modalVisible) {
+        this.renderModal();
+      }
+    }
+  }
+
+  private async installStagedPackUpdate(): Promise<void> {
+    if (this.installingPackUpdate || this.downloading) return;
+    this.installingPackUpdate = true;
+    this.modalError = null;
+    if (this.modalVisible) {
+      this.renderModal();
+    }
+    try {
+      await invoke<PackUpdateStatusPayload>('install_staged_pack_update');
+    } catch (err) {
+      this.modalError = String(err);
+      if (this.pack && this.pack.totalMarkers > 0) {
+        this.showStatusBanner(t('toast.packUpdateFallback', { count: this.pack.totalMarkers }));
+      } else {
+        this.showStatusBanner(String(err));
+      }
+    } finally {
+      this.installingPackUpdate = false;
+      this.renderToolbar();
       if (this.modalVisible) {
         this.renderModal();
       }
@@ -2296,6 +2365,9 @@ export class SilverPalaceApp {
       this.showStatusBanner(t('toast.packUpdated', { count: pack.totalMarkers }));
     } catch (err) {
       this.modalError = String(err);
+      if (this.pack && this.pack.totalMarkers > 0) {
+        this.showStatusBanner(t('toast.packUpdateFallback', { count: this.pack.totalMarkers }));
+      }
     } finally {
       this.downloading = false;
       this.downloadProgress = null;
@@ -3304,6 +3376,12 @@ export class SilverPalaceApp {
       isMaximized: this.isMaximized,
       sidebarCollapsed: this.sidebarCollapsed,
       updateStatus: this.updateStatus,
+      packUpdateStatus: this.packUpdateStatus,
+      suppressAutoUpdatePopovers:
+        this.miniPillMode ||
+        this.modalVisible ||
+        Boolean(this.diagnosticModal?.isVisible()) ||
+        this.featureGuide?.isVisible(),
     });
   }
 
@@ -3393,6 +3471,7 @@ export class SilverPalaceApp {
               this.featureGuide.skip(true);
             }
             this.diagnosticModal?.close(this.selftestMode);
+            this.renderToolbar();
             this.showStatusBanner(t('toast.calibSavedOnboarding', { bucket }));
           } else {
             this.showStatusBanner(t('diag.savedNotice', { bucket }));
@@ -3431,6 +3510,7 @@ export class SilverPalaceApp {
     if (this.modalVisible) {
       void this.refreshDiagnosticSummary();
     } else {
+      this.renderToolbar();
       this.resumeDeferredStarNudge(1200);
     }
 
@@ -3501,7 +3581,7 @@ export class SilverPalaceApp {
       progress: this.progress,
       elevationFilter: this.elevationFilter,
       isUndergroundView: this.activeView.kind === 'indoor',
-      downloading: this.downloading,
+      downloading: this.downloading || this.installingPackUpdate,
       downloadProgress: this.downloadProgress,
       packUpdateStatus: this.packUpdateStatus,
       updateStatus: this.updateStatus,
@@ -3601,9 +3681,11 @@ export class SilverPalaceApp {
       void this.downloadOnlinePack();
     });
     this.mapEmptyStateEl.querySelector('#btnEmptyOpenSettings')?.addEventListener('click', () => {
+      this.toolbar.dismissOpenPopovers();
       this.setupModal.setActiveTab('data');
       this.modalVisible = true;
       this.autoOpenedModalForMissingPack = false;
+      this.renderToolbar();
       this.renderEmptyState();
       this.renderModal();
     });

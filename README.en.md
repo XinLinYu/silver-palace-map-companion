@@ -6,11 +6,11 @@
 
 <p align="center">
   An external interactive map &amp; all-collectibles companion for <strong>Silver Palace (白银之城 / 白銀之城)</strong> on Windows<br />
-  <strong>0 injection · 0 memory access · 0 decompilation</strong> — live player tracking, movement trails, floating minimap, and all 1,629 collectibles at a glance
+  <strong>0 injection · 0 memory access · 0 decompilation</strong> — live player tracking, movement trails, floating minimap, and all 1,568 collectibles at a glance
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Version-v1.3.2-3b82f6?style=flat-square" alt="Version v1.3.2" />
+  <img src="https://img.shields.io/badge/Version-v1.3.3-3b82f6?style=flat-square" alt="Version v1.3.3" />
   <a href="https://github.com/XinLinYu/silver-palace-map-companion/releases">
     <img src="https://img.shields.io/github/downloads/XinLinYu/silver-palace-map-companion/total?style=flat-square&label=Downloads&color=f59e0b" alt="Total Downloads" />
   </a>
@@ -26,7 +26,7 @@
 </p>
 
 <p align="center">
-  <a href="#whats-new-in-v132">What's New in v1.3.2</a> ·
+  <a href="#whats-new-in-v133">What's New in v1.3.3</a> ·
   <a href="#highlights">Highlights</a> ·
   <a href="#screenshots">Screenshots</a> ·
   <a href="#features">Features</a> ·
@@ -41,12 +41,11 @@
 
 ---
 
-## What's New in v1.3.2
+## What's New in v1.3.3
 
-- **Underground tracking**: Improved floor detection in similar Central Toroid corridors and reduced false matches on browser and File Explorer windows.
-- **HUD and minimap**: Distance labels, passcodes and Undo fit better in narrow windows. The north marker and navigation arrow stay clear of the toolbar.
-- **Progress and language**: Undo restores the Collect Later tag and reason. Rapid language changes now keep your last choice.
-- **Performance**: Faster map redraws and search. After the trail reaches 7,200 points, continuous movement sends new points and a cutoff instead of the entire trail.
+- **Map data & new collectibles**: Added support for the new columnar-table format in Gucia Library v1.0.3 while keeping backward compatibility, and bundled medallion icons, sidebar categories, tri-locale names, and height tags for Special Collectibles, Archival Codex, and Street Tales.
+- **Fallback & cache protection**: Online map updates now stage and verify all data files and image headers before backing up the working cache and committing. If an update fails or cache files are damaged, the app automatically falls back to valid local/bundled/backup data without disrupting normal use.
+- **Silent updates & ready popovers**: Map updates download silently in the background with no blocking popup. Once either a map update or app update is ready, its toolbar icon lights up and the update popover opens automatically; map updates apply live in place without restarting.
 
 ---
 
@@ -57,7 +56,7 @@
 - **Floating Minimap & Quick Peek (`Alt + M` / `Alt + Q`)**: press `Alt + M` to collapse into a click-through Floating Minimap (or mini orb) showing nearby spots, height tags, your trail, and a live compass; hold `Alt + Q` anytime in-game to Quick Peek the target's location photo and passcode without leaving the game.
 - **Track Collectible & Find Nearest (`Alt + N`)**: not sure what to grab next? Press `Alt + N` to lock onto the nearest uncollected item in your current district, with live guidance across the main map, floating minimap, and alert bar. Auto-advances when collected, and guides you to the nearest sewer entrance first for underground items.
 - **Proximity alerts & "Collect Later"**: walking near uncollected chests or safes pops up a compact alert with direction, height, and 4-digit passcodes — mark done with `Alt + 1~5` or undo with `Alt + X`. Mark blocked or timed spots as **Collect Later** to come back and sweep them later.
-- **Quick filters, custom presets & multi-language**: all **1,629 collectibles** come with height tags and location screenshots. Filter by height or Password Only right on the map, save custom filter presets in the sidebar, switch languages live (Simplified Chinese / Traditional Chinese / English), and enjoy background map & app updates with local saves compatible with **Gucia Library**.
+- **Quick filters, custom presets & multi-language**: all **1,568 collectibles** come with height tags and location screenshots. Filter by height or Password Only right on the map, save custom filter presets in the sidebar, switch languages live (Simplified Chinese / Traditional Chinese / English), and enjoy background map & app updates with local saves compatible with **Gucia Library**.
 
 ---
 
@@ -76,7 +75,7 @@
   <br />
   <strong>Full-city collectibles overview</strong>
   <br />
-  <sub>All 12 districts and 1,629 collectibles, with the Quick Filter Bar at the top-left and a sidebar checklist to filter, save custom presets, and track progress</sub>
+  <sub>All 12 districts and 1,568 collectibles, with the Quick Filter Bar at the top-left and a sidebar checklist to filter, save custom presets, and track progress</sub>
 </p>
 
 <p align="center">
@@ -219,7 +218,7 @@
 
 ### 5. Height tags, quick marking & clean settings
 
-All **1,629 collectibles** are tagged by height relative to your current floor (ground-level sewer spots stay tagged as ground):
+All **1,568 collectibles** are tagged by height relative to your current floor (ground-level sewer spots stay tagged as ground):
 
 | Height tag | Typical spot | Quick tip |
 | :--- | :--- | :--- |
@@ -242,8 +241,8 @@ All **1,629 collectibles** are tagged by height relative to your current floor (
 ## Quick Start
 
 1. **Download & extract**: grab the latest version from the [Releases page](https://github.com/XinLinYu/silver-palace-map-companion/releases/latest):
-   - **Full edition (`SilverPalaceMapCompanion-v1.3.2-win-x64-full.zip`, recommended)**: includes the offline map and all 1,629 markers. **Extract the whole ZIP to a folder** first, then run `白银之城全收集地图助手.exe` (don't launch from inside the ZIP or pull out only the `.exe`).
-   - **Lite edition (`SilverPalaceMapCompanion-v1.3.2-win-x64-lite.zip`)**: app executable only. On first launch, click **Download Data** (~7 MB) and you're ready in seconds.
+   - **Full edition (`SilverPalaceMapCompanion-v1.3.3-win-x64-full.zip`, recommended)**: includes the offline map and all 1,568 markers. **Extract the whole ZIP to a folder** first, then run `白银之城全收集地图助手.exe` (don't launch from inside the ZIP or pull out only the `.exe`).
+   - **Lite edition (`SilverPalaceMapCompanion-v1.3.3-win-x64-lite.zip`)**: app executable only. On first launch, click **Download Data** (~7 MB) and you're ready in seconds.
 2. **Set game display mode**: set Silver Palace to **Borderless Windowed** or **Windowed** so the map and floating minimap can stay on top of the game.
 3. **Wait a few seconds on first launch**: the first run takes about **5–10 seconds** to build the local positioning index. Once it shows ready, switch back to the game — future launches are instant.
 4. **Start clearing**: press `Alt + M` anytime to toggle between the main map and Floating Minimap, press `Alt + N` to track the nearest item, hold `Alt + Q` to Quick Peek location photos, and right-click markers as you collect them.

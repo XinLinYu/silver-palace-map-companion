@@ -370,6 +370,7 @@ export type PackUpdateState =
   | 'checking'
   | 'upToDate'
   | 'downloading'
+  | 'ready'
   | 'updated'
   | 'error';
 

@@ -27,9 +27,11 @@ use minimap_tracker::{
 };
 use navigation::{NavigationEngine, NavigationStatePayload};
 use pack_loader::{
-    check_latest_upstream_sha, download_core_pack_for_ref, parse_pack_from_dir,
-    read_installed_pack_ref, resolve_or_fetch_pack_asset, try_resolve_local_pack_asset, PackData,
-    PackUpdateStatusPayload,
+    apply_staged_pack_update, check_latest_upstream_sha, clear_staged_pack_update,
+    download_core_pack_for_ref, find_valid_staged_pack_update, pack_backup_dir,
+    parse_pack_from_dir, read_installed_pack_ref, resolve_first_valid_pack,
+    resolve_or_fetch_pack_asset, snapshot_valid_pack_backup, stage_core_pack_update_for_ref,
+    try_resolve_local_pack_asset, PackData, PackUpdateStatusPayload,
 };
 use proximity_hud::{
     build_quick_peek_payload, matches_elevation_filter, resolve_marker_elevation, HudGeometry,
@@ -537,12 +539,36 @@ pub struct PackUpdatedPayload {
     pub silent: bool,
 }
 
-fn resolve_pack_route_snapshot(cfg: &AppConfig, cache_dir: &Path) -> PackRouteSnapshot {
-    let active_dir = cfg
-        .active_pack_dir
-        .as_deref()
-        .map(PathBuf::from)
-        .filter(|p| p.join("data.js").is_file())
+fn collect_local_pack_candidates(cfg: &AppConfig, cache_dir: &Path) -> Vec<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::with_capacity(4);
+    if let Some(active) = cfg.active_pack_dir.as_deref() {
+        let p = PathBuf::from(active);
+        if !p.as_os_str().is_empty() {
+            candidates.push(p);
+        }
+    }
+    candidates.push(cache_dir.to_path_buf());
+    if let Some(bundled) = bundled_pack_dir() {
+        candidates.push(bundled);
+    }
+    candidates.push(pack_backup_dir(cache_dir));
+    candidates
+}
+
+fn resolve_pack_route_snapshot(
+    cfg: &AppConfig,
+    cache_dir: &Path,
+    loaded_pack_dir: Option<&Path>,
+) -> PackRouteSnapshot {
+    let active_dir = loaded_pack_dir
+        .filter(|p| p.join("data.js").is_file() && p.join("assets").join("map.webp").is_file())
+        .map(Path::to_path_buf)
+        .or_else(|| {
+            cfg.active_pack_dir
+                .as_deref()
+                .map(PathBuf::from)
+                .filter(|p| p.join("data.js").is_file())
+        })
         .or_else(bundled_pack_dir)
         .unwrap_or_else(|| cache_dir.to_path_buf());
     PackRouteSnapshot {
@@ -553,10 +579,60 @@ fn resolve_pack_route_snapshot(cfg: &AppConfig, cache_dir: &Path) -> PackRouteSn
 }
 
 fn refresh_pack_route(state: &AppState, cfg: &AppConfig) {
-    let snap = resolve_pack_route_snapshot(cfg, &state.cache_dir);
+    let loaded_dir = state
+        .pack
+        .lock()
+        .ok()
+        .and_then(|p| p.as_ref().map(|pk| PathBuf::from(&pk.pack_dir)));
+    let snap = resolve_pack_route_snapshot(cfg, &state.cache_dir, loaded_dir.as_deref());
     if let Ok(mut guard) = state.pack_route.lock() {
         *guard = snap;
     }
+}
+
+/// Attempts to recover a valid local map pack from `active_pack_dir`, `pack-cache`,
+/// bundled `pack-data`, or `pack-cache-backup` when an online update/download fails while
+/// no pack is loaded in memory. Returns `None` on a true fresh install with no local data.
+fn try_recover_local_fallback_pack(app: &AppHandle) -> Option<Arc<PackData>> {
+    let state = app.state::<AppState>();
+    let cfg = snapshot_config(&state);
+    let candidates = collect_local_pack_candidates(&cfg, &state.cache_dir);
+    let fallback = resolve_first_valid_pack(&candidates)?;
+    let fallback_ref = read_installed_pack_ref(Path::new(&fallback.pack_dir))
+        .unwrap_or_else(|| now_epoch_ms().to_string());
+    let total_markers = fallback.total_markers;
+    let pack_arc = Arc::new(fallback);
+
+    if let Ok(mut guard) = state.pack.lock() {
+        *guard = Some(pack_arc.clone());
+    }
+    if let Ok(mut st_guard) = state.pack_update_status.lock() {
+        st_guard.current_ref = read_installed_pack_ref(Path::new(&pack_arc.pack_dir));
+        st_guard.total_markers = Some(total_markers);
+    }
+    refresh_pack_route(&state, &cfg);
+    if let Ok(mut idx_guard) = state.vision_index.lock() {
+        *idx_guard = None;
+    }
+    build_vision_index_in_background(app.clone(), pack_arc.clone());
+
+    let _ = app.emit_to("hud", "pack-revision-changed", fallback_ref.clone());
+    let _ = app.emit_to("peek", "pack-revision-changed", fallback_ref.clone());
+    emit_radar_data_snapshot(app);
+    let _ = app.emit_to(
+        "main",
+        "pack-updated",
+        PackUpdatedPayload {
+            pack: SharedPack(Arc::clone(&pack_arc)),
+            revision: fallback_ref,
+            total_markers,
+            previous_markers: 0,
+            map_images_changed: true,
+            silent: true,
+        },
+    );
+    sync_hud_window_and_hotkeys(app, false);
+    Some(pack_arc)
 }
 
 fn theme_window_bg_color(theme_mode: &str) -> tauri::window::Color {
@@ -6027,7 +6103,7 @@ fn invalidate_cached_vision_index_files(data_dir: &Path) {
 
 async fn run_pack_update_check_and_apply(app: AppHandle, silent: bool) -> PackUpdateStatusPayload {
     let state = app.state::<AppState>();
-    let (online_mode, has_valid_pack, prev_markers, active_dir_matches_cache) = {
+    let (online_mode, has_valid_pack, prev_markers, active_pack_dir_opt, active_dir_matches_cache) = {
         let cfg = snapshot_config(&state);
         let pack_info = state
             .pack
@@ -6035,18 +6111,23 @@ async fn run_pack_update_check_and_apply(app: AppHandle, silent: bool) -> PackUp
             .ok()
             .and_then(|p| p.as_ref().map(|pk| (pk.total_markers, PathBuf::from(&pk.pack_dir))));
         let valid = pack_info.as_ref().map(|(n, _)| *n > 0).unwrap_or(false);
-        let matches_cache = pack_info
+        let dir_opt = pack_info.as_ref().map(|(_, dir)| dir.clone());
+        let matches_cache = dir_opt
             .as_ref()
-            .map(|(_, dir)| dir == &state.cache_dir)
+            .map(|dir| dir == &state.cache_dir)
             .unwrap_or(false);
         (
             cfg.online_cache_mode,
             valid,
             pack_info.filter(|(n, _)| *n > 0).map(|(n, _)| n),
+            dir_opt,
             matches_cache,
         )
     };
-    let installed_ref = read_installed_pack_ref(&state.cache_dir);
+    let installed_ref = match active_pack_dir_opt.as_deref() {
+        Some(dir) => read_installed_pack_ref(dir),
+        None => read_installed_pack_ref(&state.cache_dir),
+    };
 
     // Silent background check never overrides a working, explicitly chosen offline local pack.
     // However, when local map data is missing or has 0 markers, ALWAYS proceed to auto-download.
@@ -6111,14 +6192,13 @@ async fn run_pack_update_check_and_apply(app: AppHandle, silent: bool) -> PackUp
     st.checked_at_ms = Some(now_epoch_ms());
     st.latest_ref = latest_sha_opt.clone();
 
-    let cache_ready = state.cache_dir.join("data.js").is_file()
-        && state.cache_dir.join("assets").join("map.webp").is_file();
     if has_valid_pack
         && latest_sha_opt.is_some()
         && installed_ref.as_deref() == latest_sha_opt.as_deref()
-        && cache_ready
-        && active_dir_matches_cache
     {
+        if active_dir_matches_cache {
+            clear_staged_pack_update(&state.cache_dir);
+        }
         st.state = "upToDate".to_string();
         st.stage = None;
         st.error = None;
@@ -6126,14 +6206,114 @@ async fn run_pack_update_check_and_apply(app: AppHandle, silent: bool) -> PackUp
         return st;
     }
 
-    // Newer map version discovered (or local data missing/0 markers) -> download & apply
+    // Newer map version discovered (or local data missing/0 markers) ->
+    // - When a working local pack already exists (`has_valid_pack == true`): download & verify
+    //   silently into `pack-cache-staged/` and emit `state = "ready"` so a non-intrusive topbar
+    //   install icon & popover prompt the user (matching app updates) without disrupting gameplay.
+    // - When local data is missing (fresh install): download & apply immediately.
+    if has_valid_pack {
+        if let Some(target_sha) = latest_sha_opt.as_deref() {
+            if let Some(existing_staged) =
+                find_valid_staged_pack_update(&state.cache_dir, installed_ref.as_deref())
+            {
+                if existing_staged.git_ref.eq_ignore_ascii_case(target_sha) {
+                    st.state = "ready".to_string();
+                    st.current_ref = installed_ref;
+                    st.latest_ref = Some(existing_staged.git_ref);
+                    st.total_markers = Some(existing_staged.total_markers);
+                    st.previous_markers = prev_markers;
+                    st.progress_pct = 100;
+                    st.stage = None;
+                    st.file = None;
+                    st.error = None;
+                    set_and_emit_pack_update_status(&app, st.clone());
+                    return st;
+                }
+            }
+        }
+
+        st.state = "downloading".to_string();
+        st.progress_pct = 0;
+        st.stage = Some("发现新版地图数据，正在后台下载...".to_string());
+        st.error = None;
+        set_and_emit_pack_update_status(&app, st.clone());
+
+        let cache_dir = state.cache_dir.clone();
+        let active_dir_for_stage = active_pack_dir_opt.clone();
+        let app_prog = app.clone();
+        let base_st = st.clone();
+        match stage_core_pack_update_for_ref(
+            &cache_dir,
+            active_dir_for_stage.as_deref(),
+            latest_sha_opt.as_deref(),
+            move |prog| {
+                let pct = if prog.total > 0 {
+                    ((prog.current.min(prog.total) * 100) / prog.total) as u8
+                } else {
+                    0
+                };
+                let mut p = base_st.clone();
+                p.state = "downloading".to_string();
+                p.progress_pct = pct;
+                p.file = Some(prog.file.clone());
+                p.stage = Some(prog.stage.clone());
+                set_and_emit_pack_update_status(&app_prog, p);
+                let _ = app_prog.emit_to("main", "pack-download-progress", prog);
+            },
+        )
+        .await
+        {
+            Ok(staged) => {
+                // If user switched to an offline local directory while silent staging was in flight,
+                // discard the staged files and avoid clobbering their offline status.
+                if silent && !snapshot_config(&state).online_cache_mode {
+                    clear_staged_pack_update(&state.cache_dir);
+                    return state
+                        .pack_update_status
+                        .lock()
+                        .map(|u| u.clone())
+                        .unwrap_or(st);
+                }
+                st.checked_at_ms = Some(now_epoch_ms());
+                st.progress_pct = 100;
+                st.stage = None;
+                st.file = None;
+                st.error = None;
+                if !staged.staged_ready {
+                    st.state = "upToDate".to_string();
+                    st.current_ref = Some(staged.staged_ref.clone());
+                    st.latest_ref = Some(staged.staged_ref);
+                    st.total_markers = Some(staged.total_markers);
+                } else {
+                    st.state = "ready".to_string();
+                    st.current_ref = installed_ref;
+                    st.latest_ref = Some(staged.staged_ref);
+                    st.total_markers = Some(staged.total_markers);
+                    st.previous_markers = prev_markers;
+                }
+                set_and_emit_pack_update_status(&app, st.clone());
+                return st;
+            }
+            Err(err) => {
+                st.checked_at_ms = Some(now_epoch_ms());
+                if silent {
+                    st.state = "idle".to_string();
+                    st.error = None;
+                } else {
+                    st.state = "error".to_string();
+                    st.error = Some(err);
+                }
+                st.stage = None;
+                st.file = None;
+                set_and_emit_pack_update_status(&app, st.clone());
+                return st;
+            }
+        }
+    }
+
     st.state = "downloading".to_string();
     st.progress_pct = 0;
-    st.stage = Some(if has_valid_pack {
-        "发现新版地图数据，正在同步...".to_string()
-    } else {
-        "正在自动下载官方地图数据...".to_string()
-    });
+    st.stage = Some("正在自动下载官方地图数据...".to_string());
     st.error = None;
     set_and_emit_pack_update_status(&app, st.clone());
 
@@ -6170,20 +6350,6 @@ async fn run_pack_update_check_and_apply(app: AppHandle, silent: bool) -> PackUp
             let revision = outcome.installed_ref.clone();
             let prev_count = prev_markers.unwrap_or(0);
 
-            // Only short-circuit as upToDate when we ALREADY had a valid loaded pack in cache
-            // and no files changed byte-for-byte.
-            if has_valid_pack && !outcome.any_file_changed && active_dir_matches_cache {
-                st.state = "upToDate".to_string();
-                st.current_ref = Some(revision);
-                st.total_markers = Some(new_markers);
-                st.progress_pct = 100;
-                st.stage = None;
-                st.file = None;
-                st.error = None;
-                set_and_emit_pack_update_status(&app, st.clone());
-                return st;
-            }
-
             let pack_arc = Arc::new(outcome.pack);
             if let Ok(mut guard) = state.pack.lock() {
                 *guard = Some(pack_arc.clone());
@@ -6196,17 +6362,13 @@ async fn run_pack_update_check_and_apply(app: AppHandle, silent: bool) -> PackUp
                 refresh_pack_route(&state, cfg);
             }
 
-            let images_or_dir_changed = outcome.map_images_changed || !active_dir_matches_cache;
-            let need_vision_rebuild = images_or_dir_changed || !has_valid_pack;
-            if need_vision_rebuild {
-                if outcome.map_images_changed {
-                    invalidate_cached_vision_index_files(&state.data_dir);
-                }
-                if let Ok(mut idx_guard) = state.vision_index.lock() {
-                    *idx_guard = None;
-                }
-                build_vision_index_in_background(app.clone(), pack_arc.clone());
+            if outcome.map_images_changed {
+                invalidate_cached_vision_index_files(&state.data_dir);
             }
+            if let Ok(mut idx_guard) = state.vision_index.lock() {
+                *idx_guard = None;
+            }
+            build_vision_index_in_background(app.clone(), pack_arc.clone());
 
             st.state = "updated".to_string();
             st.current_ref = Some(revision.clone());
@@ -6229,7 +6391,7 @@ async fn run_pack_update_check_and_apply(app: AppHandle, silent: bool) -> PackUp
                     revision,
                     total_markers: new_markers,
                     previous_markers: prev_count,
-                    map_images_changed: images_or_dir_changed,
+                    map_images_changed: true,
                     silent,
                 },
             );
@@ -6238,8 +6400,18 @@ async fn run_pack_update_check_and_apply(app: AppHandle, silent: bool) -> PackUp
         }
         Err(err) => {
             st.checked_at_ms = Some(now_epoch_ms());
-            // When local data is missing/0 markers, always surface the download error so the user can retry.
-            if silent && has_valid_pack {
+            // If no pack was loaded in memory yet, try recovering any valid local cache/bundled/backup
+            // pack before failing so an upstream outage never bricks an existing installation.
+            let mut usable_local_pack = has_valid_pack;
+            if !usable_local_pack {
+                if let Some(recovered) = try_recover_local_fallback_pack(&app) {
+                    usable_local_pack = true;
+                    st.current_ref = read_installed_pack_ref(Path::new(&recovered.pack_dir));
+                    st.total_markers = Some(recovered.total_markers);
+                }
+            }
+            // When local data is truly absent (fresh install), always surface the error so the user can retry.
+            if silent && usable_local_pack {
                 st.state = "idle".to_string();
                 st.error = None;
             } else {
@@ -6266,6 +6438,111 @@ fn get_pack_update_status(state: State<'_, AppState>) -> PackUpdateStatusPayload
 #[tauri::command]
 async fn check_pack_update(app: AppHandle) -> PackUpdateStatusPayload {
     run_pack_update_check_and_apply(app, false).await
+}
+
+#[tauri::command]
+async fn install_staged_pack_update(app: AppHandle) -> Result<PackUpdateStatusPayload, String> {
+    let state = app.state::<AppState>();
+    if state
+        .pack_update_busy
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Err("地图数据正在同步中，请稍候片刻".to_string());
+    }
+    struct PackBusyGuard<'a>(&'a AtomicBool);
+    impl Drop for PackBusyGuard<'_> {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::SeqCst);
+        }
+    }
+    let _busy_guard = PackBusyGuard(&state.pack_update_busy);
+
+    let (prev_markers, prev_ref, active_dir_matches_cache) = state
+        .pack
+        .lock()
+        .ok()
+        .and_then(|p| {
+            p.as_ref().map(|pk| {
+                let pdir = PathBuf::from(&pk.pack_dir);
+                let pref = read_installed_pack_ref(&pdir);
+                (pk.total_markers, pref, pdir == state.cache_dir)
+            })
+        })
+        .unwrap_or((0, None, false));
+
+    let cache_dir = state.cache_dir.clone();
+    let outcome = match tokio::task::spawn_blocking(move || apply_staged_pack_update(&cache_dir))
+        .await
+        .map_err(|e| format!("应用新版地图数据任务异常: {}", e))
+        .and_then(|r| r)
+    {
+        Ok(o) => o,
+        Err(err) => {
+            clear_staged_pack_update(&state.cache_dir);
+            let mut err_st = PackUpdateStatusPayload::idle(
+                prev_ref,
+                if prev_markers > 0 { Some(prev_markers) } else { None },
+            );
+            err_st.state = "error".to_string();
+            err_st.error = Some(err.clone());
+            err_st.checked_at_ms = Some(now_epoch_ms());
+            set_and_emit_pack_update_status(&app, err_st);
+            return Err(err);
+        }
+    };
+
+    let new_markers = outcome.pack.total_markers;
+    let revision = outcome.installed_ref.clone();
+    let pack_arc = Arc::new(outcome.pack);
+
+    if let Ok(mut guard) = state.pack.lock() {
+        *guard = Some(pack_arc.clone());
+    }
+    if let Ok(mut cfg_guard) = state.config.lock() {
+        let cfg = Arc::make_mut(&mut *cfg_guard);
+        cfg.active_pack_dir = Some(state.cache_dir.to_string_lossy().to_string());
+        cfg.online_cache_mode = true;
+        let _ = save_config(&state.data_dir, cfg);
+        refresh_pack_route(&state, cfg);
+    }
+
+    let images_or_dir_changed = outcome.map_images_changed || !active_dir_matches_cache;
+    if images_or_dir_changed {
+        if outcome.map_images_changed {
+            invalidate_cached_vision_index_files(&state.data_dir);
+        }
+        if let Ok(mut idx_guard) = state.vision_index.lock() {
+            *idx_guard = None;
+        }
+        build_vision_index_in_background(app.clone(), pack_arc.clone());
+    }
+
+    let mut st = PackUpdateStatusPayload::idle(Some(revision.clone()), Some(new_markers));
+    st.state = "updated".to_string();
+    st.latest_ref = Some(revision.clone());
+    st.previous_markers = Some(prev_markers);
+    st.progress_pct = 100;
+    st.checked_at_ms = Some(now_epoch_ms());
+    set_and_emit_pack_update_status(&app, st.clone());
+
+    let _ = app.emit_to("hud", "pack-revision-changed", revision.clone());
+    let _ = app.emit_to("peek", "pack-revision-changed", revision.clone());
+    emit_radar_data_snapshot(&app);
+    let _ = app.emit_to(
+        "main",
+        "pack-updated",
+        PackUpdatedPayload {
+            pack: SharedPack(Arc::clone(&pack_arc)),
+            revision,
+            total_markers: new_markers,
+            previous_markers: prev_markers,
+            map_images_changed: images_or_dir_changed,
+            silent: false,
+        },
+    );
+    sync_hud_window_and_hotkeys(&app, false);
+    Ok(st)
 }
 
 fn set_and_emit_update_status(app: &AppHandle, next: UpdateStatusPayload) {
@@ -6600,17 +6877,40 @@ async fn download_online_pack(
     }
     let _busy_guard = PackBusyGuard(&state.pack_update_busy);
 
-    let prev_markers = state
-        .pack
-        .lock()
-        .ok()
-        .and_then(|p| p.as_ref().map(|pk| pk.total_markers));
+    let prev_pack_info = state.pack.lock().ok().and_then(|p| {
+        p.as_ref().map(|pk| {
+            (
+                pk.total_markers,
+                read_installed_pack_ref(Path::new(&pk.pack_dir)),
+            )
+        })
+    });
+    let prev_markers = prev_pack_info.as_ref().map(|(n, _)| *n);
     let cache_dir = state.cache_dir.clone();
     let app_for_emit = app.clone();
-    let outcome = download_core_pack_for_ref(&cache_dir, None, move |prog| {
+    let outcome = match download_core_pack_for_ref(&cache_dir, None, move |prog| {
         let _ = app_for_emit.emit_to("main", "pack-download-progress", prog);
     })
-    .await?;
+    .await
+    {
+        Ok(o) => o,
+        Err(err) => {
+            let (fallback_markers, fallback_ref) = if let Some((n, r)) = prev_pack_info {
+                (Some(n), r)
+            } else if let Some(recovered) = try_recover_local_fallback_pack(&app) {
+                let r = read_installed_pack_ref(Path::new(&recovered.pack_dir));
+                (Some(recovered.total_markers), r)
+            } else {
+                (None, read_installed_pack_ref(&cache_dir))
+            };
+            let mut st = PackUpdateStatusPayload::idle(fallback_ref, fallback_markers);
+            st.state = "error".to_string();
+            st.error = Some(err.clone());
+            st.checked_at_ms = Some(now_epoch_ms());
+            set_and_emit_pack_update_status(&app, st);
+            return Err(err);
+        }
+    };
 
     let pack_arc = Arc::new(outcome.pack);
     if let Ok(mut guard) = state.pack.lock() {
@@ -6675,6 +6975,7 @@ async fn select_local_pack_dir(
         refresh_pack_route(&state, cfg);
     }
 
+    clear_staged_pack_update(&state.cache_dir);
     set_and_emit_pack_update_status(
         &app,
         PackUpdateStatusPayload::idle(local_ref.clone(), Some(pack_arc.total_markers)),
@@ -8897,40 +9198,69 @@ pub fn run() {
             .unwrap_or_else(UpdateStatusPayload::idle)
     };
 
-    let cfg = load_config(&data_dir);
+    let mut cfg = load_config(&data_dir);
     let progress = load_progress(&data_dir);
-    let pack_route = resolve_pack_route_snapshot(&cfg, &cache_dir);
     let init_theme_mode = cfg.theme_mode.clone();
     let always_on_top = cfg.always_on_top;
     let init_opacity = cfg.window_opacity;
 
-    let initial_pack = cfg
-        .active_pack_dir
-        .as_deref()
-        .map(PathBuf::from)
-        .filter(|p| {
-            p.join("data.js").is_file() && p.join("assets").join("map.webp").is_file()
-        })
-        .or_else(bundled_pack_dir)
-        .or_else(|| {
-            if cache_dir.join("data.js").is_file()
-                && cache_dir.join("assets").join("map.webp").is_file()
-            {
-                Some(cache_dir.clone())
-            } else {
-                None
+    // Auto-apply any verified staged map pack update from a previous session on startup
+    // (mirroring app updates: silent background staging, automatic apply on next launch).
+    // Only treat `cache_dir/.pack_ref` as already-installed if `cache_dir` itself parses cleanly,
+    // so a valid staged pack can still repair a corrupted `cache_dir` even with the same SHA.
+    if !selftest_mode && cfg.online_cache_mode {
+        let cache_healthy = parse_pack_from_dir(&cache_dir)
+            .map(|p| p.total_markers > 0)
+            .unwrap_or(false);
+        let cur_ref = if cache_healthy {
+            read_installed_pack_ref(&cache_dir)
+        } else {
+            None
+        };
+        if find_valid_staged_pack_update(&cache_dir, cur_ref.as_deref()).is_some() {
+            match apply_staged_pack_update(&cache_dir) {
+                Ok(outcome) => {
+                    if outcome.map_images_changed {
+                        invalidate_cached_vision_index_files(&data_dir);
+                    }
+                    cfg.active_pack_dir = Some(cache_dir.to_string_lossy().to_string());
+                    let _ = save_config(&data_dir, &cfg);
+                }
+                Err(_) => {
+                    clear_staged_pack_update(&cache_dir);
+                }
             }
-        })
-        .and_then(|dir| parse_pack_from_dir(&dir).ok())
-        .filter(|p| p.total_markers > 0);
+        }
+    }
+
+    // Try every local pack candidate (`active_pack_dir` -> `pack-cache` -> bundled `pack-data`
+    // -> `pack-cache-backup`) and pick the first one that actually parses cleanly, so a corrupted
+    // or incompatible update cache degrades to any valid local pack instead of bricking startup.
+    let pack_candidates = collect_local_pack_candidates(&cfg, &cache_dir);
+    let initial_pack = resolve_first_valid_pack(&pack_candidates);
+    if let Some(ref pk) = initial_pack {
+        let loaded_dir = Path::new(&pk.pack_dir);
+        let backup_dir = pack_backup_dir(&cache_dir);
+        if loaded_dir == cache_dir
+            && (!backup_dir.join("data.js").is_file()
+                || !backup_dir.join("assets").join("map.webp").is_file())
+        {
+            let _ = snapshot_valid_pack_backup(&cache_dir, &backup_dir);
+        }
+    }
+    let pack_route = resolve_pack_route_snapshot(
+        &cfg,
+        &cache_dir,
+        initial_pack.as_ref().map(|p| Path::new(&p.pack_dir)),
+    );
 
     let initial_pack_arc = initial_pack.map(Arc::new);
     let has_initial_pack = initial_pack_arc.is_some();
     let pack_to_index = initial_pack_arc.clone();
-    let init_pack_ref = initial_pack_arc
-        .as_ref()
-        .and_then(|p| read_installed_pack_ref(Path::new(&p.pack_dir)))
-        .or_else(|| read_installed_pack_ref(&cache_dir));
+    let init_pack_ref = match initial_pack_arc.as_ref() {
+        Some(p) => read_installed_pack_ref(Path::new(&p.pack_dir)),
+        None => read_installed_pack_ref(&cache_dir),
+    };
     let init_pack_update_status = PackUpdateStatusPayload::idle(
         init_pack_ref,
         initial_pack_arc.as_ref().map(|p| p.total_markers),
@@ -9447,6 +9777,7 @@ pub fn run() {
             install_staged_update,
             get_pack_update_status,
             check_pack_update,
+            install_staged_pack_update,
             confirm_expand_frame_ready,
             clear_player_trail,
             get_main_window_alpha,

@@ -73,6 +73,9 @@ export const ITEM_GLOSSARY: Record<string, TriText> = {
   gather_painting: { 'zh-CN': '画作', 'zh-TW': '畫作', 'en-US': 'Painting' },
   gather_phonograph: { 'zh-CN': '磁声素', 'zh-TW': '磁聲素', 'en-US': 'Phonograph Record' },
   gather_notice: { 'zh-CN': '张贴物·公告', 'zh-TW': '張貼物·公告', 'en-US': 'Posted Notice' },
+  collect_special: { 'zh-CN': '特殊收藏品', 'zh-TW': '特殊收藏品', 'en-US': 'Special Collectible' },
+  catalog_book: { 'zh-CN': '典籍馆藏', 'zh-TW': '典籍館藏', 'en-US': 'Archival Codex' },
+  catalog_story: { 'zh-CN': '街谈巷议', 'zh-TW': '街談巷議', 'en-US': 'Street Tales' },
 };
 
 export const SEWER_SCENE_GLOSSARY: Record<string, TriText> = {

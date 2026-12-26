@@ -17,6 +17,7 @@ import type {
   ElevationLevel,
   MarkerRecord,
   PackData,
+  PackUpdateStatusPayload,
   UpdateStatusPayload,
 } from '../types';
 import { CustomSelect, type CustomSelectGroup } from './CustomSelect';
@@ -28,6 +29,7 @@ export interface TopToolbarCallbacks {
   onSearchChange: (q: string) => void;
   onPickSearchMarker: (marker: MarkerRecord) => void;
   onInstallUpdate: () => void;
+  onInstallPackUpdate: () => void;
   onOpenProjectGithub: () => void;
   onFindNearest: () => void;
   onToggleFollowPlayer: () => void;
@@ -58,6 +60,8 @@ export interface TopToolbarRenderOpts {
   isMaximized: boolean;
   sidebarCollapsed: boolean;
   updateStatus: UpdateStatusPayload;
+  packUpdateStatus: PackUpdateStatusPayload;
+  suppressAutoUpdatePopovers?: boolean;
 }
 
 export class TopToolbar {
@@ -67,6 +71,9 @@ export class TopToolbar {
   private dropdownOpen = false;
   private highlightedIdx = 0;
   private updatePopoverOpen = false;
+  private packUpdatePopoverOpen = false;
+  private autoShownUpdateKey = '';
+  private autoShownPackUpdateKey = '';
   private lastOpts: TopToolbarRenderOpts | null = null;
 
   private searchComboEl: HTMLElement | null = null;
@@ -75,9 +82,12 @@ export class TopToolbar {
   private searchNavEl: HTMLElement | null = null;
   private updateMenuWrapEl: HTMLElement | null = null;
   private updatePopoverEl: HTMLElement | null = null;
+  private packUpdateMenuWrapEl: HTMLElement | null = null;
+  private packUpdatePopoverEl: HTMLElement | null = null;
   private layerSelect!: CustomSelect;
   private districtSelect!: CustomSelect;
   private updateCloseTimer: number | null = null;
+  private packUpdateCloseTimer: number | null = null;
   private searchCloseTimer: number | null = null;
   private lastBtnFindNearestKey = '';
   private lastBtnFollowKey = '';
@@ -87,6 +97,7 @@ export class TopToolbar {
   private lastBtnPillKey = '';
   private lastBtnMaxKey = '';
   private lastBtnUpdateKey = '';
+  private lastBtnPackUpdateKey = '';
   private lastDropdownRenderKey = '';
   private renderedDropdownItems: MarkerRecord[] = [];
   private memoPackRef: PackData | null | undefined = undefined;
@@ -106,14 +117,27 @@ export class TopToolbar {
       if (this.dropdownOpen && !target?.closest('.search-combo')) {
         this.closeSearchDropdown();
       }
-      if (this.updatePopoverOpen && !target?.closest('.update-menu-wrap')) {
-        this.closeUpdatePopover();
+      const clickedToolbarControl = Boolean(
+        target?.closest(
+          '#btnSettings, #btnFeatureGuide, #btnPill, .sp-select, .search-combo, .win-controls',
+        ),
+      );
+      if (this.updatePopoverOpen && !target?.closest('#updateMenuWrap')) {
+        const switchingToPack = Boolean(target?.closest('#packUpdateMenuWrap'));
+        this.closeUpdatePopover(switchingToPack, !switchingToPack && !clickedToolbarControl);
+      }
+      if (this.packUpdatePopoverOpen && !target?.closest('#packUpdateMenuWrap')) {
+        const switchingToApp = Boolean(target?.closest('#updateMenuWrap'));
+        this.closePackUpdatePopover(switchingToApp, !switchingToApp && !clickedToolbarControl);
       }
     });
 
     window.addEventListener('resize', () => {
       if (this.updatePopoverOpen && this.updatePopoverEl) {
         this.clampFloatingPopover(this.updatePopoverEl, 380);
+      }
+      if (this.packUpdatePopoverOpen && this.packUpdatePopoverEl) {
+        this.clampFloatingPopover(this.packUpdatePopoverEl, 380);
       }
       if (this.dropdownOpen && this.searchDropdownEl) {
         this.clampFloatingPopover(this.searchDropdownEl, 390);
@@ -131,8 +155,12 @@ export class TopToolbar {
       this.districtSelect.close();
       dismissed = true;
     }
-    if (this.updatePopoverOpen) {
-      this.closeUpdatePopover();
+    if (this.updatePopoverOpen || this.updateCloseTimer !== null) {
+      this.closeUpdatePopover(true, false);
+      dismissed = true;
+    }
+    if (this.packUpdatePopoverOpen || this.packUpdateCloseTimer !== null) {
+      this.closePackUpdatePopover(true, false);
       dismissed = true;
     }
     if (this.dropdownOpen) {
@@ -174,6 +202,12 @@ export class TopToolbar {
         </div>
       </div>
       <div class="toolbar-actions" id="tbDragRight">
+        <div class="update-menu-wrap" id="packUpdateMenuWrap" hidden>
+          <button type="button" class="tb-btn icon-only update-ready-btn pack-update-ready-btn" id="btnPackUpdateReady" title="${escapeHtml(t('toolbar.packUpdateReadyTitle', { rev: '' }))}">
+            ${iconHtml('map', 16)}
+          </button>
+          <div class="update-popover" id="packUpdatePopover" hidden></div>
+        </div>
         <div class="update-menu-wrap" id="updateMenuWrap" hidden>
           <button type="button" class="tb-btn icon-only update-ready-btn" id="btnUpdateReady" title="${escapeHtml(t('toolbar.updateReadyTitle', { ver: '' }))}">
             ${iconHtml('arrowDownToLine', 16)}
@@ -206,6 +240,8 @@ export class TopToolbar {
     this.searchNavEl = this.el.querySelector('#searchNavGroup');
     this.updateMenuWrapEl = this.el.querySelector('#updateMenuWrap');
     this.updatePopoverEl = this.el.querySelector('#updatePopover');
+    this.packUpdateMenuWrapEl = this.el.querySelector('#packUpdateMenuWrap');
+    this.packUpdatePopoverEl = this.el.querySelector('#packUpdatePopover');
 
     // Frameless window drag & animated double-click maximize on toolbar whitespace / brand
     this.el.addEventListener('mousedown', (e) => {
@@ -240,6 +276,7 @@ export class TopToolbar {
       onBeforeOpen: () => {
         this.closeSelectMenus(this.layerSelect);
         if (this.updatePopoverOpen) this.closeUpdatePopover();
+        if (this.packUpdatePopoverOpen) this.closePackUpdatePopover();
         if (this.dropdownOpen) this.closeSearchDropdown();
       },
       onSelect: (val) => {
@@ -265,6 +302,7 @@ export class TopToolbar {
       onBeforeOpen: () => {
         this.closeSelectMenus(this.districtSelect);
         if (this.updatePopoverOpen) this.closeUpdatePopover();
+        if (this.packUpdatePopoverOpen) this.closePackUpdatePopover();
         if (this.dropdownOpen) this.closeSearchDropdown();
       },
       onSelect: (name) => {
@@ -372,6 +410,13 @@ export class TopToolbar {
         this.openUpdatePopover();
       }
     });
+    this.el.querySelector('#btnPackUpdateReady')?.addEventListener('click', () => {
+      if (this.packUpdatePopoverOpen) {
+        this.closePackUpdatePopover();
+      } else {
+        this.openPackUpdatePopover();
+      }
+    });
     this.el.querySelector('#btnFindNearest')?.addEventListener('click', () => {
       this.callbacks.onFindNearest();
     });
@@ -409,13 +454,54 @@ export class TopToolbar {
     });
   }
 
+  private getUpdateVersionKey(st: UpdateStatusPayload): string {
+    return st.state === 'ready' ? (st.latestVersion ?? 'ready') : '';
+  }
+
+  private getPackUpdateRefKey(st: PackUpdateStatusPayload): string {
+    return st.state === 'ready' ? `${st.latestRef ?? 'ready'}:${st.totalMarkers ?? 0}` : '';
+  }
+
+  private canAutoShowUpdatePopovers(opts: TopToolbarRenderOpts | null): boolean {
+    return Boolean(
+      opts &&
+        !opts.suppressAutoUpdatePopovers &&
+        window.innerWidth > 100 &&
+        window.innerHeight > 100,
+    );
+  }
+
+  private maybeAutoShowQueuedUpdatePopover(): void {
+    const opts = this.lastOpts;
+    if (!this.canAutoShowUpdatePopovers(opts) || !opts) return;
+    if (this.updatePopoverOpen || this.packUpdatePopoverOpen) return;
+
+    const updKey = this.getUpdateVersionKey(opts.updateStatus);
+    if (updKey && this.autoShownUpdateKey !== updKey) {
+      this.autoShownUpdateKey = updKey;
+      this.openUpdatePopover();
+      return;
+    }
+
+    const packKey = this.getPackUpdateRefKey(opts.packUpdateStatus);
+    if (packKey && this.autoShownPackUpdateKey !== packKey) {
+      this.autoShownPackUpdateKey = packKey;
+      this.openPackUpdatePopover();
+    }
+  }
+
   private openUpdatePopover(): void {
     if (!this.updatePopoverEl || !this.lastOpts) return;
     this.closeSelectMenus();
+    if (this.packUpdatePopoverOpen) this.closePackUpdatePopover(true, false);
     if (this.dropdownOpen) this.closeSearchDropdown();
     if (this.updateCloseTimer !== null) {
       window.clearTimeout(this.updateCloseTimer);
       this.updateCloseTimer = null;
+    }
+    const verKey = this.getUpdateVersionKey(this.lastOpts.updateStatus);
+    if (verKey) {
+      this.autoShownUpdateKey = verKey;
     }
     this.updatePopoverOpen = true;
     this.renderUpdatePopover(this.lastOpts.updateStatus);
@@ -426,7 +512,84 @@ export class TopToolbar {
     this.clampFloatingPopover(this.updatePopoverEl, 380);
   }
 
-  private closeUpdatePopover(immediate = false): void {
+  private openPackUpdatePopover(): void {
+    if (!this.packUpdatePopoverEl || !this.lastOpts) return;
+    this.closeSelectMenus();
+    if (this.updatePopoverOpen) this.closeUpdatePopover(true, false);
+    if (this.dropdownOpen) this.closeSearchDropdown();
+    if (this.packUpdateCloseTimer !== null) {
+      window.clearTimeout(this.packUpdateCloseTimer);
+      this.packUpdateCloseTimer = null;
+    }
+    const refKey = this.getPackUpdateRefKey(this.lastOpts.packUpdateStatus);
+    if (refKey) {
+      this.autoShownPackUpdateKey = refKey;
+    }
+    this.packUpdatePopoverOpen = true;
+    this.renderPackUpdatePopover(this.lastOpts.packUpdateStatus);
+    this.packUpdatePopoverEl.classList.remove('is-closing', 'is-open');
+    this.packUpdatePopoverEl.hidden = false;
+    void this.packUpdatePopoverEl.offsetWidth;
+    this.packUpdatePopoverEl.classList.add('is-open');
+    this.clampFloatingPopover(this.packUpdatePopoverEl, 380);
+  }
+
+  private closePackUpdatePopover(immediate = false, chainQueued = false): void {
+    this.packUpdatePopoverOpen = false;
+    const pop = this.packUpdatePopoverEl;
+    if (!pop || pop.hidden) return;
+    if (this.packUpdateCloseTimer !== null) {
+      window.clearTimeout(this.packUpdateCloseTimer);
+      this.packUpdateCloseTimer = null;
+    }
+    if (immediate) {
+      pop.classList.remove('is-open', 'is-closing');
+      pop.hidden = true;
+      if (chainQueued) this.maybeAutoShowQueuedUpdatePopover();
+      return;
+    }
+    pop.classList.remove('is-open');
+    pop.classList.add('is-closing');
+    this.packUpdateCloseTimer = window.setTimeout(() => {
+      pop.classList.remove('is-closing');
+      pop.hidden = true;
+      this.packUpdateCloseTimer = null;
+      if (chainQueued) this.maybeAutoShowQueuedUpdatePopover();
+    }, 150);
+  }
+
+  private renderPackUpdatePopover(st: PackUpdateStatusPayload): void {
+    if (!this.packUpdatePopoverEl) return;
+    const shortRev = st.latestRef ? st.latestRef.slice(0, 7) : '';
+    const count = st.totalMarkers ?? this.lastOpts?.pack?.totalMarkers ?? 0;
+    const prev = st.previousMarkers ?? this.lastOpts?.pack?.totalMarkers ?? 0;
+    const noteLine =
+      prev > 0 && prev !== count
+        ? t('toolbar.packUpdatePopNoteDelta', { count, prev })
+        : t('toolbar.packUpdatePopNote', { count });
+
+    this.packUpdatePopoverEl.innerHTML = `
+      <div class="upd-pop-head">
+        <span class="upd-pop-title">${escapeHtml(t('toolbar.packUpdatePopTitle'))}</span>
+        ${shortRev ? `<span class="upd-pop-meta">${escapeHtml(shortRev)}</span>` : ''}
+      </div>
+      <div class="upd-pop-notes">
+        <div class="upd-note-line">${escapeHtml(noteLine)}</div>
+      </div>
+      <div class="upd-pop-foot">
+        <span class="upd-pop-hint">${escapeHtml(t('toolbar.packUpdatePopHint'))}</span>
+        <button type="button" class="tb-btn primary" id="btnPopoverInstallPackUpdate">${escapeHtml(t('toolbar.packUpdateInstallNow'))}</button>
+      </div>
+    `;
+    this.packUpdatePopoverEl
+      .querySelector('#btnPopoverInstallPackUpdate')
+      ?.addEventListener('click', () => {
+        this.closePackUpdatePopover(true);
+        this.callbacks.onInstallPackUpdate();
+      });
+  }
+
+  private closeUpdatePopover(immediate = false, chainQueued = false): void {
     this.updatePopoverOpen = false;
     const pop = this.updatePopoverEl;
     if (!pop || pop.hidden) return;
@@ -437,6 +600,7 @@ export class TopToolbar {
     if (immediate) {
       pop.classList.remove('is-open', 'is-closing');
       pop.hidden = true;
+      if (chainQueued) this.maybeAutoShowQueuedUpdatePopover();
       return;
     }
     pop.classList.remove('is-open');
@@ -445,12 +609,13 @@ export class TopToolbar {
       pop.classList.remove('is-closing');
       pop.hidden = true;
       this.updateCloseTimer = null;
+      if (chainQueued) this.maybeAutoShowQueuedUpdatePopover();
     }, 150);
   }
 
   private renderUpdatePopover(st: UpdateStatusPayload): void {
     if (!this.updatePopoverEl) return;
-    const ver = st.latestVersion ? `v${st.latestVersion.replace(/^v/i, '')}` : 'v1.3.2';
+    const ver = st.latestVersion ? `v${st.latestVersion.replace(/^v/i, '')}` : 'v1.3.3';
     const notesText = (st.notes ?? '').trim();
     const notesLines = notesText
       ? notesText
@@ -619,6 +784,9 @@ export class TopToolbar {
       if (this.updatePopoverOpen) {
         this.renderUpdatePopover(opts.updateStatus);
       }
+      if (this.packUpdatePopoverOpen) {
+        this.renderPackUpdatePopover(opts.packUpdateStatus);
+      }
       this.lastBtnFindNearestKey = '';
       this.lastBtnFollowKey = '';
       this.lastBtnSyncKey = '';
@@ -627,6 +795,7 @@ export class TopToolbar {
       this.lastBtnPillKey = '';
       this.lastBtnMaxKey = '';
       this.lastBtnUpdateKey = '';
+      this.lastBtnPackUpdateKey = '';
       this.lastDropdownRenderKey = '';
     }
 
@@ -731,9 +900,12 @@ export class TopToolbar {
     this.renderSearchDropdown();
 
     // 4. Action buttons (diffed by state key so unchanged SVGs & DOM nodes are never rebuilt)
+    const canAutoShowPopovers = this.canAutoShowUpdatePopovers(opts);
+
     const updStatus = opts.updateStatus;
     const updReady = updStatus.state === 'ready';
-    const updKey = `${loc}:${updReady ? 1 : 0}:${updStatus.latestVersion ?? ''}`;
+    const updVersionKey = this.getUpdateVersionKey(updStatus);
+    const updKey = `${loc}:${updReady ? 1 : 0}:${updVersionKey}`;
     if (updKey !== this.lastBtnUpdateKey) {
       this.lastBtnUpdateKey = updKey;
       if (this.updateMenuWrapEl) {
@@ -744,9 +916,58 @@ export class TopToolbar {
         const ver = updStatus.latestVersion ? `v${updStatus.latestVersion.replace(/^v/i, '')}` : '';
         btnUpd.title = t('toolbar.updateReadyTitle', { ver });
       }
-      if (!updReady && this.updatePopoverOpen) {
-        this.closeUpdatePopover(true);
+      if (!updReady) {
+        this.autoShownUpdateKey = '';
+        if (this.updatePopoverOpen) {
+          this.closeUpdatePopover(true, false);
+        }
+      } else if (this.updatePopoverOpen) {
+        this.renderUpdatePopover(updStatus);
       }
+    }
+    if (
+      updReady &&
+      canAutoShowPopovers &&
+      this.autoShownUpdateKey !== updVersionKey &&
+      !this.updatePopoverOpen &&
+      !this.packUpdatePopoverOpen
+    ) {
+      this.autoShownUpdateKey = updVersionKey;
+      this.openUpdatePopover();
+    }
+
+    const packUpdStatus = opts.packUpdateStatus;
+    const packUpdReady = packUpdStatus.state === 'ready';
+    const packUpdRefKey = this.getPackUpdateRefKey(packUpdStatus);
+    const packUpdKey = `${loc}:${packUpdReady ? 1 : 0}:${packUpdRefKey}`;
+    if (packUpdKey !== this.lastBtnPackUpdateKey) {
+      this.lastBtnPackUpdateKey = packUpdKey;
+      if (this.packUpdateMenuWrapEl) {
+        this.packUpdateMenuWrapEl.hidden = !packUpdReady;
+      }
+      const btnPackUpd = this.el.querySelector('#btnPackUpdateReady') as HTMLButtonElement | null;
+      if (btnPackUpd && packUpdReady) {
+        const shortRev = packUpdStatus.latestRef ? ` (${packUpdStatus.latestRef.slice(0, 7)})` : '';
+        btnPackUpd.title = t('toolbar.packUpdateReadyTitle', { rev: shortRev });
+      }
+      if (!packUpdReady) {
+        this.autoShownPackUpdateKey = '';
+        if (this.packUpdatePopoverOpen) {
+          this.closePackUpdatePopover(true, false);
+        }
+      } else if (this.packUpdatePopoverOpen) {
+        this.renderPackUpdatePopover(packUpdStatus);
+      }
+    }
+    if (
+      packUpdReady &&
+      canAutoShowPopovers &&
+      this.autoShownPackUpdateKey !== packUpdRefKey &&
+      !this.packUpdatePopoverOpen &&
+      !this.updatePopoverOpen
+    ) {
+      this.autoShownPackUpdateKey = packUpdRefKey;
+      this.openPackUpdatePopover();
     }
 
     const btnFind = this.el.querySelector('#btnFindNearest') as HTMLButtonElement | null;

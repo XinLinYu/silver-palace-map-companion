@@ -89,6 +89,9 @@ export const ITEM_VISUALS: Record<string, MarkerVisualSpec> = Object.fromEntries
   spec('gather_painting', 'collect', '#cc9ae0', 'rgba(204, 154, 224, 0.46)', 32, true),
   spec('gather_phonograph', 'collect', '#b885d1', 'rgba(184, 133, 209, 0.46)', 32, true),
   spec('gather_notice', 'collect', '#d1a8e0', 'rgba(209, 168, 224, 0.46)', 32, true),
+  spec('collect_special', 'collect', '#e0a6e8', 'rgba(224, 166, 232, 0.50)', 34, true),
+  spec('catalog_book', 'collect', '#c798e3', 'rgba(199, 152, 227, 0.46)', 32, true),
+  spec('catalog_story', 'collect', '#ba96de', 'rgba(186, 150, 222, 0.46)', 32, true),
 
   // Citizen Errands & Anecdotes (Warm Parchment Gold / Cool Moonlight Silver)
   spec('errand_talk', 'errand', '#c9a86c', 'rgba(201, 168, 108, 0.42)', 30, true),

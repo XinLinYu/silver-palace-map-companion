@@ -1,11 +1,11 @@
 {
-  "version": "1.3.2",
-  "pubDate": "2026-12-25",
-  "notes": "1. 修复中心环塔下水道相似走廊的楼层误判，减少浏览器和资源管理器被误识别为游戏的情况。\n2. 修复窄窗口、HUD 和悬浮小地图的遮挡与截断，调整北向标记、追踪箭头和密码提示。\n3. 撤销收集时恢复「稍后再拿」及原因；修复快速切换语言时显示回退的问题。\n4. 优化密集点位重绘、搜索和长轨迹同步，减少跑图时重复传输的数据。",
+  "version": "1.3.3",
+  "pubDate": "2026-12-26",
+  "notes": "1. 修复上游新版社区地图（压缩表格式）无法解析的问题，并完整适配特殊收藏品、典籍馆藏和街谈巷议 3 类新收藏品。\n2. 新增地图更新事务暂存、自动备份与损坏自动降级保护，更新失败时自动回退到本地可用缓存，不再影响软件正常使用。\n3. 地图数据检测更新改为后台静默下载，不再强行弹窗打扰；支持点击「立即更新地图」原地热更新，保留进度与当前视野。\n4. 地图更新与软件更新下载就绪后，顶栏直接亮起安装图标并自动弹出气泡提示，关闭弹窗/引导后自动恢复提示且不重复打扰。",
   "assetName": "SilverPalaceMapCompanion.exe",
-  "sha256": "34c87f8d571203fd8a214c00d7e474f81ac95f458db5e2637eee419150cfed27",
-  "size": 18735104,
-  "githubUrl": "https://github.com/XinLinYu/silver-palace-map-companion/releases/download/v1.3.2/SilverPalaceMapCompanion.exe",
+  "sha256": "d5a937783af09f3101f19fcb9d5e15258a5c3af38af72cd0047ba3021b73399b",
+  "size": 18890752,
+  "githubUrl": "https://github.com/XinLinYu/silver-palace-map-companion/releases/download/v1.3.3/SilverPalaceMapCompanion.exe",
   "mirrorUrls": [],
   "proxyPrefixes": [
     "https://gh-proxy.com/",

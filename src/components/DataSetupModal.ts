@@ -30,6 +30,7 @@ export interface DataSetupModalCallbacks {
   onOpenFeatureGuide: () => void;
   onDownloadOnlinePack: () => Promise<void>;
   onCheckPackUpdate: () => Promise<void>;
+  onInstallPackUpdate: () => Promise<void>;
   onSelectLocalPackDir: (dirPath: string) => Promise<void>;
   onCheckAppUpdate: () => Promise<void>;
   onInstallAppUpdate: () => Promise<void>;
@@ -393,7 +394,7 @@ export class DataSetupModal {
     if (!metaEl || !pctEl || !fillEl) return false;
     const ver = status.latestVersion ? `v${status.latestVersion.replace(/^v/i, '')}` : '';
     metaEl.textContent = t('settings.appVersionDownloading', {
-      ver: ver || 'v1.3.2',
+      ver: ver || 'v1.3.3',
       pct: status.progressPct,
     });
     pctEl.textContent = `${status.progressPct}%`;
@@ -999,10 +1000,17 @@ export class DataSetupModal {
       packSub = downloadProgress?.stage ?? packUpdateStatus.stage ?? t('settings.syncingBtn');
     else if (packUpdateStatus.state === 'upToDate' && hasValidPack)
       packSub = t('settings.packUpToDate', { count: pack!.totalMarkers });
+    else if (packUpdateStatus.state === 'ready' && hasValidPack)
+      packSub = t('settings.packReady', {
+        count: packUpdateStatus.totalMarkers ?? pack!.totalMarkers,
+        rev: packUpdateStatus.latestRef ? ` (${packUpdateStatus.latestRef.slice(0, 7)})` : '',
+      });
     else if (packUpdateStatus.state === 'updated' && hasValidPack)
       packSub = t('settings.packUpdated', { count: pack!.totalMarkers });
     else if (packUpdateStatus.state === 'error')
-      packSub = t('settings.packError', { err: packUpdateStatus.error ?? '' });
+      packSub = hasValidPack
+        ? t('settings.packErrorFallback', { count: pack!.totalMarkers })
+        : t('settings.packError', { err: packUpdateStatus.error ?? '' });
 
     const curVer = `v${updateStatus.currentVersion.replace(/^v/i, '')}`;
     const latestVer = updateStatus.latestVersion
@@ -1033,8 +1041,19 @@ export class DataSetupModal {
 
     const effectivePackError =
       errorMessage ?? (packUpdateStatus.state === 'error' ? packUpdateStatus.error : null);
+    const isPackUpdateFallbackAlert =
+      hasValidPack &&
+      packUpdateStatus.state === 'error' &&
+      Boolean(packUpdateStatus.error) &&
+      (!errorMessage || errorMessage === packUpdateStatus.error);
     const errHtml = effectivePackError
-      ? `<div class="modal-alert danger">${escapeHtml(effectivePackError)}</div>`
+      ? `<div class="modal-alert ${isPackUpdateFallbackAlert ? 'warn' : 'danger'}"${
+          isPackUpdateFallbackAlert ? ' style="margin-top:9px;margin-bottom:0"' : ''
+        }>${escapeHtml(
+          isPackUpdateFallbackAlert
+            ? t('settings.packErrorFallbackDetail', { err: effectivePackError })
+            : effectivePackError,
+        )}</div>`
       : '';
 
     const dateLocale = getResolvedLocale();
@@ -1072,7 +1091,15 @@ export class DataSetupModal {
             </div>
             <div class="ios-btn-pair">
               <button type="button" class="tb-btn primary" id="btnDownloadOnline" ${packBusy ? 'disabled' : ''}>
-                ${escapeHtml(packBusy ? t('settings.syncingBtn') : hasValidPack ? t('settings.checkUpdateBtn') : t('settings.downloadDataBtn'))}
+                ${escapeHtml(
+                  packBusy
+                    ? t('settings.syncingBtn')
+                    : packUpdateStatus.state === 'ready' && hasValidPack
+                      ? t('toolbar.packUpdateInstallNow')
+                      : hasValidPack
+                        ? t('settings.checkUpdateBtn')
+                        : t('settings.downloadDataBtn'),
+                )}
               </button>
               <button type="button" class="tb-btn" id="btnPickLocalDir" ${packBusy ? 'disabled' : ''}>${escapeHtml(t('settings.localDirBtn'))}</button>
             </div>
@@ -1368,8 +1395,13 @@ export class DataSetupModal {
 
     // Tab: data
     this.el.querySelector('#btnDownloadOnline')?.addEventListener('click', () => {
-      if (pack && pack.totalMarkers > 0) void this.callbacks.onCheckPackUpdate();
-      else void this.callbacks.onDownloadOnlinePack();
+      if (pack && pack.totalMarkers > 0 && opts.packUpdateStatus.state === 'ready') {
+        void this.callbacks.onInstallPackUpdate();
+      } else if (pack && pack.totalMarkers > 0) {
+        void this.callbacks.onCheckPackUpdate();
+      } else {
+        void this.callbacks.onDownloadOnlinePack();
+      }
     });
 
     this.el.querySelector('#btnPickLocalDir')?.addEventListener('click', async () => {

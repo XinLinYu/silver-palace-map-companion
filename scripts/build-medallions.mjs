@@ -45,11 +45,14 @@ const ITEMS = [
   { id: 'explore_cat', label: '猫咪出逃', ring: '#82cca6', zoom: 1.0, dy: 0 },
   { id: 'explore_cell', label: '捕捉失控电胞', ring: '#78c6d4', zoom: 1.0, dy: 0 },
 
-  // Literature & Art Collectibles (4)
+  // Literature & Art Collectibles (7)
   { id: 'gather_paper', label: '纸页收藏品', ring: '#c292d9', zoom: 1.0, dy: 0 },
   { id: 'gather_painting', label: '画作', ring: '#cc9ae0', zoom: 1.0, dy: 0 },
   { id: 'gather_phonograph', label: '磁声素', ring: '#b885d1', zoom: 1.0, dy: 0 },
   { id: 'gather_notice', label: '张贴物·公告', ring: '#d1a8e0', zoom: 1.0, dy: 0 },
+  { id: 'collect_special', label: '特殊收藏品', ring: '#e0a6e8', zoom: 1.0, dy: 0 },
+  { id: 'catalog_book', label: '典籍馆藏', ring: '#c798e3', zoom: 1.0, dy: 0 },
+  { id: 'catalog_story', label: '街谈巷议', ring: '#ba96de', zoom: 1.0, dy: 0 },
 
   // Citizen Errands (3)
   { id: 'errand_talk', label: '差事·对话', ring: '#c9a86c', zoom: 1.0, dy: 0 },
@@ -272,7 +275,7 @@ async function run() {
 
   sctx.fillStyle = '#e3c891';
   sctx.font = '700 22px "Segoe UI", "Microsoft YaHei", sans-serif';
-  sctx.fillText('Silver Palace · 39 款维多利亚圆徽收集物图标全览（左: 76px 细节 / 右: 34px 实机尺寸）', padX, 34);
+  sctx.fillText('Silver Palace · ' + ITEMS.length + ' 款维多利亚圆徽收集物图标全览（左: 76px 细节 / 右: 34px 实机尺寸）', padX, 34);
 
   bakedImgs.forEach(({ item, canvas }, idx) => {
     const col = idx % cols;
@@ -346,7 +349,7 @@ const server = http.createServer((req, res) => {
       res.writeHead(200);
       res.end('ok');
       console.log(
-        `Baked ${count}/39 medallion WebP icons (${(totalBytes / 1024).toFixed(1)} KB total) into ${outDir}`,
+        `Baked ${count}/${ITEMS.length} medallion WebP icons (${(totalBytes / 1024).toFixed(1)} KB total) into ${outDir}`,
       );
       console.log(`Contact sheet saved to ${contactSheetOut}`);
       cleanupAndExit(0);

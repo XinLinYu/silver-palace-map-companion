@@ -39,13 +39,71 @@ function extractJsJson(text, pat) {
   throw new Error(`Unbalanced JSON for ${pat}`);
 }
 
+function decodeColumnarMarkers(tables) {
+  if (!Array.isArray(tables) || tables.length === 0) return [];
+  if (!Array.isArray(tables[0])) return tables;
+  const points = [];
+  for (const [fields, columns, records] of tables) {
+    for (const row of records) {
+      const point = {};
+      for (let i = 0; i < fields.length; i++) point[fields[i]] = row[columns[i]];
+      points[row[0]] = point;
+    }
+  }
+  return points.filter(Boolean);
+}
+
+function scanBalancedEnd(text, start, open, close) {
+  let d = 1;
+  let quote = null;
+  let esc = false;
+  for (let p = start + 1; p < text.length; p++) {
+    const c = text[p];
+    if (quote) {
+      if (esc) esc = false;
+      else if (c === '\\') esc = true;
+      else if (c === quote) quote = null;
+      continue;
+    }
+    if (c === '"' || c === "'" || c === '`') quote = c;
+    else if (c === open) d++;
+    else if (c === close && --d === 0) return p;
+  }
+  throw new Error(`Unbalanced ${open}...${close}`);
+}
+
+function extractMarkersData(text) {
+  const pat = 'const markersData';
+  const i = text.indexOf(pat);
+  assert.ok(i >= 0, `Pattern not found: ${pat}`);
+  const eq = text.indexOf('=', i + pat.length);
+  let s = eq + 1;
+  while (/\s/.test(text[s])) s++;
+  if (text[s] === '[') {
+    const end = scanBalancedEnd(text, s, '[', ']');
+    return JSON.parse(text.slice(s, end + 1));
+  }
+  if (text[s] === '(') {
+    const outerEnd = scanBalancedEnd(text, s, '(', ')');
+    let next = outerEnd + 1;
+    while (/\s/.test(text[next])) next++;
+    if (text[next] === '(') {
+      const callEnd = scanBalancedEnd(text, next, '(', ')');
+      const arg = text.slice(next + 1, callEnd).trim();
+      return decodeColumnarMarkers(JSON.parse(arg));
+    }
+    return JSON.parse(text.slice(s + 1, outerEnd).trim());
+  }
+  throw new Error(`Unsupported markersData assignment start: ${text[s]}`);
+}
+
 const categories = extractJsJson(src, 'const categories');
-const markers = extractJsJson(src, 'const markersData');
+const markers = extractMarkersData(src);
 const regions = extractJsJson(src, 'const DEFAULT_REGIONS');
 const indSrc = fs.readFileSync(indoorPath, 'utf8');
 const indoor = JSON.parse(indSrc.slice(indSrc.indexOf('{'), indSrc.lastIndexOf('}') + 1));
 
-// 1. Verify all 39 itemIds are mapped in markerVisuals.ts AND their bundled medallion WebP icons exist & are valid
+// 1. Verify all itemIds (including dynamically registered catalog_book/catalog_story) are mapped in markerVisuals.ts AND their bundled medallion WebP icons exist & are valid
 const visualsSrc = fs.readFileSync(path.join(projectRoot, 'src/markerVisuals.ts'), 'utf8');
 const allItemIds = new Set();
 for (const c of categories) for (const it of c.items) allItemIds.add(it.id);
@@ -73,18 +131,18 @@ for (const c of categories) {
     new RegExp(`\\b${c.id}\\s*:`).test(visualsSrc),
     `Missing Lucide category icon mapping for ${c.id} in markerVisuals.ts`,
   );
-  for (const it of c.items) {
-    const medallionFile = path.join(medallionsDir, `${it.id}.webp`);
-    assert.ok(fs.existsSync(medallionFile), `Missing bundled medallion icon ${it.id}.webp`);
-    const buf = fs.readFileSync(medallionFile);
-    assert.ok(
-      buf.length >= 1024 &&
-        buf.subarray(0, 4).toString('ascii') === 'RIFF' &&
-        buf.subarray(8, 12).toString('ascii') === 'WEBP',
-      `Medallion icon ${it.id}.webp must be a valid non-empty WebP image`,
-    );
-    checkedNativeIcons += 1;
-  }
+}
+for (const itemId of allItemIds) {
+  const medallionFile = path.join(medallionsDir, `${itemId}.webp`);
+  assert.ok(fs.existsSync(medallionFile), `Missing bundled medallion icon ${itemId}.webp`);
+  const buf = fs.readFileSync(medallionFile);
+  assert.ok(
+    buf.length >= 1024 &&
+      buf.subarray(0, 4).toString('ascii') === 'RIFF' &&
+      buf.subarray(8, 12).toString('ascii') === 'WEBP',
+    `Medallion icon ${itemId}.webp must be a valid non-empty WebP image`,
+  );
+  checkedNativeIcons += 1;
 }
 
 // 2. Verify default refreshable hidden items match storage.rs & markerVisuals.ts
@@ -235,6 +293,40 @@ assert.ok(
   `Indoor sewer markers must be floor-relative (ground=${sewerGround}, low=${sewerLow})`,
 );
 
+// 8. Verify 100% i18n key & placeholder parity across zh-CN, zh-TW, and en-US, plus ITEM_GLOSSARY coverage
+function extractLocaleKeysAndPlaceholders(fileRel) {
+  const src = fs.readFileSync(path.join(projectRoot, fileRel), 'utf8');
+  const map = new Map();
+  const re = /'([^']+)'\s*:\s*\n?\s*'((?:\\'|[^'])*)'/g;
+  let m;
+  while ((m = re.exec(src)) !== null) {
+    const key = m[1];
+    const val = m[2];
+    const placeholders = Array.from(val.matchAll(/\{([a-zA-Z0-9_]+)\}/g))
+      .map((p) => p[1])
+      .sort();
+    map.set(key, placeholders);
+  }
+  return map;
+}
+const zhCnMap = extractLocaleKeysAndPlaceholders('src/i18n/locales/zh-CN.ts');
+const zhTwMap = extractLocaleKeysAndPlaceholders('src/i18n/locales/zh-TW.ts');
+const enUsMap = extractLocaleKeysAndPlaceholders('src/i18n/locales/en-US.ts');
+assert.ok(zhCnMap.size >= 250, `Expected >= 250 zh-CN i18n keys, got ${zhCnMap.size}`);
+for (const [key, cnPh] of zhCnMap.entries()) {
+  assert.ok(zhTwMap.has(key), `Missing zh-TW i18n key: ${key}`);
+  assert.ok(enUsMap.has(key), `Missing en-US i18n key: ${key}`);
+  assert.deepEqual(zhTwMap.get(key), cnPh, `Placeholder mismatch in zh-TW for key ${key}`);
+  assert.deepEqual(enUsMap.get(key), cnPh, `Placeholder mismatch in en-US for key ${key}`);
+}
+const glossarySrc = fs.readFileSync(path.join(projectRoot, 'src/i18n/gameGlossary.ts'), 'utf8');
+for (const itemId of allItemIds) {
+  assert.ok(
+    new RegExp(`\\b${itemId}\\s*:`).test(glossarySrc),
+    `Missing ITEM_GLOSSARY tri-locale entry for ${itemId} in src/i18n/gameGlossary.ts`,
+  );
+}
+
 console.log(
-  `Layer 1 Frontend Integrity PASSED: ${markers.length} markers (${surfaceMarkers.length} surface / ${indoorMarkers.length} indoor across ${floorLookup.size} floors), ${checkedNativeIcons}/39 native icons bundled & verified, elevationMeta 100% covered (${JSON.stringify(levelCounts)}, sewerGround=${sewerGround}/${indoorMarkers.length}), ${regions.length} regions, frameless controls + Canvas sprite engine + scrollTop guard + 0 emoji verified.`,
+  `Layer 1 Frontend Integrity PASSED: ${markers.length} markers (${surfaceMarkers.length} surface / ${indoorMarkers.length} indoor across ${floorLookup.size} floors), ${checkedNativeIcons}/${allItemIds.size} native icons bundled & verified, ${zhCnMap.size} i18n keys 100% parity across 3 locales, elevationMeta 100% covered (${JSON.stringify(levelCounts)}, sewerGround=${sewerGround}/${indoorMarkers.length}), ${regions.length} regions, frameless controls + Canvas sprite engine + scrollTop guard + 0 emoji verified.`,
 );

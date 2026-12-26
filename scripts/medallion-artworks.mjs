@@ -791,4 +791,73 @@ export const BESPOKE_SVG_ARTWORKS = {
       <circle cx="123" cy="149" r="4.5" fill="#ffffff" opacity="0.92"/>
     </g>
   `),
+
+  // 30. 特殊收藏品 (Victorian Royal Amethyst-Ribbon Ceremonial Medal + Faceted Star Crest)
+  collect_special: wrapSvg('#7d3e99', '0.64', `
+    <g filter="url(#objShadow)">
+      <!-- Royal crimson-amethyst ceremonial collar ribbons -->
+      <path d="M64 40 L108 40 L132 104 L96 108 Z" fill="url(#amethystOrb)" stroke="#0b0f18" stroke-width="5" stroke-linejoin="round"/>
+      <path d="M192 40 L148 40 L124 104 L160 108 Z" fill="url(#amethystOrb)" stroke="#0b0f18" stroke-width="5" stroke-linejoin="round"/>
+      <path d="M78 44 L98 44 L116 98" fill="none" stroke="#f7d8ff" stroke-width="3.5" opacity="0.55"/>
+      <path d="M178 44 L158 44 L140 98" fill="none" stroke="#f7d8ff" stroke-width="3.5" opacity="0.55"/>
+      <!-- Ornate brass suspension bar & ring -->
+      <rect x="98" y="94" width="60" height="16" rx="6" fill="url(#goldV)" stroke="#0b0f18" stroke-width="4.5"/>
+      <!-- Heavy carved Victorian gold medallion body -->
+      <circle cx="128" cy="154" r="56" fill="url(#goldV)" stroke="#0b0f18" stroke-width="5.5"/>
+      <circle cx="128" cy="154" r="44" fill="#231236" stroke="#6b4514" stroke-width="3.5"/>
+      <circle cx="128" cy="154" r="37" fill="none" stroke="#e8be6b" stroke-width="2" stroke-dasharray="5 4" opacity="0.8"/>
+      <!-- Luminous 4-point faceted royal star emblem -->
+      <g filter="url(#softGlow)">
+        <path d="M128 118 L138 144 L164 154 L138 164 L128 190 L118 164 L92 154 L118 144 Z" fill="url(#amberOrb)" stroke="#0b0f18" stroke-width="3" stroke-linejoin="round"/>
+        <path d="M128 130 L133 149 L152 154 L133 159 L128 178 L123 159 L104 154 L123 149 Z" fill="#fff9e2" opacity="0.92"/>
+      </g>
+    </g>
+    <circle cx="64" cy="130" r="3" fill="#f2c4ff" opacity="0.85"/>
+    <circle cx="192" cy="130" r="3" fill="#ffe6a8" opacity="0.85"/>
+  `),
+
+  // 31. 典籍馆藏 (Gilded Victorian Hardcover Archival Codex with Brass Clasps & Ribbon Bookmark)
+  catalog_book: wrapSvg('#6b3b8c', '0.58', `
+    <g filter="url(#objShadow)">
+      <!-- Crimson-plum ribbon bookmark dangling beneath pages -->
+      <path d="M148 188 L166 188 L166 226 L157 216 L148 226 Z" fill="url(#crimsonV)" stroke="#0b0f18" stroke-width="4" stroke-linejoin="round"/>
+      <!-- Thick gilded page block edge -->
+      <path d="M72 52 L182 52 C192 52 198 58 198 68 L198 190 C198 200 192 206 182 206 L72 206 C60 206 54 198 54 188 L54 70 C54 60 60 52 72 52 Z" fill="url(#parchmentV)" stroke="#0b0f18" stroke-width="5.5" stroke-linejoin="round"/>
+      <!-- Main leather-bound royal plum codex cover -->
+      <path d="M68 48 L178 48 C186 48 192 54 192 62 L192 182 C192 190 186 196 178 196 L68 196 C58 196 54 188 54 180 L54 64 C54 56 58 48 68 48 Z" fill="url(#amethystOrb)" stroke="#0b0f18" stroke-width="5.5" stroke-linejoin="round"/>
+      <!-- Ribbed book spine -->
+      <rect x="56" y="50" width="24" height="144" rx="5" fill="#2c144a" stroke="#0b0f18" stroke-width="4"/>
+      <line x1="58" y1="78" x2="78" y2="78" stroke="url(#goldV)" stroke-width="5"/>
+      <line x1="58" y1="122" x2="78" y2="122" stroke="url(#goldV)" stroke-width="5"/>
+      <line x1="58" y1="166" x2="78" y2="166" stroke="url(#goldV)" stroke-width="5"/>
+      <!-- Gilded inlaid frame & library crest on cover -->
+      <rect x="92" y="64" width="84" height="116" rx="6" fill="none" stroke="url(#goldV)" stroke-width="4"/>
+      <path d="M134 86 L154 122 L134 158 L114 122 Z" fill="url(#goldV)" stroke="#0b0f18" stroke-width="3.5" stroke-linejoin="round"/>
+      <circle cx="134" cy="122" r="10" fill="#fff6d6" stroke="#4d267a" stroke-width="2.5"/>
+      <!-- Brass latch clasp on fore-edge -->
+      <rect x="178" y="110" width="24" height="24" rx="5" fill="url(#goldV)" stroke="#0b0f18" stroke-width="4"/>
+      <circle cx="190" cy="122" r="3.5" fill="#3a2308"/>
+    </g>
+  `),
+
+  // 32. 街谈巷议 (Moonlit Violet-Gold Victorian Parlor Speech Cameo + Twin Story Quotes)
+  catalog_story: wrapSvg('#5a3d8a', '0.58', `
+    <g filter="url(#objShadow)">
+      <!-- Background secondary dialogue cameo -->
+      <path d="M98 62 C98 46 118 38 148 38 C184 38 208 56 208 86 C208 112 192 128 166 132 L174 152 L148 134 C118 132 98 112 98 86 Z" fill="url(#goldV)" stroke="#0b0f18" stroke-width="5" stroke-linejoin="round"/>
+      <path d="M110 86 C110 64 126 50 148 50 C176 50 196 64 196 86 C196 106 180 120 156 122 L152 122 C126 122 110 106 110 86 Z" fill="#23163b" stroke="#6b4514" stroke-width="3"/>
+      <!-- Foreground ornate plum-enamel speech bubble -->
+      <path d="M46 126 C46 90 78 72 118 72 C158 72 188 90 188 126 C188 160 160 180 124 182 L90 208 L94 180 C64 174 46 154 46 126 Z" fill="url(#amethystOrb)" stroke="#0b0f18" stroke-width="5.5" stroke-linejoin="round"/>
+      <!-- Gilded filigree inner border -->
+      <path d="M58 126 C58 98 84 84 118 84 C152 84 176 98 176 126 C176 152 154 168 122 170 L102 170 L98 186 L98 168 C74 164 58 148 58 126 Z" fill="#1b1230" stroke="url(#goldV)" stroke-width="3.5"/>
+      <!-- Stylized golden book-story quote glyphs & sparkle -->
+      <g filter="url(#softGlow)">
+        <circle cx="94" cy="122" r="9" fill="url(#amberOrb)"/>
+        <path d="M101 124 C101 136 94 142 86 144" fill="none" stroke="#ffe599" stroke-width="5" stroke-linecap="round"/>
+        <circle cx="124" cy="122" r="9" fill="url(#amberOrb)"/>
+        <path d="M131 124 C131 136 124 142 116 144" fill="none" stroke="#ffe599" stroke-width="5" stroke-linecap="round"/>
+        <path d="M150 112 L154 123 L165 127 L154 131 L150 142 L146 131 L135 127 L146 123 Z" fill="#fff6d6"/>
+      </g>
+    </g>
+  `),
 };
