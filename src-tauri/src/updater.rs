@@ -269,7 +269,7 @@ pub fn build_download_candidates(manifest: &UpdateManifest) -> Vec<String> {
     urls
 }
 
-fn build_dual_http_clients(
+pub(crate) fn build_dual_http_clients(
     connect_secs: u64,
     total_secs: u64,
 ) -> Result<(reqwest::Client, reqwest::Client), String> {

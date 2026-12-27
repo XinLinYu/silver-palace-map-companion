@@ -46,6 +46,11 @@ body.minigame-window-mode #app,
   backdrop-filter: blur(8px);
 }
 
+.mg-status-bar[hidden] { display: none; }
+.mg-ann-box.kind-redvine { border-radius: 5px; box-shadow: none; border-width: 2px; }
+.mg-ann-box.kind-redvine.tone-gold { border-color: #ffd56b; }
+.mg-ann-box.kind-redvine.tone-warn { border-color: #ff974b; }
+
 .mg-status-bar.is-alert {
   max-width: min(960px, calc(100vw - 32px));
   flex-wrap: wrap;

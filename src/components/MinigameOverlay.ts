@@ -108,6 +108,7 @@ export class MinigameOverlay {
 
     this.rootEl.hidden = false;
     const isAlert = Boolean(p.stopReason);
+    this.statusBarEl.hidden = p.game === 'redvine' && !isAlert;
     const isAuto = p.mode === 'autoExecute';
     const paused = isAlert && p.phaseLabel === '已暂停';
     const modeLabel = isAlert

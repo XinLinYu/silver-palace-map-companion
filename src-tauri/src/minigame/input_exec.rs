@@ -34,6 +34,7 @@ pub enum StopReason {
     RetryFailed,
     SelectionUnconfirmed,
     CaptureStalled,
+    RecognitionFailed,
     InputFailed,
     MeterStalled,
 }
@@ -58,6 +59,7 @@ impl StopReason {
             Self::RetryFailed => "同一杯重做后仍未成功，已暂停。请检查订单后重新开始辅助",
             Self::SelectionUnconfirmed => "选料或翻页未确认，已暂停。请检查当前选择后重新开始辅助",
             Self::CaptureStalled => "游戏画面没有更新，已暂停。画面恢复后请重新开始辅助",
+            Self::RecognitionFailed => "红藤识别组件或学习库无法加载，请检查本地数据目录和离线组件",
             Self::InputFailed => "未能完成键鼠操作，已停止。请检查游戏焦点和输入状态",
             Self::MeterStalled => "控火或打发进度未确认，已暂停。确认制作步骤后可重新开始辅助",
         }
@@ -574,10 +576,24 @@ impl InputExecutor {
             }
             guard.recenter = None;
             guard.expected_cursor = Some((tx, ty));
-            // Let the posted movement settle before measuring displacement.
-            std::thread::sleep(Duration::from_millis(18));
-            guard.check()?;
+            // Let the posted cursor movement settle before measuring displacement,
+            // exiting early as soon as Windows reports the cursor at the target.
+            let settle_start = Instant::now();
             let mut pt = POINT { x: 0, y: 0 };
+            loop {
+                std::thread::sleep(Duration::from_millis(2));
+                guard.check()?;
+                if GetCursorPos(&mut pt) != 0
+                    && (pt.x - tx).abs() <= 4
+                    && (pt.y - ty).abs() <= 4
+                    && settle_start.elapsed() >= Duration::from_millis(8)
+                {
+                    break;
+                }
+                if settle_start.elapsed() >= Duration::from_millis(18) {
+                    break;
+                }
+            }
             if GetCursorPos(&mut pt) == 0 || (pt.x - tx).abs() > 16 || (pt.y - ty).abs() > 16 {
                 return Err(StopReason::ManualMouseTakeover);
             }
@@ -588,7 +604,7 @@ impl InputExecutor {
         if let Some(center) = recenter {
             guard.allow_page_recenter(center);
         }
-        self.tap(Button::Left, || guard.interruptible_sleep(Duration::from_millis(32)))
+        self.tap(Button::Left, || guard.interruptible_sleep(Duration::from_millis(26)))
     }
 
     pub fn hold_space(&mut self, guard: &mut SafetyGuard) -> Result<(), StopReason> {

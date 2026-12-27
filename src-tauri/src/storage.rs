@@ -565,6 +565,8 @@ pub struct AppConfig {
     pub minigame_auto_risk_accepted: bool,
     #[serde(default = "default_coffee_qte_lead_ms")]
     pub coffee_qte_lead_ms: u32,
+    #[serde(default)]
+    pub redvine_deck: usize,
 }
 
 impl Default for AppConfig {
@@ -627,6 +629,7 @@ impl Default for AppConfig {
             minigame_mode: default_minigame_mode(),
             minigame_auto_risk_accepted: true,
             coffee_qte_lead_ms: default_coffee_qte_lead_ms(),
+            redvine_deck: 0,
         }
     }
 }
@@ -689,6 +692,7 @@ pub struct ConfigPatch {
     pub minigame_mode: Option<String>,
     pub minigame_auto_risk_accepted: Option<bool>,
     pub coffee_qte_lead_ms: Option<u32>,
+    pub redvine_deck: Option<usize>,
 }
 
 impl AppConfig {
@@ -877,6 +881,9 @@ impl AppConfig {
         }
         if let Some(v) = patch.coffee_qte_lead_ms {
             self.coffee_qte_lead_ms = normalize_coffee_qte_lead_ms(v);
+        }
+        if let Some(v) = patch.redvine_deck {
+            self.redvine_deck = v.min(5);
         }
     }
 }

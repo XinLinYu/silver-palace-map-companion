@@ -1,6 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
-import { t } from '../i18n';
+import { t, type MessageKey } from '../i18n';
 import { coffeeText } from '../i18n/coffee';
 import { iconHtml } from '../icons';
 import type {
@@ -43,6 +43,11 @@ export class MinigamePanel {
   private toggleBusy = false;
   private relaunchBusy = false;
   private confirmRiskOpen = false;
+  private resourcesReady = false;
+  private installing = false;
+  private downloadPercent = 0;
+  private resourceRequest = 0;
+  private library: { name: string; detail: string; confirmed: boolean; uses: number }[] = [];
   private errorMsg = '';
 
   constructor(
@@ -56,6 +61,7 @@ export class MinigamePanel {
         this.status = ev.payload;
         this.errorMsg = '';
         this.onStatusActiveChange?.(this.status.active);
+        if (this.container && !this.status.active && this.status.game === 'redvine') void this.resources(false);
         this.render();
       },
       { target: 'main' },
@@ -79,6 +85,42 @@ export class MinigamePanel {
     this.config = config;
     this.render();
     void this.refreshStatus();
+    if (config.minigameSelected === 'redvine') void this.resources(false);
+  }
+
+  private async resources(install: boolean): Promise<void> {
+    if (this.installing) return;
+    const request = ++this.resourceRequest;
+    this.downloadPercent = 0;
+    this.installing = install;
+    this.errorMsg = '';
+    this.render();
+    let unsubscribe: (() => void) | undefined;
+    try {
+      if (install) {
+        unsubscribe = await listen<number>('redvine-download-progress', ({ payload }) => {
+          this.downloadPercent = Math.min(100, Math.max(0, payload));
+          const button = this.container?.querySelector<HTMLButtonElement>('[data-mg-act="install"]');
+          if (!button) return;
+          button.style.setProperty('--rv-progress', `${this.downloadPercent}%`);
+          button.textContent = `${t(this.downloadPercent >= 99 ? 'minigame.rv.checking' : 'minigame.rv.installing')} ${this.downloadPercent}%`;
+        }, { target: 'main' });
+      }
+      const ready = await invoke<boolean>('redvine_resources', { install });
+      if (request !== this.resourceRequest) return;
+      this.resourcesReady = ready;
+      this.library = await invoke<typeof this.library>('redvine_library').catch(() => []);
+    } catch (err) {
+      if (request !== this.resourceRequest) return;
+      this.errorMsg = String(err);
+      this.resourcesReady = false;
+    } finally {
+      unsubscribe?.();
+      if (request === this.resourceRequest) {
+        this.installing = false;
+        this.render();
+      }
+    }
   }
 
   public unmount(): void {
@@ -111,6 +153,7 @@ export class MinigamePanel {
     this.errorMsg = '';
     this.diagResult = null;
     await this.onPatchConfig({ minigameSelected: game });
+    if (game === 'redvine') void this.resources(false);
     this.render();
   }
 
@@ -148,7 +191,7 @@ export class MinigamePanel {
       } else {
         const game = this.config.minigameSelected ?? 'coffee';
         const mode =
-          this.config.minigameMode === 'visualHint' ? 'visualHint' : 'autoExecute';
+          game === 'redvine' || this.config.minigameMode === 'visualHint' ? 'visualHint' : 'autoExecute';
         this.status = await invoke<MinigameStatusPayload>('toggle_minigame_session', {
           game,
           mode,
@@ -231,10 +274,10 @@ export class MinigamePanel {
     const diagHtml = this.diagResult
       ? `<div class="mg-diag-card ${this.diagResult.ok ? 'is-ok' : 'is-warn'}">
           <div class="mg-diag-line">
-            <strong>${escapeHtml(coffeeText(this.diagResult.phaseLabel))}</strong>
+          <strong>${escapeHtml(isRedVine ? t('minigame.gameRedVine') : coffeeText(this.diagResult.phaseLabel))}</strong>
             <span>${escapeHtml(this.diagResult.captureBackend.toUpperCase())} · ${this.diagResult.elapsedMs}ms</span>
           </div>
-          <div class="mg-diag-sub">${escapeHtml(coffeeText(this.diagResult.summary))}</div>
+          <div class="mg-diag-sub">${escapeHtml(isRedVine ? t(this.diagResult.ok ? 'minigame.rv.ready' : 'minigame.rv.wait') : coffeeText(this.diagResult.summary))}</div>
           ${
             this.diagResult.detectedItems.length > 0
               ? `<div class="mg-diag-items">${this.diagResult.detectedItems
@@ -262,9 +305,31 @@ export class MinigamePanel {
 
       ${
         isRedVine
-          ? `<div class="mg-note-card">
-              <strong>${escapeHtml(t('minigame.redVinePhase2Title'))}</strong>
-              <p>${escapeHtml(t('minigame.redVinePhase2Desc'))}</p>
+          ? `<div class="mg-section">
+              <div class="mg-label">${escapeHtml(t('minigame.rv.deck'))}</div>
+              <div class="rv-decks">${['孤棘','求知','无冕','逢源','会饮','纯心'].map((name,i) =>
+                `<button type="button" class="${(cfg.redvineDeck ?? 0) === i ? 'chosen' : ''}" data-rv-deck="${i}" ${this.status.active ? 'disabled' : ''}>${name}</button>`
+              ).join('')}</div>
+              ${this.library.length ? `<details class="rv-library">
+                <summary>${escapeHtml(t('minigame.rv.library'))} · ${this.library.filter(e=>e.confirmed).length} / ${this.library.length}</summary>
+                ${this.library.map(entry=>`<div><strong>${entry.confirmed ? '✓' : '·'} ${escapeHtml(entry.name)}</strong>
+                  <small>${escapeHtml(t('minigame.rv.uses'))} ${entry.uses}</small>
+                  <p>${escapeHtml(entry.detail)}</p></div>`).join('')}
+              </details>` : ''}
+              <div class="mg-status-card ${this.status.active ? 'is-running' : ''}" role="status">
+                <div class="mg-status-head"><strong>${escapeHtml(t('minigame.gameRedVine'))}</strong>
+                  <span class="mg-badge">${escapeHtml(t('minigame.modeHintShort'))}</span></div>
+                ${this.status.active ? escapeHtml(t(('minigame.rv.' + (/^[a-zA-Z]+$/.test(this.status.summary) ? this.status.summary : 'wait')) as MessageKey)) :
+                  this.resourcesReady ? escapeHtml(t('minigame.rv.ready')) : ''}
+              </div>
+              <div class="sp-row">
+                ${!this.resourcesReady && !this.status.active
+                  ? `<button type="button" class="chosen rv-download" data-mg-act="install" aria-busy="${this.installing}" style="--rv-progress:${this.downloadPercent}%" ${this.installing ? 'disabled' : ''}>${this.installing ? escapeHtml(t(this.downloadPercent >= 99 ? 'minigame.rv.checking' : 'minigame.rv.installing')) + ' ' + this.downloadPercent + '%' : escapeHtml(t('minigame.rv.download'))}</button>`
+                  : `<button type="button" class="chosen" data-mg-act="toggle" ${this.toggleBusy ? 'disabled' : ''}>${escapeHtml(t(this.status.active ? 'minigame.stopBtn' : 'minigame.startBtn', {key:hkToggle}))}</button>
+                     <button type="button" data-mg-act="diagnose" ${this.diagBusy || this.status.active ? 'disabled' : ''}>${escapeHtml(t(this.diagBusy ? 'minigame.diagnosingBtn' : 'minigame.diagnoseBtn'))}</button>`}
+              </div>
+              ${diagHtml}
+              <div class="mg-hotkey-foot">${escapeHtml(t('minigame.hotkeyFoot', {toggle: hkToggle, stop: hkStop}))}</div>
             </div>`
           : `
       <div class="mg-section">
@@ -356,6 +421,14 @@ export class MinigamePanel {
       }
     `;
 
+    host.querySelector('[data-mg-act="install"]')?.addEventListener('click', () => void this.resources(true));
+    host.querySelectorAll<HTMLButtonElement>('[data-rv-deck]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        if (this.status.active) return;
+        await this.onPatchConfig({ redvineDeck: Number(btn.dataset.rvDeck) });
+        this.render();
+      });
+    });
     host.querySelectorAll<HTMLButtonElement>('[data-mg-game]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const g = btn.dataset.mgGame as MinigameKind | undefined;

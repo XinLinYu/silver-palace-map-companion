@@ -49,7 +49,29 @@ export interface QteTelemetry {
   readyToHit: boolean;
 }
 
+export interface RedvineAdvice {
+  shop: boolean;
+  cost: number | null;
+  balance: number | null;
+  applied: string;
+  action: string;
+  item: string;
+  slot: number;
+  round: number;
+  rounds: number;
+  target: number;
+  money: number;
+  score: { kind: number; chips: number; mult: number; points: number; estimated: boolean } | null;
+  odds: number | null;
+  cards: string;
+  alternative: string;
+  order: number[];
+  reason: string;
+  learned: number;
+}
+
 export interface MinigameOverlayPayload {
+  redvine?: RedvineAdvice;
   active: boolean;
   game: MinigameKind;
   mode: MinigameRunMode;
@@ -173,6 +195,7 @@ export interface AppConfig {
   minigameMode?: MinigameRunMode;
   minigameAutoRiskAccepted?: boolean;
   coffeeQteLeadMs?: number;
+  redvineDeck?: number;
 }
 
 export interface ConfigPatch {
@@ -231,6 +254,7 @@ export interface ConfigPatch {
   minigameMode?: MinigameRunMode;
   minigameAutoRiskAccepted?: boolean;
   coffeeQteLeadMs?: number;
+  redvineDeck?: number;
 }
 
 export type TrackingAvailabilityStatus = 'idle' | 'tracking' | 'in_room' | 'unavailable';

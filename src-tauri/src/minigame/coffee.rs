@@ -319,9 +319,14 @@ impl CoffeeMatcher {
         let half_px = (0.025 * canvas.ui_w).max(8.0);
         match page {
             CoffeePage::Step1 if !self.calibrated_step1 => {
+                if white_strip_ratio(img, canvas, WHITE_LABEL_ROW_Y[0], 0..3) < 0.58
+                    || white_strip_ratio(img, canvas, WHITE_LABEL_ROW_Y[1], 0..3) < 0.58
+                {
+                    return;
+                }
                 for item in CoffeeItem::STEP1_ITEMS {
                     let (nx, ny) = item.tile_icon_center();
-                    let (cx, cy) = canvas.norm_to_img_f32(nx, ny);
+                    let (cx, cy) = canvas.top_norm_to_img_f32(nx, ny);
                     let live = sample_box_patch_rgb(img, cx, cy, half_px);
                     let builtin = item.builtin_template();
                     if score_patch_combined(&live, builtin) >= 0.72 {
@@ -331,9 +336,14 @@ impl CoffeeMatcher {
                 self.calibrated_step1 = true;
             }
             CoffeePage::Step2 if !self.calibrated_step2 => {
+                if white_strip_ratio(img, canvas, WHITE_LABEL_ROW_Y[0], 0..3) < 0.58
+                    || white_strip_ratio(img, canvas, WHITE_LABEL_ROW_Y[1], 0..3) < 0.48
+                {
+                    return;
+                }
                 for item in CoffeeItem::STEP2_ITEMS {
                     let (nx, ny) = item.tile_icon_center();
-                    let (cx, cy) = canvas.norm_to_img_f32(nx, ny);
+                    let (cx, cy) = canvas.top_norm_to_img_f32(nx, ny);
                     let live = sample_box_patch_rgb(img, cx, cy, half_px);
                     let builtin = item.builtin_template();
                     if score_patch_combined(&live, builtin) >= 0.72 {
@@ -357,7 +367,7 @@ impl CoffeeMatcher {
             let mut s1_score = 0.0f32;
             let mut s2_score = 0.0f32;
             for col in 0..3 {
-                let (cx, cy) = canvas.norm_to_img_f32(TILE_COL_CENTERS[col], TILE_ROW_CENTERS[0]);
+                let (cx, cy) = canvas.top_norm_to_img_f32(TILE_COL_CENTERS[col], TILE_ROW_CENTERS[0]);
                 let live = sample_box_patch_rgb(img, cx, cy, half_px);
                 s1_score += score_patch_combined(&live, CoffeeItem::STEP1_ITEMS[col].builtin_template());
                 s2_score += score_patch_combined(&live, CoffeeItem::STEP2_ITEMS[col].builtin_template());
@@ -400,10 +410,15 @@ impl CoffeeMatcher {
         let mut valid = true;
         let half_scales = [0.0170 * canvas.ui_w, 0.0200 * canvas.ui_w];
         let dx_offsets = [-0.0025 * canvas.ui_w, 0.0, 0.0025 * canvas.ui_w];
-        let dy_offsets = [-0.0045 * canvas.ui_h, 0.0, 0.0085 * canvas.ui_h];
+        let dy_offsets = [
+            -0.0040 * canvas.ui_h,
+            0.0,
+            0.0040 * canvas.ui_h,
+            0.0080 * canvas.ui_h,
+        ];
 
         for (slot_idx, &slot_cx_norm) in CUSTOMER_SLOT_CX.iter().enumerate() {
-            let (cx0, cy0) = canvas.norm_to_img_f32(slot_cx_norm, row_cy);
+            let (cx0, cy0) = canvas.top_norm_to_img_f32(slot_cx_norm, row_cy);
             // Read the hand-drawn rim independently of the artwork. An unreadable
             // icon still has a slot and must not silently shorten the recipe.
             let rim = slot_rim_samples(img, cx0, cy0, canvas.ui_w);
@@ -523,7 +538,7 @@ pub(super) fn timer_visible(img: &RgbaImage, canvas: &UiCanvasRect) -> bool {
     let mut total = 0;
     let mut lit = 0;
     for i in 0..48 {
-        let (x, y) = canvas.norm_to_img_f32(0.404 + i as f32 * 0.004, 0.081);
+        let (x, y) = canvas.top_norm_to_img_f32(0.404 + i as f32 * 0.004, 0.081);
         let p = img.get_pixel(x.round() as u32, y.round() as u32);
         let low = p[0].min(p[1]).min(p[2]);
         let high = p[0].max(p[1]).max(p[2]);
@@ -533,6 +548,42 @@ pub(super) fn timer_visible(img: &RgbaImage, canvas: &UiCanvasRect) -> bool {
         }
     }
     total >= 42 && lit > 0
+}
+
+/// Samples a compact 32-pixel RGB signature across the live top countdown bar and
+/// center 3D cafe viewport to verify the game is actively rendering (not frozen GDI).
+pub(super) fn scene_liveness_signature(img: &RgbaImage, canvas: &UiCanvasRect) -> [u8; 96] {
+    let mut sig = [0u8; 96];
+    let mut out = 0usize;
+    for i in 0..16 {
+        let (x, y) = canvas.top_norm_to_img_f32(0.408 + i as f32 * 0.012, 0.081);
+        if let Some(p) = img.get_pixel_checked(x.round() as u32, y.round() as u32) {
+            sig[out] = p[0];
+            sig[out + 1] = p[1];
+            sig[out + 2] = p[2];
+        }
+        out += 3;
+    }
+    for row in 0..4 {
+        for col in 0..4 {
+            let (x, y) = canvas.norm_to_img_f32(
+                0.35 + col as f32 * 0.085,
+                0.28 + row as f32 * 0.14,
+            );
+            if let Some(p) = img.get_pixel_checked(x.round() as u32, y.round() as u32) {
+                sig[out] = p[0];
+                sig[out + 1] = p[1];
+                sig[out + 2] = p[2];
+            }
+            out += 3;
+        }
+    }
+    sig
+}
+
+pub(super) fn scene_signature_changed(a: &[u8; 96], b: &[u8; 96]) -> bool {
+    let sad: u32 = a.iter().zip(b).map(|(x, y)| x.abs_diff(*y) as u32).sum();
+    sad >= 18
 }
 
 // Sample the outline at several radii. This keeps an occluded small cup distinct from an empty slot.
@@ -551,7 +602,7 @@ fn slot_rim_samples(img: &RgbaImage, cx: f32, cy: f32, width: f32) -> usize {
 fn next_button_enabled(img: &RgbaImage, canvas: &UiCanvasRect) -> bool {
     // The Space icon stays lit when disabled. Check the two long gold edges instead.
     [0.890, 0.941].iter().all(|&ny| {
-        let (left, y) = canvas.norm_to_img_f32(0.793, ny);
+        let (left, y) = canvas.bottom_norm_to_img_f32(0.793, ny);
         let radius = (canvas.ui_h * 0.003).ceil() as i32;
         (0..30).filter(|&i| {
             let x = (left + i as f32 * 0.0044 * canvas.ui_w).round() as u32;
@@ -567,7 +618,7 @@ fn next_button_enabled(img: &RgbaImage, canvas: &UiCanvasRect) -> bool {
 /// None denotes a partial highlight. Do not re-click a checkbox that is still animating.
 fn tile_selection(img: &RgbaImage, canvas: &UiCanvasRect, item: CoffeeItem) -> Option<bool> {
     let (nx, ny) = item.tile_icon_center();
-    let (cx, cy) = canvas.norm_to_img_f32(nx + 0.023, ny - 0.042);
+    let (cx, cy) = canvas.top_norm_to_img_f32(nx + 0.023, ny - 0.042);
     let r = (canvas.ui_w * 0.005).round().max(2.0) as i32;
     let mut bright = 0;
     let mut total = 0;
@@ -601,13 +652,15 @@ pub fn build_coffee_annotations(
 ) -> Vec<OverlayAnnotation> {
     let mut out = Vec::new();
     let map_rect = |nr: [f32; 4]| -> [f32; 4] { canvas.ui_norm_rect_to_client_norm(nr, full_w, full_h) };
+    let map_top_rect = |nr: [f32; 4]| -> [f32; 4] { canvas.top_ui_norm_rect_to_client_norm(nr, full_w, full_h) };
+    let map_bottom_rect = |nr: [f32; 4]| -> [f32; 4] { canvas.bottom_ui_norm_rect_to_client_norm(nr, full_w, full_h) };
 
     match analysis.page {
         CoffeePage::Step1 | CoffeePage::Step2 => {
             if !analysis.order.complete {
                 return out;
             }
-            // Outline recognized slots on the top customer card
+            // Outline recognized slots on the active customer card
             for slot in &analysis.order.slots {
                 let cx = CUSTOMER_SLOT_CX[slot.slot_index.min(3)];
                 let r = [
@@ -619,7 +672,7 @@ pub fn build_coffee_annotations(
                 let active_here = slot.item.page() == analysis.page;
                 out.push(OverlayAnnotation {
                     id: format!("order-slot-{}", slot.slot_index),
-                    norm_rect: map_rect(r),
+                    norm_rect: map_top_rect(r),
                     kind: "order_slot".to_string(),
                     badge: slot.item.label_zh().to_string(),
                     tone: if active_here { "primary" } else { "muted" }.to_string(),
@@ -633,7 +686,7 @@ pub fn build_coffee_annotations(
                 let already = analysis.selected_targets.contains(&item);
                 out.push(OverlayAnnotation {
                     id: format!("tile-{:?}", item),
-                    norm_rect: map_rect(item.tile_norm_rect()),
+                    norm_rect: map_top_rect(item.tile_norm_rect()),
                     kind: "click".to_string(),
                     badge: if already {
                         format!("✓ {}", item.label_zh())
@@ -650,7 +703,7 @@ pub fn build_coffee_annotations(
                 && analysis.page_targets == analysis.selected_targets {
                 out.push(OverlayAnnotation {
                     id: "next-space".to_string(),
-                    norm_rect: map_rect(NEXT_BTN_NORM_RECT),
+                    norm_rect: map_bottom_rect(NEXT_BTN_NORM_RECT),
                     kind: "space".to_string(),
                     badge: format!("{} · 空格下一步", step_num),
                     tone: "success".to_string(),
@@ -1051,8 +1104,8 @@ fn white_strip_ratio(
     for col in cols {
         let x0_n = TILE_COL_CENTERS[col] - TILE_HALF_W * 0.90;
         let x1_n = TILE_COL_CENTERS[col] + TILE_HALF_W * 0.90;
-        let (x0, y0) = canvas.norm_to_img_f32(x0_n, y_norm - 0.004);
-        let (x1, y1) = canvas.norm_to_img_f32(x1_n, y_norm + 0.004);
+        let (x0, y0) = canvas.top_norm_to_img_f32(x0_n, y_norm - 0.004);
+        let (x1, y1) = canvas.top_norm_to_img_f32(x1_n, y_norm + 0.004);
         let ix0 = (x0.round() as i32).clamp(0, w - 1);
         let ix1 = (x1.round() as i32).clamp(ix0, w - 1);
         let iy0 = (y0.round() as i32).clamp(0, h - 1);
@@ -1387,7 +1440,7 @@ mod tests {
         let mut flow = CoffeeFlow::default();
         let mut observe = |ms, image: &RgbaImage| {
             let a = matcher.analyze_full_frame(image, &canvas1);
-            let q = Queue::read(image, &canvas1, &matcher, &a, flow.awaiting_delivery());
+            let q = Queue::read(image, &canvas1, &matcher, &a, flow.watch_transition());
             flow.observe(ms, &a, q).unwrap()
         };
         assert_eq!(observe(0, &img1), Action::Wait);
@@ -1416,11 +1469,11 @@ mod tests {
         let row = image::imageops::crop_imm(&img2, 50, 373, 550, 148);
         let mut next = img1.clone();
         image::imageops::replace(&mut next, &*row, 50, 286);
-        assert_eq!(observe(1790, &next), Action::Wait);
+        // Starts executing Row 2 immediately once the rising portrait confirms turnover.
+        assert_eq!(observe(1790, &next), Action::Select(CoffeeItem::BeanWoody));
         image::imageops::replace(&mut next, &*row, 50, 210);
         assert_eq!(observe(1830, &next), Action::Wait);
-        assert_eq!(observe(1900, &next), Action::Wait);
-        assert_eq!(observe(1970, &next), Action::Select(CoffeeItem::BeanWoody));
+        assert!(!flow.is_promoting());
         let mut moving = img1.clone();
         image::imageops::replace(&mut moving, &*row, 50, 286);
         let mid = matcher.analyze_full_frame(&moving, &canvas1);

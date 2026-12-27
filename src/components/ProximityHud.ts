@@ -13,6 +13,7 @@ import {
   localizeFloor,
   localizeHudRegionLabel,
   localizeSector,
+  type MessageKey,
   t,
 } from '../i18n';
 import { iconHtml } from '../icons';
@@ -25,6 +26,8 @@ import type {
   ProximityHudItem,
   ProximityHudPayload,
   ProximityHudPinnedItem,
+  RedvineAdvice,
+  MinigameOverlayBootstrapPayload,
   ThemeChangedPayload,
   ThemeMode,
 } from '../types';
@@ -52,6 +55,7 @@ export class ProximityHud {
   private noticeEl!: HTMLElement;
 
   private interactive = false;
+  private redvine: RedvineAdvice | null = null;
   private isDragging = false;
   private isResizing = false;
   private noticeTimer: number | null = null;
@@ -152,6 +156,13 @@ export class ProximityHud {
   }
 
   private async init(): Promise<void> {
+    let receivedAdvice = false;
+    await listen<RedvineAdvice | null>('redvine-advice', (ev) => {
+      receivedAdvice = true;
+      this.redvine = ev.payload;
+      this.lastPinStructureKey = this.lastStructureKey = this.lastUndoKey = '';
+      this.renderSnapshot();
+    });
     await listen<ProximityHudPayload>('proximity-hud-updated', (ev) => {
       this.snapshot = ev.payload;
       this.renderSnapshot();
@@ -203,6 +214,8 @@ export class ProximityHud {
 
     try {
       const boot = await invokeWithRetry<HudBootstrapPayload>('get_hud_initial_state');
+      const mg = await invoke<MinigameOverlayBootstrapPayload>('get_minigame_overlay_initial_state').catch(() => null);
+      if (!receivedAdvice && mg?.payload.active) this.redvine = mg.payload.redvine ?? null;
       this.applyTheme(boot.themeMode, boot.accentPreset);
       if (boot.locale) {
         await loadLocalePreference(boot.locale);
@@ -269,7 +282,7 @@ export class ProximityHud {
     this.statusEl.classList.remove('is-accent');
     const pinSlots = this.snapshot.pinned?.slotIndex !== null && this.snapshot.pinned?.slotIndex !== undefined ? 1 : 0;
     const n = pinSlots + this.snapshot.items.length;
-    if (!this.snapshot.hotkeyEnabled || n === 0) {
+    if (this.redvine || !this.snapshot.hotkeyEnabled || n === 0) {
       this.statusEl.textContent = t('hud.passthrough');
     } else {
       const prefix = this.snapshot.hotkeyModifier || 'Alt';
@@ -292,6 +305,34 @@ export class ProximityHud {
   }
 
   private renderSnapshot(): void {
+    const a = this.redvine;
+    this.titleEl.textContent = t(a ? 'minigame.gameRedVine' : 'hud.title');
+    if (a) {
+      this.rootEl.classList.add('is-visible');
+      this.cardEl.hidden = false;
+      this.pinHostEl.hidden = this.undoHostEl.hidden = this.conflictBannerEl.hidden = this.noticeEl.hidden = true;
+      this.regionEl.textContent = a.shop ? t('minigame.rv.shop') : a.round ? `${a.round} / ${a.rounds}` : '';
+      this.updateHeaderBadge();
+      const label = (key: string) => escapeHtml(t(('minigame.rv.' + key) as MessageKey));
+      const s = a.score;
+      const name = a.action === 'sell' ? a.alternative : a.item;
+      const slot = ['wax','contact','sell'].includes(a.action) ? ` #${a.slot+1}` : '';
+      const num = (n: number) => n.toLocaleString(getResolvedLocale(), {maximumFractionDigits: 3});
+      this.listEl.innerHTML = `<div class="rv-advice">
+        <strong>${label(a.action)}${slot} ${escapeHtml(name)}</strong>
+        ${a.cost != null && a.balance != null ? `<div>${label('cost')} ${a.cost} · ${label('after')} ${a.balance}</div>` : ''}
+        ${a.applied ? `<div>${label('updated')} · ${escapeHtml(a.applied)}</div>` : ''}
+        ${a.cards ? `<b>${escapeHtml(a.cards)}</b>` : ''}
+        ${a.order.length ? `<b>${a.order.map(i=>i+1).join(' → ')}</b>` : ''}
+        ${s ? `<div class="rv-formula"><span>${escapeHtml(t('minigame.rv.type').split('|')[s.kind])} · ${num(s.chips)} × ${num(s.mult)}</span><strong>${s.estimated ? '≈' : ''}${num(s.points)}</strong></div>` : ''}
+        ${a.target ? `<div>${label('remaining')} ${num(a.target)}</div>` : ''}
+        ${a.reason ? `<div>${label(a.reason)} ${a.action==='sell' ? escapeHtml(a.item) : ''}${a.odds !== null ? ` ≈${a.odds}%` : ''}</div>` : ''}
+        ${a.alternative && a.action!=='sell' ? `<small>${label('alt')} · ${escapeHtml(a.alternative)}</small>` : ''}
+        ${a.action!=='wait' ? `<small>${label('money')} ${num(a.money)} · ${label('learned')} ${a.learned}</small>` : ''}
+      </div>`;
+      this.syncNativeVisibleHeight(false);
+      return;
+    }
     const { visible, pinned, items, regionLabel, undo } = this.snapshot;
     this.rootEl.classList.toggle('is-visible', visible);
     const hasCardBody = Boolean(pinned) || items.length > 0;
@@ -779,7 +820,7 @@ export class ProximityHud {
   }
 
   private syncNativeVisibleHeight(force: boolean): void {
-    if ((!this.snapshot.visible && !force) || this.isDragging || this.isResizing) return;
+    if ((!this.redvine && !this.snapshot.visible && !force) || this.isDragging || this.isResizing) return;
     const nextH = this.computeDesiredVisibleHeight();
     if (!force && Math.abs(nextH - this.lastSentVisibleHeight) < 2) {
       return;

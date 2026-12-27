@@ -392,6 +392,27 @@
 }
 
 /* Minigame Assist Panel */
+.sp-row > button.rv-download:disabled {
+  position: relative;
+  opacity: 1;
+  cursor: progress;
+}
+.rv-download:disabled::after {
+  content: "";
+  position: absolute;
+  inset: auto 0 0;
+  height: 3px;
+  width: var(--rv-progress);
+  background: var(--accent);
+  transition: width 100ms linear;
+}
+.rv-decks { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 5px; }
+.rv-library { font-size: 12px; max-height: 190px; overflow: auto; }
+.rv-library summary { cursor: pointer; color: var(--ink-secondary); }
+.rv-library > div { padding: 6px 0; border-bottom: 1px solid var(--hairline); }
+.rv-library small { float: right; color: var(--ink-secondary); }
+.rv-library p { margin: 3px 0; color: var(--ink-muted); }
+
 .mg-section {
   display: flex;
   flex-direction: column;

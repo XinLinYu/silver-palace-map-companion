@@ -458,7 +458,11 @@ mod gdi_surface {
 
     /// Captures a desktop rectangle into the thread-local persistent DIBSection and passes
     /// its top-down BGRA slice to `f` without intermediate copies or per-frame kernel allocations.
-    pub fn with_captured_bgra<R, F>(rect: ScreenRect, f: F) -> Result<R, String>
+    pub fn with_captured_bgra_opts<R, F>(
+        rect: ScreenRect,
+        keep_large_surface: bool,
+        f: F,
+    ) -> Result<R, String>
     where
         F: FnOnce(&[u8]) -> R,
     {
@@ -487,7 +491,7 @@ mod gdi_surface {
                     SRCCOPY,
                 );
                 if ok == 0 {
-                    if (rect.w as usize) * (rect.h as usize) > 512 * 512 {
+                    if !keep_large_surface && (rect.w as usize) * (rect.h as usize) > 512 * 512 {
                         surf.release();
                     }
                     return Err("桌面局部快照 BitBlt 失败".to_string());
@@ -496,10 +500,11 @@ mod gdi_surface {
                 let byte_len = (rect.w as usize) * (rect.h as usize) * 4;
                 let slice = std::slice::from_raw_parts(surf.bits_ptr as *const u8, byte_len);
                 let out = f(slice);
-                // Keep thread-local DIBSection cached only for small minimap ROI captures (<= 512x512).
-                // Release large full-desktop / full-window surfaces immediately so tokio worker threads
-                // never retain 8-33 MB GDI bitmaps indefinitely under memory pressure.
-                if (rect.w as usize) * (rect.h as usize) > 512 * 512 {
+                // Keep thread-local DIBSection cached for small minimap ROI captures (<= 512x512),
+                // or on dedicated streaming threads (`keep_large_surface = true`, e.g. 60Hz minigame
+                // loop which calls `release_thread_surface()` on exit) to eliminate 1 GB/s kernel
+                // GDI allocation churn. Release large one-shot captures on tokio workers immediately.
+                if !keep_large_surface && (rect.w as usize) * (rect.h as usize) > 512 * 512 {
                     surf.release();
                 }
                 Ok(out)
@@ -508,6 +513,17 @@ mod gdi_surface {
             ReleaseDC(ptr::null_mut(), screen_dc);
             res
         }
+    }
+
+    pub fn with_captured_bgra<R, F>(rect: ScreenRect, f: F) -> Result<R, String>
+    where
+        F: FnOnce(&[u8]) -> R,
+    {
+        with_captured_bgra_opts(rect, false, f)
+    }
+
+    pub fn release_thread_surface() {
+        SURFACE.with(|cell| cell.borrow_mut().release());
     }
 }
 
@@ -576,7 +592,11 @@ pub(crate) fn swizzle_bgra_to_rgba_opaque(bgra: &[u8], dst: &mut [u8]) {
 }
 
 #[cfg(windows)]
-pub fn capture_rect_rgba_reuse(rect: ScreenRect, reuse: &mut Option<RgbaImage>) -> Result<(), String> {
+fn capture_rect_rgba_reuse_impl(
+    rect: ScreenRect,
+    reuse: &mut Option<RgbaImage>,
+    keep_large_surface: bool,
+) -> Result<(), String> {
     let pixel_count = (rect.w as usize) * (rect.h as usize);
     let need_realloc = reuse
         .as_ref()
@@ -592,9 +612,30 @@ pub fn capture_rect_rgba_reuse(rect: ScreenRect, reuse: &mut Option<RgbaImage>) 
     if dst_buf.len() < pixel_count * 4 {
         return Err("复用图像缓冲区尺寸不足".to_string());
     }
-    gdi_surface::with_captured_bgra(rect, |bgra| {
+    gdi_surface::with_captured_bgra_opts(rect, keep_large_surface, |bgra| {
         swizzle_bgra_to_rgba_opaque(bgra, &mut dst_buf[..pixel_count * 4]);
     })
+}
+
+#[cfg(windows)]
+pub fn capture_rect_rgba_reuse(rect: ScreenRect, reuse: &mut Option<RgbaImage>) -> Result<(), String> {
+    capture_rect_rgba_reuse_impl(rect, reuse, false)
+}
+
+/// Captures into a reusable `RgbaImage` while keeping the calling thread's GDI DIBSection
+/// cached across frames (even for full-window captures). Intended for dedicated streaming
+/// worker threads that call `release_thread_gdi_surface()` when stopping.
+#[cfg(windows)]
+pub fn capture_rect_rgba_reuse_persistent(
+    rect: ScreenRect,
+    reuse: &mut Option<RgbaImage>,
+) -> Result<(), String> {
+    capture_rect_rgba_reuse_impl(rect, reuse, true)
+}
+
+#[cfg(windows)]
+pub fn release_thread_gdi_surface() {
+    gdi_surface::release_thread_surface();
 }
 
 #[cfg(not(windows))]
@@ -604,6 +645,17 @@ pub fn capture_rect_rgba_reuse(
 ) -> Result<(), String> {
     Err("桌面快照仅在 Windows 平台受支持".to_string())
 }
+
+#[cfg(not(windows))]
+pub fn capture_rect_rgba_reuse_persistent(
+    _rect: ScreenRect,
+    _reuse: &mut Option<RgbaImage>,
+) -> Result<(), String> {
+    Err("桌面快照仅在 Windows 平台受支持".to_string())
+}
+
+#[cfg(not(windows))]
+pub fn release_thread_gdi_surface() {}
 
 /// Captures a specific physical-pixel rectangle from the desktop as RGB+opaque alpha (`RgbaImage`)
 /// using a thread-local persistent Win32 GDI DIBSection (zero per-frame bitmap allocs, zero GDI leaks).
@@ -853,6 +905,29 @@ fn get_client_screen_rect(hwnd: windows_sys::Win32::Foundation::HWND) -> Option<
             None
         }
     }
+}
+
+/// Fast O(1) client-rect query for an already-located game `HWND` (avoids `EnumWindows`
+/// desktop enumeration inside high-frequency 60Hz minigame worker loops).
+#[cfg(windows)]
+pub fn query_game_client_rect(hwnd_raw: isize) -> Option<ScreenRect> {
+    if hwnd_raw == 0 {
+        return None;
+    }
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindow, IsWindowVisible};
+    unsafe {
+        let hwnd = hwnd_raw as HWND;
+        if IsWindow(hwnd) == 0 || IsIconic(hwnd) != 0 || IsWindowVisible(hwnd) == 0 {
+            return None;
+        }
+        get_client_screen_rect(hwnd)
+    }
+}
+
+#[cfg(not(windows))]
+pub fn query_game_client_rect(_hwnd_raw: isize) -> Option<ScreenRect> {
+    None
 }
 
 /// Locates the topmost visible game window along with exact Z-order occlusion flags

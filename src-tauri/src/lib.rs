@@ -2371,6 +2371,7 @@ fn show_quick_peek_overlay(app: &AppHandle, payload: QuickPeekPayload, aot: bool
 }
 
 fn handle_hotkey_quick_peek(app: &AppHandle) {
+    if app.state::<AppState>().minigame.redvine_active() { return; }
     let app_clone = app.clone();
     tauri::async_runtime::spawn(async move {
         let state = app_clone.state::<AppState>();
@@ -3080,6 +3081,7 @@ fn probe_and_emit_hud_hotkey_warning(app: &AppHandle, cfg: &AppConfig) {
 }
 
 fn sync_hud_window_and_hotkeys(app: &AppHandle, force_window_sync: bool) {
+    if app.state::<AppState>().minigame.redvine_active() { return; }
     let nav_state = resolve_and_emit_navigation_state(app, false);
     let state = app.state::<AppState>();
     let is_pill = state.mini_pill_mode.load(Ordering::Relaxed);
@@ -3358,6 +3360,7 @@ fn perform_hud_quick_mark_marker(
 }
 
 fn perform_hud_quick_mark_slot(app: &AppHandle, slot_index: usize) {
+    if app.state::<AppState>().minigame.redvine_active() { return; }
     let state = app.state::<AppState>();
     let marker_id = state
         .proximity_hud
@@ -3370,6 +3373,7 @@ fn perform_hud_quick_mark_slot(app: &AppHandle, slot_index: usize) {
 }
 
 fn perform_hud_quick_undo(app: &AppHandle) -> Result<Option<ProgressSummary>, String> {
+    if app.state::<AppState>().minigame.redvine_active() { return Ok(None); }
     let state = app.state::<AppState>();
     let undone_id = state
         .proximity_hud
@@ -9607,6 +9611,9 @@ fn set_window_capture_excluded(_win: &tauri::WebviewWindow, _excluded: bool) -> 
 }
 
 fn sync_minigame_overlay_window(app: &AppHandle, payload: &minigame::MinigameOverlayPayload) {
+    if let Some(advice) = &payload.redvine {
+        let _ = app.emit_to("hud", "redvine-advice", advice);
+    }
     let _ = app.emit_to("minigame", "minigame-overlay-update", payload.clone());
     let active = payload.active;
     let rect = WindowRect {
@@ -9616,10 +9623,24 @@ fn sync_minigame_overlay_window(app: &AppHandle, payload: &minigame::MinigameOve
         height: payload.client_rect[3].max(180) as u32,
     };
     let app_c = app.clone();
+    let show_advice = payload.redvine.is_some();
     let _ = app.run_on_main_thread(move || {
         let st = app_c.state::<AppState>();
         let aot = st.cfg_always_on_top.load(Ordering::Relaxed);
         let verify_mode = st.minigame_verify_mode.load(Ordering::Relaxed);
+        if show_advice && st.minigame.redvine_active() {
+            if let Some(hud) = app_c.get_webview_window("hud") {
+                if !st.hud_visible.swap(true, Ordering::SeqCst) || !st.minigame_overlay_visible.load(Ordering::Relaxed) {
+                    let (geom, area) = resolve_current_hud_geometry(&hud, &st, None);
+                    let _ = set_window_capture_excluded(&hud, true);
+                    apply_hud_window_rect_no_activate(&hud, &area, aot);
+                    st.hud_click_through.store(true, Ordering::SeqCst);
+                    show_hud_window_no_activate(&hud, true, aot);
+                    let _ = app_c.emit_to("hud", "hud-interactive-changed", false);
+                    let _ = app_c.emit_to("hud", "hud-geometry-updated", geom);
+                }
+            }
+        }
         if let Some(win) = app_c.get_webview_window("minigame") {
             if active {
                 let was_visible = st.minigame_overlay_visible.swap(true, Ordering::SeqCst);
@@ -9708,6 +9729,7 @@ fn show_minigame_overlay_notice(
         client_rect,
         annotations: Vec::new(),
         qte_telemetry: None,
+        redvine: None,
     };
     sync_minigame_overlay_window(app, &payload);
 
@@ -9794,10 +9816,12 @@ async fn toggle_minigame_internal(
             .as_deref()
             .unwrap_or(&cfg.minigame_selected),
     );
-    let mode = minigame::MinigameRunMode::parse(
+    let mode = if game == minigame::MinigameKind::RedVine {
+        minigame::MinigameRunMode::VisualHint
+    } else { minigame::MinigameRunMode::parse(
         override_mode.as_deref().unwrap_or(&cfg.minigame_mode),
         cfg.minigame_auto_risk_accepted,
-    );
+    ) };
 
     // Cancel any previous transient alert hide timer
     state.minigame_notice_seq.fetch_add(1, Ordering::SeqCst);
@@ -9841,6 +9865,8 @@ async fn toggle_minigame_internal(
         mode,
         capture_backend: cfg.capture_backend.clone(),
         coffee_qte_lead_ms: cfg.coffee_qte_lead_ms,
+        redvine_dir: state.data_dir.join("redvine"),
+        redvine_deck: cfg.redvine_deck.min(5),
         hotkey_toggle: cfg.hotkey_minigame_toggle.clone(),
         hotkey_stop: cfg.hotkey_minigame_stop.clone(),
     };
@@ -9858,6 +9884,13 @@ async fn toggle_minigame_internal(
         },
         move |stop_reason, rect| {
             sync_minigame_hotkeys_now(&app_dn, false);
+            if game == minigame::MinigameKind::RedVine {
+                let _ = app_dn.emit_to("hud", "redvine-advice", ());
+                if let Some(hud) = app_dn.get_webview_window("hud") {
+                    let _ = set_window_capture_excluded(&hud, false);
+                }
+                sync_hud_window_and_hotkeys(&app_dn, true);
+            }
             use minigame::input_exec::StopReason;
             match stop_reason {
                 StopReason::UserToggle | StopReason::EmergencyHotkey
@@ -9889,6 +9922,15 @@ async fn toggle_minigame_internal(
         }
     })?;
 
+    if game == minigame::MinigameKind::RedVine {
+        hide_quick_peek_overlay(app, None);
+        if let Ok(hotkeys) = state.hotkeys.lock() {
+            if let Some(ctrl) = hotkeys.as_ref() {
+                ctrl.sync_hud_hotkeys(&cfg.hud_hotkey_modifier, 0, false);
+                state.hud_hotkeys_active.store(false, Ordering::Release);
+            }
+        }
+    }
     // If user clicked Start from the main companion window, automatically collapse/return focus
     // to the game window so both VisualHint and AutoExecute work immediately without Alt+Tab.
     if let Some(game_hwnd) = find_game_window_hwnd() {
@@ -10006,10 +10048,36 @@ fn check_minigame_input_privilege() -> minigame::input_exec::InputPrivilegeStatu
 }
 
 #[tauri::command]
+async fn redvine_library(state: State<'_, AppState>) -> Result<Vec<minigame::redvine::Entry>, String> {
+    let dir = state.data_dir.join("redvine");
+    tokio::task::spawn_blocking(move || minigame::redvine::entries(&dir))
+        .await.map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn redvine_resources(app: AppHandle, state: State<'_, AppState>, install: bool) -> Result<bool, String> {
+    let dir = state.data_dir.join("redvine");
+    if install {
+        minigame::redvine::ocr::install(&dir, |pct| {
+            let _ = app.emit_to("main", "redvine-download-progress", pct);
+        }).await?;
+        return Ok(true);
+    }
+    tokio::task::spawn_blocking(move || minigame::redvine::ocr::ready(&dir))
+        .await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 async fn diagnose_minigame_snapshot(
     state: State<'_, AppState>,
 ) -> Result<minigame::MinigameDiagnosticResult, String> {
-    let backend = snapshot_config(&state).capture_backend.clone();
+    let cfg = snapshot_config(&state);
+    let backend = cfg.capture_backend.clone();
+    if cfg.minigame_selected == "redvine" {
+        let dir = state.data_dir.join("redvine");
+        return tokio::task::spawn_blocking(move || minigame::redvine::diagnose(&backend, &dir))
+            .await.map_err(|e|e.to_string())?;
+    }
     tokio::task::spawn_blocking(move || minigame::diagnose_coffee_snapshot(&backend))
         .await
         .map_err(|e| format!("诊断任务异常: {}", e))?
@@ -10136,6 +10204,7 @@ fn run_live_minigame_overlay_verification(app: AppHandle) {
                 detail: None,
             }],
             qte_telemetry: None,
+            redvine: None,
         };
         sync_minigame_overlay_window(&app, &payload);
 
@@ -11076,6 +11145,8 @@ pub fn run() {
             relaunch_as_admin,
             check_minigame_input_privilege,
             diagnose_minigame_snapshot,
+            redvine_resources,
+            redvine_library,
         ])
         .build(tauri::generate_context!())
         .expect("error while running Silver Palace Map Companion")

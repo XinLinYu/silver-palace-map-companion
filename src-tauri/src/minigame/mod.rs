@@ -7,6 +7,7 @@ mod flow;
 pub mod input_exec;
 mod meter;
 mod queue;
+pub mod redvine;
 #[cfg(test)]
 mod replay;
 
@@ -22,8 +23,9 @@ use self::input_exec::{
 use self::meter::{heat_gauge, HeatAction, Heating};
 use self::queue::Queue;
 use crate::screen_capture::{
-    capture_game_rect_rgba_unified, capture_rect_rgba_reuse, find_game_window_hwnd,
-    inspect_game_window, resolve_capture_decision, ScreenRect,
+    capture_game_rect_rgba_unified, capture_rect_rgba_reuse_persistent, find_game_window_hwnd,
+    inspect_game_window, query_game_client_rect, release_thread_gdi_surface,
+    resolve_capture_decision, ScreenRect,
 };
 use crate::wgc_capture;
 use image::RgbaImage;
@@ -74,7 +76,7 @@ impl MinigameRunMode {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OverlayAnnotation {
     pub id: String,
@@ -86,7 +88,7 @@ pub struct OverlayAnnotation {
     pub detail: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct QteTelemetry {
     pub zone_top_norm: f32,
@@ -97,7 +99,7 @@ pub struct QteTelemetry {
     pub ready_to_hit: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MinigameOverlayPayload {
     pub active: bool,
@@ -111,6 +113,8 @@ pub struct MinigameOverlayPayload {
     pub client_rect: [i32; 4],
     pub annotations: Vec<OverlayAnnotation>,
     pub qte_telemetry: Option<QteTelemetry>,
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub redvine: Option<redvine::Advice>,
 }
 
 impl Default for MinigameOverlayPayload {
@@ -127,6 +131,7 @@ impl Default for MinigameOverlayPayload {
             client_rect: [0, 0, 1280, 720],
             annotations: Vec::new(),
             qte_telemetry: None,
+            redvine: None,
         }
     }
 }
@@ -208,9 +213,46 @@ impl UiCanvasRect {
         (self.ui_x + nx * self.ui_w, self.ui_y + ny * self.ui_h)
     }
 
+    /// Top-anchored UI coordinates (customer queue, timer bar, right selection grid).
+    /// Identical to `norm_to_img_f32` on 16:9 and ultrawide (where `ui_y == 0`),
+    /// and matches the game's top-pinned layout on taller 16:10 screens.
+    #[inline]
+    pub fn top_norm_to_img_f32(&self, nx: f32, ny: f32) -> (f32, f32) {
+        (self.ui_x + nx * self.ui_w, ny * self.ui_h)
+    }
+
+    /// Bottom-anchored UI coordinates (right-panel Next button).
+    /// Identical to `norm_to_img_f32` on 16:9 and ultrawide, and matches bottom-pinned
+    /// controls on taller 16:10 screens.
+    #[inline]
+    pub fn bottom_norm_to_img_f32(&self, nx: f32, ny: f32) -> (f32, f32) {
+        (
+            self.ui_x + nx * self.ui_w,
+            self.client.h as f32 - (1.0 - ny) * self.ui_h,
+        )
+    }
+
     #[inline]
     pub fn norm_to_screen_px(&self, nx: f32, ny: f32) -> (i32, i32) {
         let (ix, iy) = self.norm_to_img_f32(nx, ny);
+        (
+            self.client.x + ix.round() as i32,
+            self.client.y + iy.round() as i32,
+        )
+    }
+
+    #[inline]
+    pub fn top_norm_to_screen_px(&self, nx: f32, ny: f32) -> (i32, i32) {
+        let (ix, iy) = self.top_norm_to_img_f32(nx, ny);
+        (
+            self.client.x + ix.round() as i32,
+            self.client.y + iy.round() as i32,
+        )
+    }
+
+    #[inline]
+    pub fn bottom_norm_to_screen_px(&self, nx: f32, ny: f32) -> (i32, i32) {
+        let (ix, iy) = self.bottom_norm_to_img_f32(nx, ny);
         (
             self.client.x + ix.round() as i32,
             self.client.y + iy.round() as i32,
@@ -235,6 +277,29 @@ impl UiCanvasRect {
             (nr[3] * self.ui_h) / chf,
         ]
     }
+
+    pub fn top_ui_norm_rect_to_client_norm(&self, nr: [f32; 4], cw: u32, ch: u32) -> [f32; 4] {
+        let cwf = cw.max(1) as f32;
+        let chf = ch.max(1) as f32;
+        [
+            (self.ui_x + nr[0] * self.ui_w) / cwf,
+            (nr[1] * self.ui_h) / chf,
+            (nr[2] * self.ui_w) / cwf,
+            (nr[3] * self.ui_h) / chf,
+        ]
+    }
+
+    pub fn bottom_ui_norm_rect_to_client_norm(&self, nr: [f32; 4], cw: u32, ch: u32) -> [f32; 4] {
+        let cwf = cw.max(1) as f32;
+        let chf = ch.max(1) as f32;
+        let y0 = self.client.h as f32 - (1.0 - nr[1]) * self.ui_h;
+        [
+            (self.ui_x + nr[0] * self.ui_w) / cwf,
+            y0 / chf,
+            (nr[2] * self.ui_w) / cwf,
+            (nr[3] * self.ui_h) / chf,
+        ]
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -243,6 +308,8 @@ pub struct MinigameSessionConfig {
     pub mode: MinigameRunMode,
     pub capture_backend: String,
     pub coffee_qte_lead_ms: u32,
+    pub redvine_dir: std::path::PathBuf,
+    pub redvine_deck: usize,
     pub hotkey_toggle: String,
     pub hotkey_stop: String,
 }
@@ -278,6 +345,10 @@ impl MinigameManager {
         self.active.load(Ordering::SeqCst)
     }
 
+    pub fn redvine_active(&self) -> bool {
+        self.is_active() && self.last_status.lock().is_ok_and(|s| s.active && s.game == MinigameKind::RedVine)
+    }
+
     pub fn overlay_snapshot(&self) -> MinigameOverlayPayload {
         self.last_overlay
             .lock()
@@ -296,7 +367,7 @@ impl MinigameManager {
         if !self.is_active() {
             st.active = false;
             st.game = default_game;
-            st.mode = default_mode;
+            st.mode = if default_game == MinigameKind::RedVine { MinigameRunMode::VisualHint } else { default_mode };
         }
         st.privilege = priv_st;
         st
@@ -336,7 +407,7 @@ impl MinigameManager {
 
     pub fn start_session<FOverlay, FStatus, FDone>(
         &self,
-        cfg: MinigameSessionConfig,
+        mut cfg: MinigameSessionConfig,
         on_overlay: FOverlay,
         on_status: FStatus,
         on_done: FDone,
@@ -348,7 +419,10 @@ impl MinigameManager {
         FDone: Fn(StopReason, ScreenRect) + Send + 'static,
     {
         if cfg.game == MinigameKind::RedVine {
-            return Err("「红藤秘弈」规划在二期交付，当前一期仅开放「咖啡工坊」辅助与自动化".to_string());
+            cfg.mode = MinigameRunMode::VisualHint;
+            if !redvine::ocr::ready(&cfg.redvine_dir) {
+                return Err("请在小游戏面板安装红藤离线识别组件".into());
+            }
         }
 
         let mut worker = self.worker.try_lock().map_err(|_| "小游戏辅助正在启动")?;
@@ -378,7 +452,7 @@ impl MinigameManager {
             active: true,
             game: cfg.game,
             mode: cfg.mode,
-            phase_label: "正在识别咖啡工坊...".to_string(),
+            phase_label: if cfg.game == MinigameKind::RedVine { "红藤秘弈" } else { "正在识别咖啡工坊..." }.to_string(),
             summary: if cfg.mode == MinigameRunMode::AutoExecute {
                 format!(
                     "自动执行已启动（{} / {} / 移动鼠标即可急停）",
@@ -402,9 +476,9 @@ impl MinigameManager {
         let last_status = self.last_status.clone();
 
         let handle = std::thread::Builder::new()
-            .name("sp-minigame-coffee".to_string())
+            .name(format!("sp-minigame-{}",cfg.game.as_str()))
             .spawn(move || {
-                let stop_reason = run_coffee_worker_loop(
+                let stop_reason = run_worker_loop(
                     cfg.clone(),
                     game_hwnd,
                     client_rect,
@@ -417,8 +491,9 @@ impl MinigameManager {
                 );
 
                 // Live tracking is suspended until this flag clears. Shut down
-                // this capture stream before the tracker can resume and reuse it.
+                // this capture stream and persistent GDI surface before resuming.
                 wgc_capture::release_wgc_session();
+                release_thread_gdi_surface();
                 active_flag.store(false, Ordering::SeqCst);
                 let reason_text = stop_reason.as_message().to_string();
                 let manual_stop = matches!(
@@ -442,6 +517,7 @@ impl MinigameManager {
                     ],
                     annotations: Vec::new(),
                     qte_telemetry: None,
+                    redvine: None,
                 };
                 if let Ok(mut g) = last_overlay.lock() {
                     *g = hide_overlay.clone();
@@ -514,7 +590,7 @@ pub fn diagnose_coffee_snapshot(capture_backend: &str) -> Result<MinigameDiagnos
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_coffee_worker_loop<FOverlay, FStatus>(
+fn run_worker_loop<FOverlay, FStatus>(
     cfg: MinigameSessionConfig,
     game_hwnd: isize,
     initial_rect: ScreenRect,
@@ -531,12 +607,16 @@ where
 {
     let mut last_status_summary = String::new();
     let mut last_phase = String::new();
+    let mut last_emitted_overlay: Option<MinigameOverlayPayload> = None;
     let privilege = check_input_privilege_compat(game_hwnd);
     let mut emit = |payload: MinigameOverlayPayload| {
-        if let Ok(mut g) = last_overlay.lock() {
-            *g = payload.clone();
+        if last_emitted_overlay.as_ref() != Some(&payload) {
+            last_emitted_overlay = Some(payload.clone());
+            if let Ok(mut g) = last_overlay.lock() {
+                *g = payload.clone();
+            }
+            on_overlay(payload.clone());
         }
-        on_overlay(payload.clone());
         if last_status_summary != payload.summary || last_phase != payload.phase_label {
             last_status_summary = payload.summary.clone();
             last_phase = payload.phase_label.clone();
@@ -557,6 +637,9 @@ where
     };
     let mut guard = SafetyGuard::new(stop_flag, emergency_flag, game_hwnd, false)
         .with_client_width(initial_rect.w);
+    if cfg.game == MinigameKind::RedVine {
+        return redvine::drive(&cfg, &mut guard, &mut emit).err().unwrap_or(StopReason::SceneExited);
+    }
     let mut exec = InputExecutor::new();
     let result = drive_coffee(&cfg, initial_rect, &mut guard, &mut exec, &mut emit);
     if let Err(reason) = exec.release() {
@@ -583,6 +666,7 @@ fn overlay(
         client_rect: [rect.x, rect.y, rect.w as i32, rect.h as i32],
         annotations: Vec::new(),
         qte_telemetry: None,
+        redvine: None,
     }
 }
 
@@ -591,6 +675,7 @@ struct Frames {
     seq: u64,
     last_good: Instant,
     use_gdi: bool,
+    last_was_gdi: bool,
 }
 
 impl Frames {
@@ -620,7 +705,7 @@ impl Frames {
         let mut timestamp = None;
         if !self.use_gdi && decision.backend.is_wgc() {
             match wgc_capture::wait_next_wgc_crop_rgba(
-                hwnd, rect, decision.hdr_info, self.seq, Duration::from_millis(28), buf,
+                hwnd, rect, decision.hdr_info, self.seq, Duration::from_millis(20), buf,
             ) {
                 Ok(Some(meta)) => {
                     self.seq = meta.seq;
@@ -634,10 +719,12 @@ impl Frames {
                 }
             }
         }
-        if self.use_gdi || !decision.backend.is_wgc() {
+        let using_gdi = self.use_gdi || !decision.backend.is_wgc();
+        self.last_was_gdi = using_gdi;
+        if using_gdi {
             if !is_window_foreground(hwnd) { return Err(StopReason::FocusLost); }
             let start = Instant::now();
-            if capture_rect_rgba_reuse(rect, buf).is_ok() {
+            if capture_rect_rgba_reuse_persistent(rect, buf).is_ok() {
                 timestamp = Some(start);
             }
         }
@@ -671,21 +758,21 @@ fn drive_coffee(
     }
 
     let origin = Instant::now();
-    let mut frames = Frames { seq: 0, last_good: origin, use_gdi: false };
+    let mut frames = Frames { seq: 0, last_good: origin, use_gdi: false, last_was_gdi: false };
     let mut flow = CoffeeFlow::default();
     let mut matcher = CoffeeMatcher::new();
     let mut buf = None;
     let mut unknown_since = None;
     let mut outside_since = None;
     let mut seen = false;
+    let mut last_scene_sig: Option<[u8; 96]> = None;
     loop {
+        let iter_start = Instant::now();
         guard.check()?;
         if !is_window_foreground(hwnd) { return Err(StopReason::FocusLost); }
-        let info = inspect_game_window(None, |_, _| None)
-            .filter(|w| !w.is_iconic && !w.is_fallback_fg && w.hwnd == hwnd)
-            .ok_or(StopReason::GameClosed)?;
-        if rect != info.client_rect {
-            rect = info.client_rect;
+        let cur_rect = query_game_client_rect(hwnd).ok_or(StopReason::GameClosed)?;
+        if rect != cur_rect {
+            rect = cur_rect;
             *guard = guard.clone().with_client_width(rect.w);
             flow.break_streak();
         }
@@ -694,7 +781,7 @@ fn drive_coffee(
             if frames.last_good.elapsed() > Duration::from_millis(250) {
                 flow.break_streak();
             }
-            guard.interruptible_sleep(Duration::from_millis(35))?;
+            guard.interruptible_sleep(Duration::from_millis(12))?;
             continue;
         };
         let img = buf.as_ref().ok_or(StopReason::CaptureStalled)?;
@@ -720,7 +807,23 @@ fn drive_coffee(
             seen = true;
         }
         let action = if auto {
-            let q = Queue::read(img, &canvas, &matcher, &a, flow.awaiting_delivery());
+            let mut q = Queue::read(img, &canvas, &matcher, &a, flow.watch_transition());
+            let sig = coffee::scene_liveness_signature(img, &canvas);
+            let moved = match last_scene_sig.as_ref() {
+                None => {
+                    last_scene_sig = Some(sig);
+                    false
+                }
+                Some(prev) => {
+                    if coffee::scene_signature_changed(prev, &sig) {
+                        last_scene_sig = Some(sig);
+                        true
+                    } else {
+                        false
+                    }
+                }
+            };
+            q.live_frame = moved;
             if captured.elapsed() > Duration::from_millis(300) {
                 return Err(StopReason::CaptureStalled);
             }
@@ -736,11 +839,13 @@ fn drive_coffee(
         if matches!(action, Action::Heat | Action::Froth) {
             run_meter(cfg, &canvas, &mut a, &mut frames, guard, exec, emit)?;
             frames.last_good = Instant::now();
+            last_scene_sig = None;
             flow.meter_finished(origin.elapsed().as_millis() as u64);
-            guard.interruptible_sleep(Duration::from_millis(30))?;
+            guard.interruptible_sleep(Duration::from_millis(20))?;
             continue;
         }
         let waiting = auto && action == Action::Wait;
+        let show_active = !waiting || (auto && flow.is_choosing(a.page));
         let summary = match action {
             Action::Select(item) => format!("正在选择：{}", item.label_zh()),
             Action::Next => "正在进入下一步".to_string(),
@@ -749,32 +854,48 @@ fn drive_coffee(
         };
         let phase = if flow.retrying() {
             "重新核对配方，重做一次"
-        } else if waiting && seen {
+        } else if !show_active && seen {
             "核对中"
         } else {
             a.page.label_zh()
         };
         let mut notice = overlay(cfg, rect, phase, summary);
-        if !waiting {
+        if show_active {
+            if auto {
+                flow.apply_active_overlay(&mut a);
+            }
             notice.annotations = build_coffee_annotations(&a, &canvas, rect.w, rect.h);
         }
         emit(notice);
-        match action {
+        let acted = match action {
             Action::Select(item) => {
                 let (x, y) = item.tile_icon_center();
-                let (sx, sy) = canvas.norm_to_screen_px(x, y);
+                let (sx, sy) = canvas.top_norm_to_screen_px(x, y);
                 exec.move_and_click(sx, sy, None, guard)?;
                 frames.last_good = Instant::now();
+                true
             }
             Action::Next => {
                 let [x, y, w, h] = NEXT_BTN_NORM_RECT;
-                let (sx, sy) = canvas.norm_to_screen_px(x + w * 0.5, y + h * 0.5);
+                let (sx, sy) = canvas.bottom_norm_to_screen_px(x + w * 0.5, y + h * 0.5);
                 exec.move_and_click(sx, sy, Some(canvas.norm_to_screen_px(0.5, 0.5)), guard)?;
                 frames.last_good = Instant::now();
+                true
             }
-            _ => {}
+            _ => false,
+        };
+        let sleep_dur = if !auto {
+            Duration::from_millis(95).saturating_sub(iter_start.elapsed())
+        } else if acted {
+            Duration::from_millis(16)
+        } else {
+            Duration::from_millis(16)
+                .saturating_sub(iter_start.elapsed())
+                .max(Duration::from_millis(if frames.last_was_gdi { 8 } else { 4 }))
+        };
+        if !sleep_dur.is_zero() {
+            guard.interruptible_sleep(sleep_dur)?;
         }
-        guard.interruptible_sleep(Duration::from_millis(if auto { 65 } else { 95 }))?;
     }
 }
 
@@ -931,12 +1052,25 @@ mod tests {
         let (sx, sy) = uw21.norm_to_screen_px(0.5, 0.5);
         assert_eq!(sx, 100 + 1720);
         assert_eq!(sy, 50 + 720);
+        assert_eq!(std1080.top_norm_to_screen_px(0.784, 0.2507), std1080.norm_to_screen_px(0.784, 0.2507));
+        assert_eq!(std1080.bottom_norm_to_screen_px(0.859, 0.918), std1080.norm_to_screen_px(0.859, 0.918));
+        assert_eq!(uw21.top_norm_to_screen_px(0.784, 0.2507), uw21.norm_to_screen_px(0.784, 0.2507));
+        assert_eq!(uw21.bottom_norm_to_screen_px(0.859, 0.918), uw21.norm_to_screen_px(0.859, 0.918));
+
+        // 16:10 (2560x1600): top-pinned queue/grid, center-pinned gauges, bottom-pinned Next button.
+        let r1610 = UiCanvasRect::from_client_rect(ScreenRect { x: 0, y: 0, w: 2560, h: 1600 });
+        assert!((r1610.ui_w - 2560.0).abs() < 0.5);
+        assert!((r1610.ui_h - 1440.0).abs() < 0.5);
+        assert!((r1610.ui_y - 80.0).abs() < 0.5);
+        assert!((r1610.top_norm_to_img_f32(0.784, 0.3182).1 - 458.2).abs() < 1.0);
+        assert!((r1610.norm_to_img_f32(0.6655, 0.5).1 - 800.0).abs() < 1.0);
+        assert!((r1610.bottom_norm_to_img_f32(0.859, 0.890).1 - 1441.6).abs() < 1.0);
     }
 
     #[test]
     fn queued_or_repeated_frames_never_advance_and_a_stuck_capture_times_out() {
         let now = Instant::now();
-        let mut frames = Frames { seq: 0, last_good: now - Duration::from_millis(200), use_gdi: false };
+        let mut frames = Frames { seq: 0, last_good: now - Duration::from_millis(200), use_gdi: false, last_was_gdi: false };
         assert_eq!(frames.accept(Some(now - Duration::from_millis(130)), true), Ok(None));
         assert_eq!(frames.accept(Some(now), true), Ok(Some(now)));
         assert_eq!(frames.accept(Some(now), false), Ok(None));

@@ -326,6 +326,19 @@
 
 ---
 
+## 红藤秘弈 Copilot（测试版）
+
+1. 在「小游戏助手 → 红藤秘弈」选择本局牌组。首次下载识别组件约 91 MB，按钮底边显示进度。程序优先直连，失败时自动尝试备用源及系统代理，校验通过后可离线使用。
+2. 进入牌桌后按 `Alt + G`。绿色框选要出的牌，橙色框选要弃的牌，减号表示取消选中。蓝框提示用印，金框提示商店操作。知情者按编号从上到下排列。
+3. HUD 显示算分、还差多少分及备选方案。按住 `Alt` 可以移动 HUD。遇到不认识的图标，按提示悬停查看详情。再按 `Alt + G` 停止。
+4. 「桌边服务」会显示推荐商品、价格和预计余额。助手会核对商品、实际余额及持有数量，按实际购买更新牌型等级、知情者和火漆印章。若提示等级待确认，选中提示的牌，等游戏显示牌型等级后再出牌。
+
+红藤只显示建议。尽量从首回合开始，便于跟踪剩余牌库、强化和成长。中途启动、随机效果和未核实的牌型等级会影响估分。弃牌和商店建议基于抽样，无法保证整局最优。
+
+停止后可展开「本地学习库」查看图案确认状态、词条和出场或使用次数。程序仅在本机处理画面，将图案特征和操作、结算记录写入数据目录下的 `redvine/redvine.sqlite3`。普通安装的数据目录为 `%APPDATA%\com.silverpalace.mapcompanion`。图案经不同回合或会话重复确认后才用于跨局识别，出现冲突时停用该学习样本。
+
+识别组件来自 [PaddleOCR](https://huggingface.co/PaddlePaddle/PP-OCRv5_mobile_rec_onnx) 和 [Microsoft ONNX Runtime](https://github.com/microsoft/onnxruntime/releases/tag/v1.24.4)，下载时校验 SHA-256。牌型、牌组及词条参考[红藤秘弈资料库](https://silverpalace.life/zh-hans/database/scarlet-gambit/)和[白银之城 Wiki](https://sp.csxylic.com/city-affairs/scarlet-gambit/)，数值以游戏实际结算为准。
+
 ## 快捷键与常用操作
 
 > 所有全局快捷键都能在右上角 **「设置 → 快捷键与外观」** 里点击直接按键重录。
@@ -334,6 +347,7 @@
 | :--- | :--- |
 | `Alt + M` | 展开大地图并居中人物 / 收起为悬浮小地图（或小浮球）并把焦点还给游戏 |
 | `Alt + S` | 游戏里按 `M` 打开大地图后，一键对齐视角并校准位置 |
+| `Alt + G` / `Alt + F10` | 启停所选小游戏助手 / 急停 |
 | `Alt + N` | 一键找当前城区最近的未收集品并开启追踪指路 |
 | `Alt + Q` | 按住瞬时快览当前追踪目标或附近点位的实景攻略大图与密码，松手隐藏（可在设置切为按一下开关） |
 | `Alt + 1~5` / `Alt + X` | 靠近提醒弹出时标完对应条目 / 5 秒内撤销 |
@@ -440,6 +454,14 @@ cargo test --manifest-path src-tauri/Cargo.toml
 node scripts/test-frontend-integrity.mjs
 node scripts/test-all-markers-and-features.mjs
 ```
+
+红藤的额外测试通过 `cargo test --manifest-path src-tauri/Cargo.toml --lib redvine::tests::<测试名> -- --ignored` 单独运行。将 `REDVINE_REPLAY` 指向临时目录，识别文件可放在该目录或其 `install` 子目录。
+
+- `resource_install_and_reopen` 把缺少的组件下载到 `install`，验证进度、校验和重复加载。
+- `table_service` 另需将 `REDVINE_SHOP` 指向余额 24、含两瓶烟熏拉格、亲与爱和机遇的桌边服务截图。
+- `video_ocr` 读取临时目录中的两组帧。
+
+回放使用原始 76 秒简中录像，每组 152 张 JPEG，保留原分辨率。FFmpeg 第一组使用 `-vf "fps=2" -q:v 1 f%03d.jpg`，第二组使用 `-vf "fps=10,select=eq(mod(n\,5)\,3)" -fps_mode vfr -q:v 1 g%03d.jpg`。测试使用内存数据库，原始录像、帧和模型均不入库。
 
 </details>
 

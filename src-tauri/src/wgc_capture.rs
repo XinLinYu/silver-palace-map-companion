@@ -992,9 +992,10 @@ mod win_impl {
             *dst_buf = Some(resampled);
         }
 
-        // Release large staging textures immediately (e.g. full-screen 4K Alt+S) so VRAM stays lean,
-        // keeping only compact minimap ROI staging textures cached at 8 Hz.
-        if (copy_w as usize) * (copy_h as usize) > 512 * 512 {
+        // Release large one-shot staging textures (e.g. full-screen 4K Alt+S) so VRAM stays lean,
+        // while keeping active streaming sessions (`wait_after_seq.is_some()`, e.g. minigame loop)
+        // cached until `release_wgc_session()` tears down the session.
+        if wait_after_seq.is_none() && (copy_w as usize) * (copy_h as usize) > 512 * 512 {
             session.staging = None;
         }
 
