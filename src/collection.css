@@ -390,3 +390,124 @@
   .sp-account strong { font-size: 15.5px; }
   .sp-qr { width: 152px; height: 152px; }
 }
+
+/* Minigame Assist Panel */
+.mg-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.mg-label,
+.mg-label-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12.5px;
+  color: var(--ink-secondary);
+}
+.mg-hint {
+  font-size: 12px;
+  color: var(--ink-muted);
+  line-height: 1.45;
+}
+.mg-range {
+  width: 100%;
+}
+.mg-status-card,
+.mg-note-card,
+.mg-diag-card,
+.mg-risk-box {
+  padding: 9px 11px;
+  border-radius: 8px;
+  background: var(--bg-surface);
+  border: 1px solid var(--hairline);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.mg-status-card.is-running {
+  border-color: var(--accent-ring);
+  background: var(--accent-soft);
+}
+.mg-status-head,
+.mg-diag-line {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 13px;
+}
+.mg-badge {
+  font-size: 11px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--bg-elevated);
+  color: var(--ink-secondary);
+}
+.mg-badge.is-running {
+  background: var(--accent);
+  color: #fff;
+}
+.mg-status-summary,
+.mg-diag-sub,
+.mg-note-card p,
+.mg-risk-box p {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--ink-secondary);
+  line-height: 1.45;
+}
+.mg-risk-box {
+  border-color: rgba(245, 158, 11, 0.55);
+  background: rgba(245, 158, 11, 0.08);
+}
+.mg-risk-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: #f59e0b;
+  font-size: 13px;
+}
+.mg-priv-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 9px;
+  border-radius: 8px;
+  font-size: 12px;
+  border: 1px solid var(--hairline);
+  background: var(--bg-surface);
+  color: var(--ink-secondary);
+}
+.mg-priv-row.is-ok {
+  border-color: rgba(16, 185, 129, 0.35);
+  color: #10b981;
+}
+.mg-priv-row.is-danger {
+  border-color: rgba(239, 68, 68, 0.45);
+  color: var(--danger);
+}
+.mg-icon-btn {
+  flex: none;
+  width: 28px;
+  min-height: 28px !important;
+  padding: 0 !important;
+}
+.mg-diag-items {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.mg-diag-items span {
+  font-size: 11.5px;
+  padding: 2px 7px;
+  border-radius: 6px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--hairline);
+}
+.mg-hotkey-foot {
+  font-size: 11.5px;
+  color: var(--ink-muted);
+  line-height: 1.45;
+}

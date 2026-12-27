@@ -1,6 +1,7 @@
 mod crystals;
 pub mod diagnostics;
 pub mod hotkey_win32;
+pub mod minigame;
 pub mod minimap_tracker;
 pub mod navigation;
 mod routes;
@@ -355,6 +356,12 @@ pub struct AppState {
     pub selftest_mode: bool,
     pub selftest_overlay_lock: AtomicBool,
     pub upgraded_from_version: Option<String>,
+    pub minigame: minigame::MinigameManager,
+    pub minigame_overlay_visible: AtomicBool,
+    pub minigame_overlay_rect: Mutex<Option<WindowRect>>,
+    pub minigame_notice_seq: AtomicU64,
+    pub minigame_uac_busy: AtomicBool,
+    pub minigame_verify_mode: AtomicBool,
 }
 
 impl AppState {
@@ -4492,7 +4499,10 @@ fn start_minimap_tracker_loop(app: AppHandle) {
             loop {
                 let tick_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> u64 {
                     let state = app.state::<AppState>();
-                    if state.selftest_mode || state.transition_busy.load(Ordering::Relaxed) {
+                    if state.selftest_mode
+                        || state.transition_busy.load(Ordering::Relaxed)
+                        || state.minigame.is_active()
+                    {
                         return 320;
                     }
 
@@ -7260,6 +7270,16 @@ fn update_config(
         let (_, canonical) = validate_primary_hotkey_spec(raw_peek)?;
         patch.hotkey_quick_peek = Some(canonical);
     }
+    if let Some(ref raw_mg_toggle) = patch.hotkey_minigame_toggle {
+        let (_, canonical) = validate_primary_hotkey_spec(raw_mg_toggle)?;
+        patch.hotkey_minigame_toggle = Some(canonical);
+    }
+    if let Some(ref raw_mg_stop) = patch.hotkey_minigame_stop {
+        let (_, canonical) = validate_primary_hotkey_spec(raw_mg_stop)?;
+        patch.hotkey_minigame_stop = Some(canonical);
+    }
+    let minigame_hk_changed =
+        patch.hotkey_minigame_toggle.is_some() || patch.hotkey_minigame_stop.is_some();
 
     let next_toggle = patch
         .hotkey_toggle
@@ -7339,6 +7359,22 @@ fn update_config(
     cfg.apply_patch(patch);
     sync_config_hot_flags(&state, cfg);
     save_config(&state.data_dir, cfg)?;
+
+    if minigame_hk_changed || hotkeys_changed {
+        let stop_opt = if state.minigame.is_active() {
+            Some(cfg.hotkey_minigame_stop.as_str())
+        } else {
+            None
+        };
+        if let Ok(hk) = state.hotkeys.lock() {
+            if let Some(ctrl) = hk.as_ref() {
+                let (_, armed) = ctrl.sync_minigame_hotkeys(Some(&cfg.hotkey_minigame_toggle), stop_opt);
+                if stop_opt.is_some() && !armed {
+                    state.minigame.request_stop(true);
+                }
+            }
+        }
+    }
 
     if route_changed {
         refresh_pack_route(&state, cfg);
@@ -8023,6 +8059,9 @@ fn clear_diagnostic_preview_cache(state: State<'_, AppState>) {
 
 #[tauri::command]
 fn set_hotkey_recording_suspended(state: State<'_, AppState>, suspended: bool) {
+    if suspended && state.minigame.is_active() {
+        state.minigame.request_stop(true);
+    }
     if let Ok(hk) = state.hotkeys.lock() {
         if let Some(ctrl) = hk.as_ref() {
             ctrl.set_suspended(suspended);
@@ -8049,7 +8088,16 @@ fn probe_primary_hotkey(
         }
     };
 
-    let (saved_toggle, saved_sync, saved_find, saved_peek, hud_enabled, hud_mod) = state
+    let (
+        saved_toggle,
+        saved_sync,
+        saved_find,
+        saved_peek,
+        saved_mg_toggle,
+        saved_mg_stop,
+        hud_enabled,
+        hud_mod,
+    ) = state
         .config
         .lock()
         .map(|c| {
@@ -8058,6 +8106,8 @@ fn probe_primary_hotkey(
                 c.hotkey_sync.clone(),
                 c.hotkey_find_nearest.clone(),
                 c.hotkey_quick_peek.clone(),
+                c.hotkey_minigame_toggle.clone(),
+                c.hotkey_minigame_stop.clone(),
                 c.hud_hotkey_enabled,
                 c.hud_hotkey_modifier.clone(),
             )
@@ -8068,6 +8118,8 @@ fn probe_primary_hotkey(
                 "Alt+S".to_string(),
                 "Alt+N".to_string(),
                 "Alt+Q".to_string(),
+                "Alt+G".to_string(),
+                "Alt+F10".to_string(),
                 true,
                 "Alt".to_string(),
             )
@@ -8085,6 +8137,12 @@ fn probe_primary_hotkey(
     }
     if role != "quickPeek" {
         peers.push(("攻略大图快览", saved_peek));
+    }
+    if role != "minigameToggle" {
+        peers.push(("小游戏辅助启停", saved_mg_toggle));
+    }
+    if role != "minigameStop" {
+        peers.push(("小游戏自动执行急停", saved_mg_stop));
     }
     if let Some(explicit_peer) = peer_spec.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         peers.push(("其他快捷键", explicit_peer.to_string()));
@@ -9517,10 +9575,723 @@ fn selftest_seed_live_pose(
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MinigameOverlayBootstrapPayload {
+    pub theme_mode: String,
+    pub accent_preset: String,
+    pub locale: String,
+    pub payload: minigame::MinigameOverlayPayload,
+}
+
+#[cfg(windows)]
+fn set_window_capture_excluded(win: &tauri::WebviewWindow, excluded: bool) -> bool {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
+    };
+    let Ok(hwnd) = win.hwnd() else {
+        return false;
+    };
+    let affinity = if excluded {
+        WDA_EXCLUDEFROMCAPTURE
+    } else {
+        WDA_NONE
+    };
+    unsafe { SetWindowDisplayAffinity(hwnd.0 as HWND, affinity) != 0 }
+}
+
+#[cfg(not(windows))]
+fn set_window_capture_excluded(_win: &tauri::WebviewWindow, _excluded: bool) -> bool {
+    false
+}
+
+fn sync_minigame_overlay_window(app: &AppHandle, payload: &minigame::MinigameOverlayPayload) {
+    let _ = app.emit_to("minigame", "minigame-overlay-update", payload.clone());
+    let active = payload.active;
+    let rect = WindowRect {
+        x: payload.client_rect[0],
+        y: payload.client_rect[1],
+        width: payload.client_rect[2].max(320) as u32,
+        height: payload.client_rect[3].max(180) as u32,
+    };
+    let app_c = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        let st = app_c.state::<AppState>();
+        let aot = st.cfg_always_on_top.load(Ordering::Relaxed);
+        let verify_mode = st.minigame_verify_mode.load(Ordering::Relaxed);
+        if let Some(win) = app_c.get_webview_window("minigame") {
+            if active {
+                let was_visible = st.minigame_overlay_visible.swap(true, Ordering::SeqCst);
+                let rect_changed = st
+                    .minigame_overlay_rect
+                    .lock()
+                    .ok()
+                    .map(|mut g| {
+                        let changed = g.as_ref() != Some(&rect);
+                        if changed {
+                            *g = Some(rect.clone());
+                        }
+                        changed
+                    })
+                    .unwrap_or(true);
+                if !was_visible || rect_changed {
+                    disable_dwm_transitions(&win);
+                    apply_hud_window_rect_no_activate(&win, &rect, aot);
+                }
+                if !was_visible {
+                    if !verify_mode {
+                        let _ = set_window_capture_excluded(&win, true);
+                    }
+                    let _ = win.set_ignore_cursor_events(true);
+                    show_hud_window_no_activate(&win, true, aot);
+                    let _ = win.set_ignore_cursor_events(true);
+                }
+            } else {
+                st.minigame_overlay_visible.store(false, Ordering::SeqCst);
+                if let Ok(mut g) = st.minigame_overlay_rect.lock() {
+                    *g = None;
+                }
+                hide_hud_window_cleanly(&win);
+            }
+        }
+    });
+}
+
+fn resolve_notice_overlay_rect(app: &AppHandle, preferred: Option<ScreenRect>) -> [i32; 4] {
+    if let Some(r) = preferred {
+        return [r.x, r.y, r.w.max(320) as i32, r.h.max(180) as i32];
+    }
+    if let Some(info) = inspect_game_window(None, |_, _| None) {
+        let r = info.client_rect;
+        return [r.x, r.y, r.w.max(320) as i32, r.h.max(180) as i32];
+    }
+    if let Some(win) = app.get_webview_window("minigame") {
+        if let Ok(Some(mon)) = win.primary_monitor() {
+            let pos = mon.position();
+            let sz = mon.size();
+            return [pos.x, pos.y, sz.width.max(640) as i32, sz.height.max(360) as i32];
+        }
+    }
+    [0, 0, 1280, 720]
+}
+
+fn show_minigame_overlay_notice(
+    app: &AppHandle,
+    preferred_rect: Option<ScreenRect>,
+    phase_label: String,
+    reason: String,
+    duration_ms: u64,
+) {
+    let state = app.state::<AppState>();
+    let cfg = snapshot_config(&state);
+    let seq = state.minigame_notice_seq.fetch_add(1, Ordering::SeqCst) + 1;
+    if !find_game_window_hwnd().is_some_and(minigame::input_exec::is_window_foreground) {
+        let mut hidden = state.minigame.overlay_snapshot();
+        hidden.active = false;
+        sync_minigame_overlay_window(app, &hidden);
+        return;
+    }
+    let client_rect = resolve_notice_overlay_rect(app, preferred_rect);
+    let payload = minigame::MinigameOverlayPayload {
+        active: true,
+        game: minigame::MinigameKind::parse(&cfg.minigame_selected),
+        mode: minigame::MinigameRunMode::parse(
+            &cfg.minigame_mode,
+            cfg.minigame_auto_risk_accepted,
+        ),
+        phase_label,
+        summary: reason.clone(),
+        hotkey_toggle: cfg.hotkey_minigame_toggle.clone(),
+        hotkey_stop: cfg.hotkey_minigame_stop.clone(),
+        stop_reason: Some(reason),
+        client_rect,
+        annotations: Vec::new(),
+        qte_telemetry: None,
+    };
+    sync_minigame_overlay_window(app, &payload);
+
+    let app_hide = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(duration_ms)).await;
+        let st = app_hide.state::<AppState>();
+        if !st.minigame.is_active() && st.minigame_notice_seq.load(Ordering::SeqCst) == seq {
+            let mut hide_payload = payload;
+            hide_payload.active = false;
+            sync_minigame_overlay_window(&app_hide, &hide_payload);
+        }
+    });
+}
+
+fn release_hotkeys_and_exit_soon(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    if let Ok(mut hk) = state.hotkeys.lock() {
+        *hk = None;
+    }
+    let app_exit = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(90)).await;
+        app_exit.exit(0);
+    });
+}
+
+async fn request_uac_relaunch_internal(
+    app: &AppHandle,
+    resume_game: Option<String>,
+) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    if state
+        .minigame_uac_busy
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Err("正在等待管理员权限授权，请先确认系统 UAC 弹窗".to_string());
+    }
+
+    let res = tokio::task::spawn_blocking(move || {
+        minigame::input_exec::relaunch_self_as_admin(resume_game.as_deref())
+    })
+    .await
+    .map_err(|e| format!("拉起管理员授权异常: {}", e))?;
+
+    match res {
+        Ok(()) => {
+            release_hotkeys_and_exit_soon(app);
+            Ok(())
+        }
+        Err(err) => {
+            state.minigame_uac_busy.store(false, Ordering::SeqCst);
+            Err(err)
+        }
+    }
+}
+
+fn sync_minigame_hotkeys_now(app: &AppHandle, stop_active: bool) -> bool {
+    let state = app.state::<AppState>();
+    let cfg = snapshot_config(&state);
+    if let Ok(hk) = state.hotkeys.lock() {
+        if let Some(ctrl) = hk.as_ref() {
+            let stop_spec = if stop_active {
+                Some(cfg.hotkey_minigame_stop.as_str())
+            } else {
+                None
+            };
+            return ctrl.sync_minigame_hotkeys(Some(&cfg.hotkey_minigame_toggle), stop_spec).1;
+        }
+    }
+    false
+}
+
+async fn toggle_minigame_internal(
+    app: &AppHandle,
+    override_game: Option<String>,
+    override_mode: Option<String>,
+) -> Result<minigame::MinigameStatusPayload, String> {
+    let state = app.state::<AppState>();
+    let cfg = snapshot_config(&state);
+    let game = minigame::MinigameKind::parse(
+        override_game
+            .as_deref()
+            .unwrap_or(&cfg.minigame_selected),
+    );
+    let mode = minigame::MinigameRunMode::parse(
+        override_mode.as_deref().unwrap_or(&cfg.minigame_mode),
+        cfg.minigame_auto_risk_accepted,
+    );
+
+    // Cancel any previous transient alert hide timer
+    state.minigame_notice_seq.fetch_add(1, Ordering::SeqCst);
+
+    if state.minigame.is_active() {
+        state.minigame.request_stop(false);
+        return Ok(state.minigame.status_snapshot(game, mode));
+    }
+
+    // If AutoExecute is blocked by Windows UIPI (game runs as Administrator while companion is
+    // standard user), immediately trigger standard Windows UAC elevation and auto-resume upon approval.
+    if game == minigame::MinigameKind::Coffee && mode == minigame::MinigameRunMode::AutoExecute {
+        if let Some(game_info) = inspect_game_window(None, |_, _| None).filter(|w| !w.is_fallback_fg) {
+            if !game_info.is_iconic {
+                let priv_st = minigame::input_exec::check_input_privilege_compat(game_info.hwnd);
+                if priv_st.uipi_blocked {
+                    if std::env::args().any(|a| a == "--elevated-relaunch") {
+                        return Err(
+                            "即使以管理员权限运行仍被系统/反作弊拦截自动点击，请切换「纯视觉提示」模式"
+                                .to_string(),
+                        );
+                    }
+                    request_uac_relaunch_internal(app, Some(game.as_str().to_string())).await?;
+                    return Ok(minigame::MinigameStatusPayload {
+                        active: false,
+                        game,
+                        mode,
+                        phase_label: "正在切换至管理员进程...".to_string(),
+                        summary: "已通过 UAC 授权，正在以管理员身份重启并自动开始咖啡工坊"
+                            .to_string(),
+                        last_stop_reason: None,
+                        privilege: priv_st,
+                    });
+                }
+            }
+        }
+    }
+
+    let session_cfg = minigame::MinigameSessionConfig {
+        game,
+        mode,
+        capture_backend: cfg.capture_backend.clone(),
+        coffee_qte_lead_ms: cfg.coffee_qte_lead_ms,
+        hotkey_toggle: cfg.hotkey_minigame_toggle.clone(),
+        hotkey_stop: cfg.hotkey_minigame_stop.clone(),
+    };
+
+    let app_ov = app.clone();
+    let app_st = app.clone();
+    let app_dn = app.clone();
+    let started = state.minigame.start_session(
+        session_cfg,
+        move |payload| {
+            sync_minigame_overlay_window(&app_ov, &payload);
+        },
+        move |status| {
+            let _ = app_st.emit_to("main", "minigame-status-changed", status);
+        },
+        move |stop_reason, rect| {
+            sync_minigame_hotkeys_now(&app_dn, false);
+            use minigame::input_exec::StopReason;
+            match stop_reason {
+                StopReason::UserToggle | StopReason::EmergencyHotkey
+                | StopReason::FocusLost | StopReason::GameClosed => {}
+                StopReason::UipiBlocked => {
+                    show_minigame_overlay_notice(
+                        &app_dn,
+                        Some(rect),
+                        "自动输入被拦截".to_string(),
+                        stop_reason.as_message().to_string(),
+                        6500,
+                    );
+                }
+                _ => {
+                    show_minigame_overlay_notice(
+                        &app_dn,
+                        Some(rect),
+                        if stop_reason.is_pause() { "已暂停" } else { "小游戏辅助已中断" }.to_string(),
+                        stop_reason.as_message().to_string(),
+                        if stop_reason.is_pause() { 6000 } else { 3600 },
+                    );
+                }
+            }
+        },
+        || sync_minigame_hotkeys_now(app, true),
+    ).inspect_err(|_| {
+        if !state.minigame.is_active() {
+            sync_minigame_hotkeys_now(app, false);
+        }
+    })?;
+
+    // If user clicked Start from the main companion window, automatically collapse/return focus
+    // to the game window so both VisualHint and AutoExecute work immediately without Alt+Tab.
+    if let Some(game_hwnd) = find_game_window_hwnd() {
+        let app_f = app.clone();
+        tauri::async_runtime::spawn(async move {
+            let main_visible = app_f
+                .get_webview_window("main")
+                .and_then(|w| w.is_visible().ok())
+                .unwrap_or(false);
+            if main_visible {
+                let _ = switch_mini_pill_mode(app_f.clone(), true, false).await;
+                tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+            }
+            if main_visible && app_f.state::<AppState>().minigame.is_active() {
+                minigame::input_exec::focus_game_window(game_hwnd);
+            }
+        });
+    }
+
+    Ok(started)
+}
+
+fn handle_hotkey_toggle_minigame(app: &AppHandle) {
+    // A global shortcut pressed in a different application must never steal focus.
+    if !app.state::<AppState>().minigame.is_active()
+        && !find_game_window_hwnd().is_some_and(minigame::input_exec::is_window_foreground)
+    {
+        return;
+    }
+    let app_c = app.clone();
+    tauri::async_runtime::spawn(async move {
+        if let Err(err) = toggle_minigame_internal(&app_c, None, None).await {
+            let state = app_c.state::<AppState>();
+            let cfg = snapshot_config(&state);
+            let mut st = state.minigame.status_snapshot(
+                minigame::MinigameKind::parse(&cfg.minigame_selected),
+                minigame::MinigameRunMode::parse(
+                    &cfg.minigame_mode,
+                    cfg.minigame_auto_risk_accepted,
+                ),
+            );
+            st.last_stop_reason = Some(err.clone());
+            st.summary = err.clone();
+            let _ = app_c.emit_to("main", "minigame-status-changed", st);
+            show_minigame_overlay_notice(
+                &app_c,
+                None,
+                "无法启动小游戏辅助".to_string(),
+                err,
+                5500,
+            );
+        }
+    });
+}
+
+fn handle_hotkey_emergency_stop_minigame(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    state.minigame_notice_seq.fetch_add(1, Ordering::SeqCst);
+    // This callback runs on the hotkey thread itself. The worker unregisters on exit.
+    state.minigame.request_stop(true);
+}
+
+#[tauri::command]
+fn get_minigame_status(state: State<'_, AppState>) -> minigame::MinigameStatusPayload {
+    let cfg = snapshot_config(&state);
+    state.minigame.status_snapshot(
+        minigame::MinigameKind::parse(&cfg.minigame_selected),
+        minigame::MinigameRunMode::parse(&cfg.minigame_mode, cfg.minigame_auto_risk_accepted),
+    )
+}
+
+#[tauri::command]
+fn get_minigame_overlay_initial_state(
+    state: State<'_, AppState>,
+) -> MinigameOverlayBootstrapPayload {
+    let cfg = snapshot_config(&state);
+    MinigameOverlayBootstrapPayload {
+        theme_mode: cfg.theme_mode.clone(),
+        accent_preset: cfg.accent_preset.clone(),
+        locale: cfg.locale.clone(),
+        payload: state.minigame.overlay_snapshot(),
+    }
+}
+
+#[tauri::command]
+async fn toggle_minigame_session(
+    app: AppHandle,
+    game: Option<String>,
+    mode: Option<String>,
+) -> Result<minigame::MinigameStatusPayload, String> {
+    toggle_minigame_internal(&app, game, mode).await
+}
+
+#[tauri::command]
+async fn relaunch_as_admin(app: AppHandle) -> Result<(), String> {
+    request_uac_relaunch_internal(&app, None).await
+}
+
+#[tauri::command]
+fn stop_minigame_session(
+    state: State<'_, AppState>,
+) -> minigame::MinigameStatusPayload {
+    state.minigame.request_stop(false);
+    let cfg = snapshot_config(&state);
+    state.minigame.status_snapshot(
+        minigame::MinigameKind::parse(&cfg.minigame_selected),
+        minigame::MinigameRunMode::parse(&cfg.minigame_mode, cfg.minigame_auto_risk_accepted),
+    )
+}
+
+#[tauri::command]
+fn check_minigame_input_privilege() -> minigame::input_exec::InputPrivilegeStatus {
+    let hwnd = find_game_window_hwnd().unwrap_or(0);
+    minigame::input_exec::check_input_privilege_compat(hwnd)
+}
+
+#[tauri::command]
+async fn diagnose_minigame_snapshot(
+    state: State<'_, AppState>,
+) -> Result<minigame::MinigameDiagnosticResult, String> {
+    let backend = snapshot_config(&state).capture_backend.clone();
+    tokio::task::spawn_blocking(move || minigame::diagnose_coffee_snapshot(&backend))
+        .await
+        .map_err(|e| format!("诊断任务异常: {}", e))?
+}
+
+#[cfg(windows)]
+fn run_live_minigame_overlay_verification(app: AppHandle) {
+    use std::ffi::c_void;
+    use std::ptr;
+    use std::sync::atomic::AtomicU32;
+    use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
+    use windows_sys::Win32::Graphics::Gdi::{
+        BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, FillRect, InvalidateRect,
+        UpdateWindow, PAINTSTRUCT,
+    };
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN,
+        MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_VIRTUALDESK, MOUSEINPUT,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetSystemMetrics,
+        GetWindowLongPtrW, PeekMessageW, RegisterClassW, ShowWindow, TranslateMessage, GWL_EXSTYLE,
+        MSG, PM_REMOVE, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+        SM_YVIRTUALSCREEN, SW_SHOWNOACTIVATE, WM_LBUTTONDOWN, WM_PAINT, WNDCLASSW,
+        WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
+    };
+
+    static BACK_CLICKS: AtomicU32 = AtomicU32::new(0);
+
+    unsafe extern "system" fn back_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        if msg == WM_PAINT {
+            let mut ps: PAINTSTRUCT = std::mem::zeroed();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            // Distinct bright crimson BGR: R=224, G=48, B=40
+            let brush = CreateSolidBrush(0x0028_30E0 as COLORREF);
+            let rc = RECT {
+                left: 0,
+                top: 0,
+                right: 760,
+                bottom: 460,
+            };
+            FillRect(hdc, &rc, brush);
+            DeleteObject(brush as *mut c_void);
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+        if msg == WM_LBUTTONDOWN {
+            BACK_CLICKS.fetch_add(1, Ordering::SeqCst);
+            return 0;
+        }
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+
+    // Hide main window so it never interferes with our test patch
+    let app_h = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if let Some(m) = app_h.get_webview_window("main") {
+            let _ = m.hide();
+        }
+    });
+    std::thread::sleep(std::time::Duration::from_millis(600));
+
+    let pump = || unsafe {
+        let mut m: MSG = std::mem::zeroed();
+        while PeekMessageW(&mut m, ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+            TranslateMessage(&m);
+            DispatchMessageW(&m);
+        }
+    };
+
+    unsafe {
+        let cls: Vec<u16> = format!("SpMgBackVerify_{}\0", std::process::id())
+            .encode_utf16()
+            .collect();
+        let mut wc: WNDCLASSW = std::mem::zeroed();
+        wc.lpfnWndProc = Some(back_proc);
+        wc.lpszClassName = cls.as_ptr();
+        RegisterClassW(&wc);
+
+        let back = CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            cls.as_ptr(),
+            cls.as_ptr(),
+            WS_POPUP,
+            120,
+            120,
+            760,
+            460,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null(),
+        );
+        ShowWindow(back, SW_SHOWNOACTIVATE);
+        InvalidateRect(back, ptr::null(), 1);
+        UpdateWindow(back);
+        for _ in 0..8 {
+            pump();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+
+        // Show the REAL Tauri WebView2 "minigame" window covering the exact same rect
+        let payload = minigame::MinigameOverlayPayload {
+            active: true,
+            game: minigame::MinigameKind::Coffee,
+            mode: minigame::MinigameRunMode::VisualHint,
+            phase_label: "Step 1 · 咖啡豆 & 杯型".to_string(),
+            summary: "本页应选：木香型 → 按空格下一步".to_string(),
+            hotkey_toggle: "Alt+G".to_string(),
+            hotkey_stop: "Alt+F10".to_string(),
+            stop_reason: None,
+            client_rect: [120, 120, 760, 460],
+            annotations: vec![minigame::OverlayAnnotation {
+                id: "verify-tile".to_string(),
+                norm_rect: [0.80, 0.25, 0.14, 0.22],
+                kind: "click".to_string(),
+                badge: "1 · 木香型".to_string(),
+                tone: "primary".to_string(),
+                detail: None,
+            }],
+            qte_telemetry: None,
+        };
+        sync_minigame_overlay_window(&app, &payload);
+
+        for _ in 0..45 {
+            pump();
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+
+        // 1. Verify native ExStyle flags on "minigame" window
+        let mut ex_ok = false;
+        if let Some(mg) = app.get_webview_window("minigame") {
+            if let Ok(hwnd) = mg.hwnd() {
+                let ex = GetWindowLongPtrW(hwnd.0 as HWND, GWL_EXSTYLE) as u32;
+                ex_ok = (ex & WS_EX_LAYERED) != 0
+                    && (ex & WS_EX_TRANSPARENT) != 0
+                    && (ex & WS_EX_NOACTIVATE) != 0;
+                println!("VERIFY_EXSTYLE=0x{:08X} ok={}", ex, ex_ok);
+            }
+        }
+
+        // 2. Capture REAL composited desktop right over the overlay center (must be crimson, NOT #0E1015!)
+        let shot = capture_rect_rgba(ScreenRect {
+            x: 120,
+            y: 120,
+            w: 760,
+            h: 460,
+        })
+        .expect("capture desktop over minigame overlay");
+        let center_px = shot.get_pixel(380, 230).0;
+        let transparent_ok = center_px[0] > 180 && center_px[1] < 80 && center_px[2] < 80;
+        println!(
+            "VERIFY_CENTER_RGB=({},{},{}) transparent_ok={}",
+            center_px[0], center_px[1], center_px[2], transparent_ok
+        );
+
+        // Save proof image for visual inspection
+        if let Ok(path) = std::env::var("SP_VERIFY_OVERLAY_OUT") {
+            let _ = shot.save(path);
+        }
+
+        // 3. Send a real click right at the overlay center (500, 350) -> must pass through to `back`!
+        let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1);
+        let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1);
+        let ax = ((((500 - vx) as f64) * 65535.0) / ((vw - 1).max(1) as f64)).round() as i32;
+        let ay = ((((350 - vy) as f64) * 65535.0) / ((vh - 1).max(1) as f64)).round() as i32;
+        let inputs = [
+            INPUT {
+                r#type: INPUT_MOUSE,
+                Anonymous: INPUT_0 {
+                    mi: MOUSEINPUT {
+                        dx: ax,
+                        dy: ay,
+                        mouseData: 0,
+                        dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            },
+            INPUT {
+                r#type: INPUT_MOUSE,
+                Anonymous: INPUT_0 {
+                    mi: MOUSEINPUT {
+                        dx: 0,
+                        dy: 0,
+                        mouseData: 0,
+                        dwFlags: MOUSEEVENTF_LEFTDOWN,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            },
+            INPUT {
+                r#type: INPUT_MOUSE,
+                Anonymous: INPUT_0 {
+                    mi: MOUSEINPUT {
+                        dx: 0,
+                        dy: 0,
+                        mouseData: 0,
+                        dwFlags: MOUSEEVENTF_LEFTUP,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            },
+        ];
+        SendInput(3, inputs.as_ptr(), std::mem::size_of::<INPUT>() as i32);
+        for _ in 0..12 {
+            pump();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let clicks = BACK_CLICKS.load(Ordering::SeqCst);
+        let clickthrough_ok = clicks >= 1;
+        println!(
+            "VERIFY_CLICKTHROUGH_HITS={} clickthrough_ok={}",
+            clicks, clickthrough_ok
+        );
+
+        // 4. Verify WDA_EXCLUDEFROMCAPTURE hides the overlay from GDI BitBlt self-capture
+        let mut excl_ok = false;
+        if let Some(mg) = app.get_webview_window("minigame") {
+            let set_ok = set_window_capture_excluded(&mg, true);
+            for _ in 0..8 {
+                pump();
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            if set_ok {
+                if let Ok(shot2) = capture_rect_rgba(ScreenRect {
+                    x: 120,
+                    y: 120,
+                    w: 760,
+                    h: 460,
+                }) {
+                    // Top status bar region (center-top y=26) must now read crimson, not dark pill!
+                    let top_px = shot2.get_pixel(380, 26).0;
+                    excl_ok = top_px[0] > 180 && top_px[1] < 80 && top_px[2] < 80;
+                    println!(
+                        "VERIFY_CAPTURE_EXCLUDED_TOP_RGB=({},{},{}) excl_ok={}",
+                        top_px[0], top_px[1], top_px[2], excl_ok
+                    );
+                }
+            }
+        }
+
+        let _ = DestroyWindow(back);
+        if ex_ok && transparent_ok && clickthrough_ok && excl_ok {
+            println!("VERIFY_MINIGAME_OVERLAY_PASS");
+            std::process::exit(0);
+        } else {
+            eprintln!("VERIFY_MINIGAME_OVERLAY_FAIL");
+            std::process::exit(2);
+        }
+    }
+}
+
 pub fn run() {
     install_crash_diagnostics_panic_hook();
     let selftest_mode = std::env::args().any(|a| a == "--self-test");
-    let skip_startup_update = std::env::args().any(|a| a == SKIP_STARTUP_UPDATE_ARG);
+    let verify_minigame_overlay = std::env::args().any(|a| a == "--verify-minigame-overlay");
+    let elevated_relaunch = std::env::args().any(|a| a == "--elevated-relaunch");
+    let resume_minigame_game: Option<String> = std::env::args().find_map(|a| {
+        if a == "--resume-minigame-auto" {
+            Some("coffee".to_string())
+        } else {
+            a.strip_prefix("--resume-minigame-auto=")
+                .map(|s| s.to_string())
+        }
+    });
+    if elevated_relaunch {
+        // Give the outgoing non-elevated instance a brief moment to release Win32 global hotkeys.
+        std::thread::sleep(std::time::Duration::from_millis(350));
+    }
+    let skip_startup_update =
+        std::env::args().any(|a| a == SKIP_STARTUP_UPDATE_ARG) || elevated_relaunch;
     let allow_startup_update = !selftest_mode
         && !skip_startup_update
         && (!cfg!(debug_assertions) || std::env::var_os("SP_FORCE_STARTUP_UPDATE").is_some());
@@ -9725,6 +10496,12 @@ pub fn run() {
         selftest_mode,
         selftest_overlay_lock: AtomicBool::new(false),
         upgraded_from_version,
+        minigame: minigame::MinigameManager::new(),
+        minigame_overlay_visible: AtomicBool::new(false),
+        minigame_overlay_rect: Mutex::new(None),
+        minigame_notice_seq: AtomicU64::new(0),
+        minigame_uac_busy: AtomicBool::new(false),
+        minigame_verify_mode: AtomicBool::new(verify_minigame_overlay),
     };
 
     let mut builder = tauri::Builder::default();
@@ -9788,6 +10565,14 @@ pub fn run() {
                         api.prevent_close();
                         let app_handle = window.app_handle();
                         hide_quick_peek_overlay(app_handle, None);
+                    }
+                    "minigame" => {
+                        api.prevent_close();
+                        let app_handle = window.app_handle();
+                        app_handle.state::<AppState>().minigame.request_stop(false);
+                        if let Some(mg_win) = app_handle.get_webview_window("minigame") {
+                            hide_hud_window_cleanly(&mg_win);
+                        }
                     }
                     _ => {}
                 },
@@ -9956,6 +10741,10 @@ pub fn run() {
                     HotkeyAction::SyncNow => handle_hotkey_sync_now(&handle_for_hk),
                     HotkeyAction::FindNearest => handle_hotkey_find_nearest(&handle_for_hk),
                     HotkeyAction::QuickPeek => handle_hotkey_quick_peek(&handle_for_hk),
+                    HotkeyAction::ToggleMinigame => handle_hotkey_toggle_minigame(&handle_for_hk),
+                    HotkeyAction::EmergencyStopMinigame => {
+                        handle_hotkey_emergency_stop_minigame(&handle_for_hk)
+                    }
                     HotkeyAction::QuickMarkSlot(idx) => {
                         let app_q = handle_for_hk.clone();
                         tauri::async_runtime::spawn(async move {
@@ -9995,6 +10784,16 @@ pub fn run() {
                 None
             };
 
+            if let Some(ref ctrl) = hk_controller {
+                let init_mg_toggle = app
+                    .state::<AppState>()
+                    .config
+                    .lock()
+                    .map(|c| c.hotkey_minigame_toggle.clone())
+                    .unwrap_or_else(|_| "Alt+G".to_string());
+                let _ = ctrl.sync_minigame_hotkeys(Some(&init_mg_toggle), None);
+            }
+
             {
                 let st = app.state::<AppState>();
                 if let Ok(mut g) = st.hotkeys.lock() {
@@ -10025,7 +10824,11 @@ pub fn run() {
                 disable_dwm_transitions(&win);
                 let _ = win.set_background_color(Some(theme_window_bg_color(&init_theme_mode)));
                 let _ = win.set_always_on_top(always_on_top);
-                let _ = win.maximize();
+                if resume_minigame_game.is_some() {
+                    let _ = win.hide();
+                } else {
+                    let _ = win.maximize();
+                }
                 apply_native_window_opacity(&win, init_opacity);
                 if (init_ui_scale - 1.0).abs() > 0.001 {
                     let _ = win.set_zoom(init_ui_scale as f64);
@@ -10062,6 +10865,50 @@ pub fn run() {
                 #[cfg(not(windows))]
                 let _ = peek.set_always_on_top(always_on_top);
                 configure_hud_window_exstyle(&peek, true, always_on_top);
+            }
+            if let Some(mg) = app.get_webview_window("minigame") {
+                disable_dwm_transitions(&mg);
+                #[cfg(not(windows))]
+                let _ = mg.set_always_on_top(always_on_top);
+                if !verify_minigame_overlay {
+                    let _ = set_window_capture_excluded(&mg, true);
+                }
+                let _ = mg.set_ignore_cursor_events(true);
+                configure_hud_window_exstyle(&mg, true, always_on_top);
+            }
+
+            if let Some(resume_game) = resume_minigame_game.clone() {
+                let app_r = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    let _ = switch_mini_pill_mode(app_r.clone(), true, false).await;
+                    if let Some(game_hwnd) = find_game_window_hwnd() {
+                        minigame::input_exec::focus_game_window(game_hwnd);
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(650)).await;
+                    if let Err(err) = toggle_minigame_internal(
+                        &app_r,
+                        Some(resume_game),
+                        Some("autoExecute".to_string()),
+                    )
+                    .await
+                    {
+                        show_minigame_overlay_notice(
+                            &app_r,
+                            None,
+                            "自动恢复启动失败".to_string(),
+                            err,
+                            5500,
+                        );
+                    }
+                });
+            }
+
+            #[cfg(windows)]
+            if verify_minigame_overlay {
+                let app_v = app.handle().clone();
+                std::thread::spawn(move || {
+                    run_live_minigame_overlay_verification(app_v);
+                });
             }
 
             start_pill_clickthrough_guard(app.handle().clone());
@@ -10222,9 +11069,21 @@ pub fn run() {
             selftest_preview_radar,
             selftest_preview_peek,
             finish_selftest,
+            get_minigame_status,
+            get_minigame_overlay_initial_state,
+            toggle_minigame_session,
+            stop_minigame_session,
+            relaunch_as_admin,
+            check_minigame_input_privilege,
+            diagnose_minigame_snapshot,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running Silver Palace Map Companion");
+        .build(tauri::generate_context!())
+        .expect("error while running Silver Palace Map Companion")
+        .run(|app, event| {
+            if matches!(event, tauri::RunEvent::ExitRequested { .. }) {
+                app.state::<AppState>().minigame.shutdown();
+            }
+        });
 }
 
 #[cfg(test)]
@@ -10501,6 +11360,42 @@ mod security_audit_tests {
         let json = serde_json::to_string(&cfg).unwrap();
         let decoded: AppConfig = serde_json::from_str(&json).unwrap();
         assert!(decoded.onboarding_calibration_dismissed);
+    }
+
+    #[test]
+    fn minigame_config_enforces_risk_gate_and_persists_roundtrip() {
+        use crate::storage::{AppConfig, ConfigPatch};
+
+        let mut cfg = AppConfig::default();
+        assert_eq!(cfg.hotkey_minigame_toggle, "Alt+G");
+        assert_eq!(cfg.hotkey_minigame_stop, "Alt+F10");
+        assert_eq!(cfg.minigame_mode, "autoExecute");
+        assert!(cfg.minigame_auto_risk_accepted);
+        assert_eq!(cfg.coffee_qte_lead_ms, 28);
+
+        // Revoking risk acceptance forces visualHint and clamps QTE lead ms
+        cfg.apply_patch(ConfigPatch {
+            minigame_auto_risk_accepted: Some(false),
+            minigame_mode: Some("autoExecute".to_string()),
+            coffee_qte_lead_ms: Some(120),
+            ..Default::default()
+        });
+        assert_eq!(cfg.minigame_mode, "visualHint");
+        assert_eq!(cfg.coffee_qte_lead_ms, 80);
+
+        // Re-accepting risk enables autoExecute and survives JSON roundtrip
+        cfg.apply_patch(ConfigPatch {
+            minigame_auto_risk_accepted: Some(true),
+            minigame_mode: Some("autoExecute".to_string()),
+            hotkey_minigame_toggle: Some("Ctrl+Alt+G".to_string()),
+            ..Default::default()
+        });
+        assert_eq!(cfg.minigame_mode, "autoExecute");
+        let encoded = serde_json::to_string(&cfg).unwrap();
+        let decoded: AppConfig = serde_json::from_str(&encoded).unwrap();
+        assert!(decoded.minigame_auto_risk_accepted);
+        assert_eq!(decoded.minigame_mode, "autoExecute");
+        assert_eq!(decoded.hotkey_minigame_toggle, "Ctrl+Alt+G");
     }
 
     #[test]

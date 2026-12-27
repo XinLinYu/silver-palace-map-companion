@@ -1,0 +1,206 @@
+@import './styles-tokens.css';
+
+html.minigame-window-mode,
+body.minigame-window-mode,
+body.minigame-window-mode #app,
+#minigameOverlayHost,
+.mg-overlay-root,
+.mg-ann-layer {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: transparent !important;
+  pointer-events: none;
+  user-select: none;
+  font-family: var(--font-sans);
+}
+
+.mg-overlay-root {
+  position: relative;
+}
+
+.mg-overlay-root[hidden] {
+  display: none;
+}
+
+.mg-status-bar {
+  position: fixed;
+  top: 12px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  max-width: min(860px, calc(100vw - 32px));
+  overflow: hidden;
+  padding: 7px 14px;
+  border-radius: 999px;
+  background: rgba(15, 20, 30, 0.86);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.42);
+  color: #f4f7fb;
+  font-size: 13px;
+  line-height: 1.3;
+  backdrop-filter: blur(8px);
+}
+
+.mg-status-bar.is-alert {
+  max-width: min(960px, calc(100vw - 32px));
+  flex-wrap: wrap;
+  row-gap: 4px;
+  border-radius: 14px;
+  background: rgba(45, 14, 18, 0.94);
+  border-color: rgba(248, 113, 113, 0.78);
+  box-shadow: 0 10px 32px rgba(0, 0, 0, 0.56);
+}
+
+.mg-status-bar.is-alert .mg-summary-text {
+  white-space: normal;
+  color: #fecaca;
+}
+
+.mg-mode-pill.is-alert {
+  background: rgba(239, 68, 68, 0.28);
+  border: 1px solid rgba(248, 113, 113, 0.78);
+  color: #fca5a5;
+}
+
+.mg-mode-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-weight: 650;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.mg-mode-pill.is-hint {
+  background: rgba(59, 130, 246, 0.24);
+  border: 1px solid rgba(96, 165, 250, 0.55);
+  color: #93c5fd;
+}
+
+.mg-mode-pill.is-auto {
+  background: rgba(245, 158, 11, 0.24);
+  border: 1px solid rgba(251, 191, 36, 0.65);
+  color: #fcd34d;
+}
+
+.mg-phase-text {
+  font-weight: 650;
+  color: #ffffff;
+  white-space: nowrap;
+}
+
+.mg-summary-text {
+  color: rgba(241, 245, 249, 0.88);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mg-stop-hint {
+  color: rgba(203, 213, 225, 0.78);
+  font-size: 11.5px;
+  white-space: nowrap;
+  padding-left: 8px;
+  border-left: 1px solid rgba(255, 255, 255, 0.16);
+}
+
+.mg-ann-layer {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+}
+
+.mg-ann-box {
+  position: absolute;
+  box-sizing: border-box;
+  border-radius: 10px;
+  border: 2.5px solid #38bdf8;
+  background: transparent;
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.45), 0 0 16px rgba(56, 189, 248, 0.42);
+}
+
+.mg-ann-box.tone-success {
+  border-color: #34d399;
+  background: transparent;
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.45), 0 0 20px rgba(52, 211, 153, 0.52);
+}
+
+.mg-ann-box.tone-warn {
+  border-color: #fbbf24;
+  background: transparent;
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.45), 0 0 18px rgba(251, 191, 36, 0.48);
+}
+
+.mg-ann-box.tone-muted {
+  border-width: 1.5px;
+  border-style: dashed;
+  border-color: rgba(226, 232, 240, 0.65);
+  background: transparent;
+  box-shadow: none;
+}
+
+.mg-ann-box.kind-order_slot {
+  border-radius: 999px;
+}
+
+.mg-ann-box.kind-qte_pointer {
+  border-width: 2px;
+  border-radius: 6px;
+  background: transparent;
+}
+
+.mg-ann-box.kind-qte_zone.tone-success {
+  animation: mgPulseHit 0.28s ease-in-out infinite alternate;
+}
+
+.mg-ann-badge {
+  position: absolute;
+  left: 50%;
+  top: -13px;
+  transform: translateX(-50%);
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(15, 20, 30, 0.92);
+  border: 1px solid currentColor;
+  color: #f8fafc;
+  font-size: 12px;
+  font-weight: 650;
+  white-space: nowrap;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.45);
+}
+
+.mg-ann-box.tone-primary .mg-ann-badge {
+  color: #7dd3fc;
+}
+
+.mg-ann-box.tone-success .mg-ann-badge {
+  color: #6ee7b7;
+}
+
+.mg-ann-box.tone-warn .mg-ann-badge {
+  color: #fde68a;
+}
+
+.mg-ann-box.tone-muted .mg-ann-badge {
+  top: auto;
+  bottom: -20px;
+  font-size: 11px;
+  color: #cbd5e1;
+  border-color: rgba(203, 213, 225, 0.45);
+}
+
+@keyframes mgPulseHit {
+  from {
+    box-shadow: 0 0 12px rgba(52, 211, 153, 0.55);
+  }
+  to {
+    box-shadow: 0 0 28px rgba(52, 211, 153, 0.95);
+  }
+}

@@ -42,6 +42,15 @@ pub struct WgcCaptureMeta {
     pub surface_height: u32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WgcStreamFrameMeta {
+    pub seq: u64,
+    pub captured_at: std::time::Instant,
+    pub hdr_tonemapped: bool,
+    pub surface_width: u32,
+    pub surface_height: u32,
+}
+
 /// Pure IEEE 754 binary16 (half-float) to `f32` conversion (no extra crate required).
 #[inline]
 pub fn f16_to_f32(bits: u16) -> f32 {
@@ -141,7 +150,10 @@ pub fn get_scrgb_f16_srgb_lut(sdr_white_nits: u32) -> Arc<[u8; 65536]> {
 
 #[cfg(windows)]
 mod win_impl {
-    use super::{get_scrgb_f16_srgb_lut, MonitorHdrInfo, WgcCapabilities, WgcCaptureMeta};
+    use super::{
+        get_scrgb_f16_srgb_lut, MonitorHdrInfo, WgcCapabilities, WgcCaptureMeta,
+        WgcStreamFrameMeta,
+    };
     use crate::screen_capture::ScreenRect;
     use image::RgbaImage;
     use std::ffi::c_void;
@@ -430,6 +442,7 @@ mod win_impl {
     struct FrameSlot {
         latest: Option<Arc<OwnedWgcFrame>>,
         seq: u64,
+        arrived: Instant,
     }
 
     struct ActiveWgcSession {
@@ -602,6 +615,7 @@ mod win_impl {
             Mutex::new(FrameSlot {
                 latest: None,
                 seq: 0,
+                arrived: Instant::now(),
             }),
             Condvar::new(),
         ));
@@ -620,6 +634,7 @@ mod win_impl {
                             let wrapped = Arc::new(OwnedWgcFrame(frame));
                             if let Ok(mut guard) = slot_cb.0.lock() {
                                 guard.latest = Some(wrapped);
+                                guard.arrived = Instant::now();
                                 guard.seq = guard.seq.wrapping_add(1);
                                 slot_cb.1.notify_all();
                             }
@@ -681,6 +696,51 @@ mod win_impl {
         hdr_info: MonitorHdrInfo,
         dst_buf: &mut Option<RgbaImage>,
     ) -> Result<WgcCaptureMeta, String> {
+        let meta = capture_window_screen_rect_internal(
+            hwnd_raw,
+            capture_rect,
+            hdr_info,
+            None,
+            Duration::from_millis(260),
+            dst_buf,
+        )?
+        .ok_or_else(|| "WGC 暂未产出新帧".to_string())?;
+        Ok(WgcCaptureMeta {
+            hdr_tonemapped: meta.hdr_tonemapped,
+            surface_width: meta.surface_width,
+            surface_height: meta.surface_height,
+        })
+    }
+
+    /// Waits on the existing WGC frame-pool `Condvar` until a newer frame (`seq != last_seq`)
+    /// arrives within `timeout`, then reads back only `capture_rect` (ideal for 60fps QTE loops).
+    /// Returns `Ok(None)` when no fresh frame arrived before `timeout`.
+    pub fn wait_next_wgc_crop_rgba(
+        hwnd_raw: isize,
+        capture_rect: ScreenRect,
+        hdr_info: MonitorHdrInfo,
+        last_seq: u64,
+        timeout: Duration,
+        dst_buf: &mut Option<RgbaImage>,
+    ) -> Result<Option<WgcStreamFrameMeta>, String> {
+        capture_window_screen_rect_internal(
+            hwnd_raw,
+            capture_rect,
+            hdr_info,
+            Some(last_seq),
+            timeout,
+            dst_buf,
+        )
+    }
+
+    fn capture_window_screen_rect_internal(
+        hwnd_raw: isize,
+        capture_rect: ScreenRect,
+        hdr_info: MonitorHdrInfo,
+        wait_after_seq: Option<u64>,
+        wait_timeout: Duration,
+        dst_buf: &mut Option<RgbaImage>,
+    ) -> Result<Option<WgcStreamFrameMeta>, String> {
         if hwnd_raw == 0 || capture_rect.w == 0 || capture_rect.h == 0 {
             return Err("无效的 WGC 捕获参数".to_string());
         }
@@ -714,16 +774,20 @@ mod win_impl {
         let session = opt.as_mut().unwrap();
         session.last_used = Instant::now();
 
-        // Wait briefly for the first frame if none has arrived yet; thereafter borrow the
-        // cached latest frame so even static/paused windows return instantaneously (< 0.5ms).
-        let frame_opt = {
+        let (frame_opt, frame_seq, captured_at) = {
             let (ref lock, ref cvar) = *session.slot;
             let mut guard = lock
                 .lock()
                 .map_err(|_| "WGC 帧槽锁异常".to_string())?;
-            if guard.latest.is_none() {
-                let deadline = Instant::now() + Duration::from_millis(260);
-                while guard.latest.is_none() {
+            let need_wait = |g: &FrameSlot| -> bool {
+                match wait_after_seq {
+                    Some(prev) => g.latest.is_none() || g.seq == prev,
+                    None => g.latest.is_none(),
+                }
+            };
+            if need_wait(&guard) {
+                let deadline = Instant::now() + wait_timeout;
+                while need_wait(&guard) {
                     let rem = deadline.saturating_duration_since(Instant::now());
                     if rem.is_zero() {
                         break;
@@ -734,12 +798,18 @@ mod win_impl {
                     guard = g2;
                 }
             }
-            guard.latest.clone()
+            if wait_after_seq.is_some_and(|prev| guard.seq == prev) {
+                (None, guard.seq, guard.arrived)
+            } else {
+                (guard.latest.clone(), guard.seq, guard.arrived)
+            }
         };
 
         let Some(frame) = frame_opt else {
-            *opt = None;
-            return Err("WGC 暂未产出新帧".to_string());
+            if wait_after_seq.is_none() {
+                *opt = None;
+            }
+            return Ok(None);
         };
 
         let content_size = frame
@@ -954,18 +1024,20 @@ mod win_impl {
             }
         }
 
-        Ok(WgcCaptureMeta {
+        Ok(Some(WgcStreamFrameMeta {
+            seq: frame_seq,
+            captured_at,
             hdr_tonemapped: is_f16,
             surface_width: surf_w,
             surface_height: surf_h,
-        })
+        }))
     }
 }
 
 #[cfg(windows)]
 pub use win_impl::{
     capture_window_screen_rect_rgba_reuse, detect_monitor_hdr_info, query_wgc_capabilities,
-    release_thread_wgc_session, release_wgc_session,
+    release_thread_wgc_session, release_wgc_session, wait_next_wgc_crop_rgba,
 };
 
 #[cfg(not(windows))]
@@ -994,6 +1066,18 @@ pub fn capture_window_screen_rect_rgba_reuse(
     _hdr_info: MonitorHdrInfo,
     _dst_buf: &mut Option<RgbaImage>,
 ) -> Result<WgcCaptureMeta, String> {
+    Err("WGC 捕获仅在 Windows 平台受支持".to_string())
+}
+
+#[cfg(not(windows))]
+pub fn wait_next_wgc_crop_rgba(
+    _hwnd_raw: isize,
+    _capture_rect: ScreenRect,
+    _hdr_info: MonitorHdrInfo,
+    _last_seq: u64,
+    _timeout: std::time::Duration,
+    _dst_buf: &mut Option<RgbaImage>,
+) -> Result<Option<WgcStreamFrameMeta>, String> {
     Err("WGC 捕获仅在 Windows 平台受支持".to_string())
 }
 

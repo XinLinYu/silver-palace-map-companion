@@ -20,6 +20,77 @@ export type LocalePreference = 'auto' | 'zh-CN' | 'zh-TW' | 'en-US';
 
 export type QuickPeekMode = 'hold' | 'toggle';
 
+export type MinigameKind = 'coffee' | 'redvine';
+
+export type MinigameRunMode = 'visualHint' | 'autoExecute';
+
+export interface InputPrivilegeStatus {
+  gameFound: boolean;
+  canSendInput: boolean;
+  uipiBlocked: boolean;
+  message: string;
+}
+
+export interface OverlayAnnotation {
+  id: string;
+  normRect: [number, number, number, number];
+  kind: string;
+  badge: string;
+  tone: string;
+  detail: string | null;
+}
+
+export interface QteTelemetry {
+  zoneTopNorm: number;
+  zoneBotNorm: number;
+  pointerYNorm: number | null;
+  predictedYNorm: number | null;
+  velocityNormPerSec: number;
+  readyToHit: boolean;
+}
+
+export interface MinigameOverlayPayload {
+  active: boolean;
+  game: MinigameKind;
+  mode: MinigameRunMode;
+  phaseLabel: string;
+  summary: string;
+  hotkeyToggle: string;
+  hotkeyStop: string;
+  stopReason: string | null;
+  clientRect: [number, number, number, number];
+  annotations: OverlayAnnotation[];
+  qteTelemetry: QteTelemetry | null;
+}
+
+export interface MinigameOverlayBootstrapPayload {
+  themeMode: ThemeMode;
+  accentPreset: AccentPreset;
+  locale: string;
+  payload: MinigameOverlayPayload;
+}
+
+export interface MinigameStatusPayload {
+  active: boolean;
+  game: MinigameKind;
+  mode: MinigameRunMode;
+  phaseLabel: string;
+  summary: string;
+  lastStopReason: string | null;
+  privilege: InputPrivilegeStatus;
+}
+
+export interface MinigameDiagnosticResult {
+  ok: boolean;
+  game: MinigameKind;
+  phaseLabel: string;
+  summary: string;
+  detectedItems: string[];
+  clientSize: [number, number];
+  captureBackend: string;
+  elapsedMs: number;
+}
+
 export type DeferredReasonPreset = '缺前置' | '等时间' | '找不到' | '打不过';
 
 export interface CustomFilterPreset {
@@ -96,6 +167,12 @@ export interface AppConfig {
   onboardingCalibrationDismissed?: boolean;
   seenGuideIds: string[];
   lastSeenAppVersion?: string | null;
+  hotkeyMinigameToggle?: string;
+  hotkeyMinigameStop?: string;
+  minigameSelected?: MinigameKind;
+  minigameMode?: MinigameRunMode;
+  minigameAutoRiskAccepted?: boolean;
+  coffeeQteLeadMs?: number;
 }
 
 export interface ConfigPatch {
@@ -148,6 +225,12 @@ export interface ConfigPatch {
   onboardingCalibrationDismissed?: boolean;
   seenGuideIds?: string[];
   lastSeenAppVersion?: string | null;
+  hotkeyMinigameToggle?: string;
+  hotkeyMinigameStop?: string;
+  minigameSelected?: MinigameKind;
+  minigameMode?: MinigameRunMode;
+  minigameAutoRiskAccepted?: boolean;
+  coffeeQteLeadMs?: number;
 }
 
 export type TrackingAvailabilityStatus = 'idle' | 'tracking' | 'in_room' | 'unavailable';

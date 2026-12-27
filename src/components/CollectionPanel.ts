@@ -5,9 +5,19 @@ import { matchesElevationFilter, resolveMarkerElevation } from '../elevation';
 import { getResolvedLocale, localizeDistrict, localizeMarkerName, t } from '../i18n';
 import { iconHtml } from '../icons';
 import type { MapCanvas } from '../MapCanvas';
-import type { ElevationFilter, MarkerRecord, PackData, ProgressSummary, RouteOptions, RoutePlan } from '../types';
+import type {
+  AppConfig,
+  ConfigPatch,
+  ElevationFilter,
+  MarkerRecord,
+  PackData,
+  ProgressSummary,
+  RouteOptions,
+  RoutePlan,
+} from '../types';
 import { AlertModal } from './AlertModal';
 import { CustomSelect } from './CustomSelect';
+import { MinigamePanel } from './MinigamePanel';
 import '../collection.css';
 
 export interface MobileShareInfo {
@@ -132,6 +142,10 @@ export class CollectionPanel {
   private barRouteTextEl!: HTMLElement;
   private barPhoneBtn!: HTMLButtonElement;
   private barPhoneTextEl!: HTMLElement;
+  private barMinigameBtn!: HTMLButtonElement;
+  private barMinigameTextEl!: HTMLElement;
+  private minigamePanel: MinigamePanel | null = null;
+  private getConfig?: () => AppConfig;
 
   constructor(
     private sidebar: HTMLElement,
@@ -139,7 +153,15 @@ export class CollectionPanel {
     private notify: (text: string) => void,
     private onShareChange?: (info: MobileShareInfo | null) => void,
     private onRouteChange?: (route: RoutePlan | null) => void,
+    getConfig?: () => AppConfig,
+    onPatchConfig?: (patch: ConfigPatch) => Promise<void>,
   ) {
+    this.getConfig = getConfig;
+    if (onPatchConfig) {
+      this.minigamePanel = new MinigamePanel(onPatchConfig, notify, () => {
+        this.updateBarDom();
+      });
+    }
     this.alertModal = new AlertModal(sidebar.closest<HTMLElement>('#appShell') ?? document.body);
     this.bar.className = 'sp-collect';
     this.panel.className = 'sp-panel';
@@ -178,6 +200,7 @@ export class CollectionPanel {
     <div class="sp-row">
       <button type="button" id="btnOpenRoutePanel" data-act="route">${iconHtml('route', 15)}<span data-role="route-text"></span></button>
       <button type="button" id="btnOpenPhonePanel" data-act="phone">${iconHtml('monitor', 15)}<span data-role="phone-text"></span></button>
+      <button type="button" id="btnOpenMinigamePanel" data-act="minigame">${iconHtml('gamepad2', 15)}<span data-role="minigame-text"></span></button>
     </div>`;
     this.barAccountBtn = this.bar.querySelector('.sp-account')!;
     this.barTitleEl = this.bar.querySelector('.sp-account-title')!;
@@ -189,6 +212,12 @@ export class CollectionPanel {
     this.barRouteTextEl = this.bar.querySelector('[data-role="route-text"]')!;
     this.barPhoneBtn = this.bar.querySelector('button[data-act="phone"]')!;
     this.barPhoneTextEl = this.bar.querySelector('[data-role="phone-text"]')!;
+    this.barMinigameBtn = this.bar.querySelector('button[data-act="minigame"]')!;
+    this.barMinigameTextEl = this.bar.querySelector('[data-role="minigame-text"]')!;
+  }
+
+  public syncConfig(cfg: AppConfig): void {
+    this.minigamePanel?.syncConfig(cfg);
   }
 
   private updateBarDom() {
@@ -209,6 +238,12 @@ export class CollectionPanel {
 
     this.barPhoneBtn.classList.toggle('chosen', Boolean(this.phone?.address || this.page === 'phone'));
     this.barPhoneTextEl.textContent = t('run.phone');
+
+    this.barMinigameBtn.classList.toggle(
+      'chosen',
+      Boolean(this.minigamePanel?.isActive() || this.page === 'minigame'),
+    );
+    this.barMinigameTextEl.textContent = t('run.minigame');
   }
 
   private replayPanelEnter() {
@@ -543,6 +578,7 @@ export class CollectionPanel {
   private open(page: string) {
     const prevPage = this.page;
     this.destroySelects();
+    this.minigamePanel?.unmount();
     this.cancel();
     window.clearInterval(this.poll);
     this.poll = 0;
@@ -576,7 +612,7 @@ export class CollectionPanel {
     if (!a) return;
     let animateBody = false;
     switch (a) {
-      case 'title': case 'phone': case 'route': this.open(this.page === a ? '' : a); return;
+      case 'title': case 'phone': case 'route': case 'minigame': this.open(this.page === a ? '' : a); return;
       case 'close': this.close(); return;
       case 'total': case 'filtered':
         if (this.filterView !== (a === 'filtered')) {
@@ -834,6 +870,18 @@ export class CollectionPanel {
           <div class="sp-select" data-sp-select="filter"></div>
         </div>
         <small>${t('run.info')}</small><div class="sp-row">${r && !this.guideDemoMode ? btn('run.back') : ''}${btn('run.preview',true,'preview',isBusy,'','btnRoutePreview')}</div>`;
+    }
+    if (this.page === 'minigame') {
+      this.panel.innerHTML = `<header><strong>${t('minigame.title')}</strong>
+        <button type="button" data-act="close" aria-label="${t('app.close')}">${iconHtml('x', 16)}</button></header>
+        <div class="sp-panel-body${animateBody ? ' is-entering' : ''}" id="spMinigameHost"></div>`;
+      const host = this.panel.querySelector<HTMLElement>('#spMinigameHost');
+      const cfg = this.getConfig?.();
+      if (host && cfg && this.minigamePanel) {
+        this.minigamePanel.mount(host, cfg);
+      }
+      this.panel.scrollTop = scroll;
+      return;
     }
     const headerKey = this.page === 'title' ? 'run.statsTitle' : this.page === 'phone' ? 'run.phone' : 'run.route';
     this.panel.innerHTML = `<header><strong>${t(headerKey)}</strong>

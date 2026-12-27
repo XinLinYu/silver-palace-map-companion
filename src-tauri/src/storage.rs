@@ -35,6 +35,9 @@ pub const VALID_COLLAPSE_MODES: &[&str] = &["radar", "pill"];
 pub const VALID_HUD_DEFERRED_MODES: &[&str] = &["hide", "demote"];
 pub const VALID_LOCALES: &[&str] = &["auto", "zh-CN", "zh-TW", "en-US"];
 pub const VALID_QUICK_PEEK_MODES: &[&str] = &["hold", "toggle"];
+pub const VALID_MINIGAME_KINDS: &[&str] = &["coffee", "redvine"];
+pub const VALID_MINIGAME_MODES: &[&str] = &["visualHint", "autoExecute"];
+pub const DEFAULT_COFFEE_QTE_LEAD_MS: u32 = 28;
 pub const MAX_CUSTOM_FILTER_PRESETS: usize = 8;
 pub const HUD_RADIUS_FRAC_MIN: f32 = 0.20;
 pub const HUD_RADIUS_FRAC_MAX: f32 = 0.80;
@@ -171,6 +174,46 @@ fn default_hotkey_find_nearest() -> String {
 
 fn default_hotkey_quick_peek() -> String {
     "Alt+Q".to_string()
+}
+
+fn default_hotkey_minigame_toggle() -> String {
+    "Alt+G".to_string()
+}
+
+fn default_hotkey_minigame_stop() -> String {
+    "Alt+F10".to_string()
+}
+
+fn default_minigame_selected() -> String {
+    "coffee".to_string()
+}
+
+fn default_minigame_mode() -> String {
+    "autoExecute".to_string()
+}
+
+fn default_coffee_qte_lead_ms() -> u32 {
+    DEFAULT_COFFEE_QTE_LEAD_MS
+}
+
+pub fn normalize_minigame_selected(raw: &str) -> String {
+    let lower = raw.trim().to_ascii_lowercase();
+    if VALID_MINIGAME_KINDS.contains(&lower.as_str()) {
+        lower
+    } else {
+        default_minigame_selected()
+    }
+}
+
+pub fn normalize_minigame_mode(raw: &str) -> String {
+    match raw.trim() {
+        "autoExecute" | "auto_execute" | "auto" => "autoExecute".to_string(),
+        _ => "visualHint".to_string(),
+    }
+}
+
+pub fn normalize_coffee_qte_lead_ms(raw: u32) -> u32 {
+    raw.clamp(0, 80)
 }
 
 fn default_quick_peek_mode() -> String {
@@ -510,6 +553,18 @@ pub struct AppConfig {
     pub seen_guide_ids: Vec<String>,
     #[serde(default)]
     pub last_seen_app_version: Option<String>,
+    #[serde(default = "default_hotkey_minigame_toggle")]
+    pub hotkey_minigame_toggle: String,
+    #[serde(default = "default_hotkey_minigame_stop")]
+    pub hotkey_minigame_stop: String,
+    #[serde(default = "default_minigame_selected")]
+    pub minigame_selected: String,
+    #[serde(default = "default_minigame_mode")]
+    pub minigame_mode: String,
+    #[serde(default = "default_true_bool")]
+    pub minigame_auto_risk_accepted: bool,
+    #[serde(default = "default_coffee_qte_lead_ms")]
+    pub coffee_qte_lead_ms: u32,
 }
 
 impl Default for AppConfig {
@@ -566,6 +621,12 @@ impl Default for AppConfig {
             onboarding_calibration_dismissed: false,
             seen_guide_ids: Vec::new(),
             last_seen_app_version: None,
+            hotkey_minigame_toggle: default_hotkey_minigame_toggle(),
+            hotkey_minigame_stop: default_hotkey_minigame_stop(),
+            minigame_selected: default_minigame_selected(),
+            minigame_mode: default_minigame_mode(),
+            minigame_auto_risk_accepted: true,
+            coffee_qte_lead_ms: default_coffee_qte_lead_ms(),
         }
     }
 }
@@ -622,6 +683,12 @@ pub struct ConfigPatch {
     pub onboarding_calibration_dismissed: Option<bool>,
     pub seen_guide_ids: Option<Vec<String>>,
     pub last_seen_app_version: Option<Option<String>>,
+    pub hotkey_minigame_toggle: Option<String>,
+    pub hotkey_minigame_stop: Option<String>,
+    pub minigame_selected: Option<String>,
+    pub minigame_mode: Option<String>,
+    pub minigame_auto_risk_accepted: Option<bool>,
+    pub coffee_qte_lead_ms: Option<u32>,
 }
 
 impl AppConfig {
@@ -784,6 +851,32 @@ impl AppConfig {
             self.last_seen_app_version = ver_opt
                 .map(|s| s.trim().trim_start_matches(['v', 'V']).chars().take(32).collect::<String>())
                 .filter(|s| !s.is_empty());
+        }
+        if let Some(v) = patch.hotkey_minigame_toggle {
+            self.hotkey_minigame_toggle = v;
+        }
+        if let Some(v) = patch.hotkey_minigame_stop {
+            self.hotkey_minigame_stop = v;
+        }
+        if let Some(v) = patch.minigame_selected {
+            self.minigame_selected = normalize_minigame_selected(&v);
+        }
+        if let Some(v) = patch.minigame_auto_risk_accepted {
+            self.minigame_auto_risk_accepted = v;
+            if !v {
+                self.minigame_mode = "visualHint".to_string();
+            }
+        }
+        if let Some(v) = patch.minigame_mode {
+            let norm = normalize_minigame_mode(&v);
+            if norm == "autoExecute" && !self.minigame_auto_risk_accepted {
+                self.minigame_mode = "visualHint".to_string();
+            } else {
+                self.minigame_mode = norm;
+            }
+        }
+        if let Some(v) = patch.coffee_qte_lead_ms {
+            self.coffee_qte_lead_ms = normalize_coffee_qte_lead_ms(v);
         }
     }
 }

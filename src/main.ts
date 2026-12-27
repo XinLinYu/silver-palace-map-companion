@@ -5,6 +5,7 @@ const isStandalonePillWindow = params.get('pill') === '1';
 const isStandaloneHudWindow = params.get('hud') === '1';
 const isStandaloneRadarWindow = params.get('radar') === '1';
 const isStandalonePeekWindow = params.get('peek') === '1';
+const isStandaloneMinigameWindow = params.get('minigame') === '1';
 
 if ('__SP_SELF_TEST__' in window && params.size > 0) {
   void import('./selftestOverlay');
@@ -69,6 +70,22 @@ if (isStandalonePillWindow) {
     const host = root.querySelector<HTMLElement>('#quickPeekHost');
     if (!host) return;
     new QuickPeekOverlay(host);
+  });
+} else if (isStandaloneMinigameWindow) {
+  document.documentElement.classList.add('minigame-window-mode');
+  document.body.classList.add('minigame-window-mode');
+  document.documentElement.style.background = 'transparent';
+  document.body.style.background = 'transparent';
+  const appEl = document.getElementById('app');
+  if (appEl) appEl.style.background = 'transparent';
+  void import('./components/MinigameOverlay').then(({ MinigameOverlay }) => {
+    const root = document.getElementById('app');
+    if (!root) return;
+    root.style.background = 'transparent';
+    root.innerHTML = '<div id="minigameOverlayHost"></div>';
+    const host = root.querySelector<HTMLElement>('#minigameOverlayHost');
+    if (!host) return;
+    new MinigameOverlay(host);
   });
 } else {
   void import('./SilverPalaceApp')

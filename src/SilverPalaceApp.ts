@@ -151,6 +151,12 @@ export class SilverPalaceApp {
     minimapCalibrationCompleted: false,
     onboardingCalibrationDismissed: false,
     seenGuideIds: [],
+    hotkeyMinigameToggle: 'Alt+G',
+    hotkeyMinigameStop: 'Alt+F10',
+    minigameSelected: 'coffee',
+    minigameMode: 'autoExecute',
+    minigameAutoRiskAccepted: true,
+    coffeeQteLeadMs: 28,
   };
   private progress: ProgressSummary = {
     collectedIds: [],
@@ -732,6 +738,10 @@ export class SilverPalaceApp {
         this.activeRoute = route;
         this.renderActiveNavBar();
       },
+      () => this.config,
+      async patch => {
+        await this.patchConfig(patch);
+      },
     );
     this.detailPopover = new DetailPopover(root.querySelector('#detailPopover')!, {
       onClose: () => {
@@ -824,7 +834,15 @@ export class SilverPalaceApp {
       onOpenDiagnosticModal: () => {
         this.openDiagnosticModal();
       },
-      onSaveHotkeys: async (hotkeyToggle, hotkeySync, hotkeyFindNearest, hotkeyQuickPeek, alwaysOnTop) => {
+      onSaveHotkeys: async (
+        hotkeyToggle,
+        hotkeySync,
+        hotkeyFindNearest,
+        hotkeyQuickPeek,
+        alwaysOnTop,
+        hotkeyMinigameToggle,
+        hotkeyMinigameStop,
+      ) => {
         try {
           await this.patchConfig({
             hotkeyToggle,
@@ -832,6 +850,8 @@ export class SilverPalaceApp {
             hotkeyFindNearest,
             hotkeyQuickPeek,
             alwaysOnTop,
+            ...(hotkeyMinigameToggle ? { hotkeyMinigameToggle } : {}),
+            ...(hotkeyMinigameStop ? { hotkeyMinigameStop } : {}),
           });
           this.hotkeyWarning = null;
           this.showStatusBanner(
@@ -1818,6 +1838,7 @@ export class SilverPalaceApp {
       const next = ev.payload;
       const mergedSeen = this.mergeSeenGuideIdsMonotonic(next.seenGuideIds);
       this.config = mergedSeen ? { ...next, seenGuideIds: mergedSeen } : next;
+      this.collection?.syncConfig(this.config);
       // Sidebar clicks already changed hiddenItemSet when the config event arrives before the IPC response.
       const prevHidden = new Set(prev.hiddenItemIds);
       const nextHidden = new Set(next.hiddenItemIds);
@@ -1930,6 +1951,7 @@ export class SilverPalaceApp {
   private async bootstrap(): Promise<AppBootstrapPayload> {
     const data = await invokeWithRetry<AppBootstrapPayload>('get_initial_state', undefined, 8, 80);
     this.config = data.config;
+    this.collection?.syncConfig(this.config);
     this.lastAppliedConfigSig = JSON.stringify(data.config);
     await loadLocalePreference(data.config.locale ?? 'auto');
     const recenterLbl = this.recenterFabEl.querySelector('#btnRecenterFabLabel');
@@ -2298,6 +2320,7 @@ export class SilverPalaceApp {
     this.elevationFilter = this.config.elevationFilter ?? 'all';
     this.onlyWithPassword = Boolean(this.config.onlyWithPassword);
     this.applyTheme(this.config.themeMode ?? 'dark', this.config.accentPreset ?? 'cobalt');
+    this.collection?.syncConfig(this.config);
     document.documentElement.style.setProperty('--app-opacity', String(this.config.windowOpacity));
     document.documentElement.style.setProperty('--ui-scale', String(this.config.uiScale ?? 1.0));
     if (patch.uiScale !== undefined) {

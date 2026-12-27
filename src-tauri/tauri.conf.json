@@ -109,6 +109,27 @@
         "focus": false,
         "focusable": false,
         "shadow": false
+      },
+      {
+        "label": "minigame",
+        "url": "index.html?minigame=1",
+        "title": "白银之城小游戏辅助叠加层",
+        "width": 1280,
+        "height": 720,
+        "minWidth": 320,
+        "minHeight": 180,
+        "maximized": false,
+        "resizable": false,
+        "maximizable": false,
+        "minimizable": false,
+        "decorations": false,
+        "transparent": true,
+        "alwaysOnTop": true,
+        "skipTaskbar": true,
+        "visible": false,
+        "focus": false,
+        "focusable": false,
+        "shadow": false
       }
     ],
     "security": {

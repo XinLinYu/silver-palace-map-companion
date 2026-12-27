@@ -46,6 +46,8 @@ export interface DataSetupModalCallbacks {
     hotkeyFindNearest: string,
     hotkeyQuickPeek: string,
     alwaysOnTop: boolean,
+    hotkeyMinigameToggle?: string,
+    hotkeyMinigameStop?: string,
   ) => Promise<void>;
   onChangeQuickPeekMode: (mode: QuickPeekMode) => void;
   onChangeLocale: (locale: LocalePreference) => void;
@@ -97,7 +99,7 @@ export interface DataSetupModalRenderOpts {
   instant?: boolean;
 }
 
-type HotkeyRole = 'toggle' | 'sync' | 'findNearest' | 'quickPeek';
+type HotkeyRole = 'toggle' | 'sync' | 'findNearest' | 'quickPeek' | 'minigameToggle' | 'minigameStop';
 
 const ACCENT_PRESETS: Array<{ id: AccentPreset; labelKey: MessageKey; swatch: string }> = [
   { id: 'cobalt', labelKey: 'settings.accentCobalt', swatch: '#3b82f6' },
@@ -367,6 +369,10 @@ export class DataSetupModal {
     const nextSync = role === 'sync' ? canonical : opts.config.hotkeySync;
     const nextFind = role === 'findNearest' ? canonical : opts.config.hotkeyFindNearest;
     const nextPeek = role === 'quickPeek' ? canonical : (opts.config.hotkeyQuickPeek || 'Alt+Q');
+    const nextMgToggle =
+      role === 'minigameToggle' ? canonical : (opts.config.hotkeyMinigameToggle || 'Alt+G');
+    const nextMgStop =
+      role === 'minigameStop' ? canonical : (opts.config.hotkeyMinigameStop || 'Alt+F10');
 
     try {
       await this.callbacks.onSaveHotkeys(
@@ -375,6 +381,8 @@ export class DataSetupModal {
         nextFind,
         nextPeek,
         opts.config.alwaysOnTop,
+        nextMgToggle,
+        nextMgStop,
       );
       this.recorderSuccessMsg = t('settings.hkSaved', { key: canonical });
       if (this.lastOpts && this.wasOpen) {
@@ -398,7 +406,15 @@ export class DataSetupModal {
     this.recorderError = null;
     this.recorderConflictRole = null;
     try {
-      await this.callbacks.onSaveHotkeys('Alt+M', 'Alt+S', 'Alt+N', 'Alt+Q', opts.config.alwaysOnTop);
+      await this.callbacks.onSaveHotkeys(
+        'Alt+M',
+        'Alt+S',
+        'Alt+N',
+        'Alt+Q',
+        opts.config.alwaysOnTop,
+        'Alt+G',
+        'Alt+F10',
+      );
       this.recorderSuccessMsg = t('settings.hkRestored');
       if (this.lastOpts && this.wasOpen) {
         this.render(this.lastOpts);
@@ -858,11 +874,15 @@ export class DataSetupModal {
 
     if (this.activeTab === 'keys') {
       const curQuickPeekHk = config.hotkeyQuickPeek || 'Alt+Q';
+      const curMgToggleHk = config.hotkeyMinigameToggle || 'Alt+G';
+      const curMgStopHk = config.hotkeyMinigameStop || 'Alt+F10';
       const isDefaultHotkeys =
         config.hotkeyToggle === 'Alt+M' &&
         config.hotkeySync === 'Alt+S' &&
         config.hotkeyFindNearest === 'Alt+N' &&
-        curQuickPeekHk === 'Alt+Q';
+        curQuickPeekHk === 'Alt+Q' &&
+        curMgToggleHk === 'Alt+G' &&
+        curMgStopHk === 'Alt+F10';
       const hkWarnHtml = hotkeyWarning
         ? `<div class="modal-alert warn">${escapeHtml(hotkeyWarning)}</div>`
         : '';
@@ -919,6 +939,8 @@ export class DataSetupModal {
             ${renderRecRow('sync', t('settings.hkSyncLabel'), config.hotkeySync)}
             ${renderRecRow('findNearest', t('settings.hkFindNearestLabel'), config.hotkeyFindNearest)}
             ${renderRecRow('quickPeek', t('settings.hkQuickPeekLabel'), curQuickPeekHk)}
+            ${renderRecRow('minigameToggle', t('settings.hkMinigameToggleLabel'), curMgToggleHk)}
+            ${renderRecRow('minigameStop', t('settings.hkMinigameStopLabel'), curMgStopHk)}
             <label class="ios-row">
               <div class="ios-row-text">
                 <div class="ios-row-label">${escapeHtml(t('settings.hkAlwaysOnTop'))}</div>

@@ -8,6 +8,8 @@ pub enum HotkeyAction {
     SyncNow,
     FindNearest,
     QuickPeek,
+    ToggleMinigame,
+    EmergencyStopMinigame,
     QuickMarkSlot(usize),
     QuickUndo,
 }
@@ -422,15 +424,29 @@ struct PendingSuspend {
     reply: mpsc::Sender<()>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct MinigameHotkeyDesired {
+    toggle: Option<ParsedHotkey>,
+    stop: Option<ParsedHotkey>,
+}
+
+struct PendingMinigameSync {
+    desired: MinigameHotkeyDesired,
+    reply: Option<mpsc::Sender<(bool, bool)>>,
+}
+
 enum HotkeyThreadCmd {
     Rebind(PendingRebind),
     HudSync(PendingHudSync),
     HudProbe(PendingHudProbe),
     SingleProbe(PendingSingleProbe),
+    MinigameSync(PendingMinigameSync),
     Suspend(PendingSuspend),
     Shutdown,
 }
 
+const MINIGAME_TOGGLE_ID: i32 = 5;
+const MINIGAME_STOP_ID: i32 = 6;
 const HUD_SLOT_BASE_ID: i32 = 10;
 const HUD_UNDO_ID: i32 = 15;
 const HUD_PROBE_ID: i32 = 16;
@@ -665,6 +681,9 @@ impl HotkeyController {
                 let mut cur_quick_peek = init_quick_peek;
                 let mut cur_hud_desired = HudHotkeyDesired::default();
                 let mut cur_hud_bindings: [Option<ParsedHotkey>; 6] = [None; 6];
+                let mut cur_minigame_desired = MinigameHotkeyDesired::default();
+                let mut cur_minigame_toggle: Option<ParsedHotkey> = None;
+                let mut cur_minigame_stop: Option<ParsedHotkey> = None;
                 let mut is_suspended = false;
                 let mut toggle_registered =
                     RegisterHotKey(ptr::null_mut(), 1, cur_toggle.modifiers, cur_toggle.vk) != 0;
@@ -702,6 +721,8 @@ impl HotkeyController {
                             2 => callback(HotkeyAction::SyncNow),
                             3 => callback(HotkeyAction::FindNearest),
                             4 => callback(HotkeyAction::QuickPeek),
+                            MINIGAME_TOGGLE_ID => callback(HotkeyAction::ToggleMinigame),
+                            MINIGAME_STOP_ID => callback(HotkeyAction::EmergencyStopMinigame),
                             id if (HUD_SLOT_BASE_ID..HUD_SLOT_BASE_ID + HUD_MAX_SLOTS as i32)
                                 .contains(&id) =>
                             {
@@ -861,6 +882,64 @@ impl HotkeyController {
                                     );
                                     let _ = req.reply.send(report);
                                 }
+                                HotkeyThreadCmd::MinigameSync(req) => {
+                                    cur_minigame_desired = req.desired;
+                                    let (tog_ok, stp_ok) = if is_suspended {
+                                        (false, false)
+                                    } else {
+                                        let want_t = cur_minigame_desired.toggle.filter(|&k| {
+                                            k != cur_toggle
+                                                && k != cur_sync
+                                                && k != cur_find_nearest
+                                                && k != cur_quick_peek
+                                        });
+                                        let want_s = cur_minigame_desired.stop.filter(|&k| {
+                                            k != cur_toggle
+                                                && k != cur_sync
+                                                && k != cur_find_nearest
+                                                && k != cur_quick_peek
+                                                && Some(k) != want_t
+                                        });
+                                        if cur_minigame_toggle != want_t {
+                                            if cur_minigame_toggle.is_some() {
+                                                UnregisterHotKey(ptr::null_mut(), MINIGAME_TOGGLE_ID);
+                                                cur_minigame_toggle = None;
+                                            }
+                                            if let Some(k) = want_t {
+                                                if RegisterHotKey(
+                                                    ptr::null_mut(),
+                                                    MINIGAME_TOGGLE_ID,
+                                                    k.modifiers,
+                                                    k.vk,
+                                                ) != 0
+                                                {
+                                                    cur_minigame_toggle = Some(k);
+                                                }
+                                            }
+                                        }
+                                        if cur_minigame_stop != want_s {
+                                            if cur_minigame_stop.is_some() {
+                                                UnregisterHotKey(ptr::null_mut(), MINIGAME_STOP_ID);
+                                                cur_minigame_stop = None;
+                                            }
+                                            if let Some(k) = want_s {
+                                                if RegisterHotKey(
+                                                    ptr::null_mut(),
+                                                    MINIGAME_STOP_ID,
+                                                    k.modifiers,
+                                                    k.vk,
+                                                ) != 0
+                                                {
+                                                    cur_minigame_stop = Some(k);
+                                                }
+                                            }
+                                        }
+                                        (cur_minigame_toggle.is_some(), cur_minigame_stop.is_some())
+                                    };
+                                    if let Some(reply) = req.reply {
+                                        let _ = reply.send((tog_ok, stp_ok));
+                                    }
+                                }
                                 HotkeyThreadCmd::Suspend(req) => {
                                     if req.suspended && !is_suspended {
                                         is_suspended = true;
@@ -868,6 +947,14 @@ impl HotkeyController {
                                         UnregisterHotKey(ptr::null_mut(), 2);
                                         UnregisterHotKey(ptr::null_mut(), 3);
                                         UnregisterHotKey(ptr::null_mut(), 4);
+                                        if cur_minigame_toggle.is_some() {
+                                            UnregisterHotKey(ptr::null_mut(), MINIGAME_TOGGLE_ID);
+                                            cur_minigame_toggle = None;
+                                        }
+                                        if cur_minigame_stop.is_some() {
+                                            UnregisterHotKey(ptr::null_mut(), MINIGAME_STOP_ID);
+                                            cur_minigame_stop = None;
+                                        }
                                         toggle_registered = false;
                                         sync_registered = false;
                                         find_nearest_registered = false;
@@ -909,6 +996,28 @@ impl HotkeyController {
                                             cur_quick_peek.modifiers,
                                             cur_quick_peek.vk,
                                         ) != 0;
+                                        if let Some(k) = cur_minigame_desired.toggle {
+                                            if RegisterHotKey(
+                                                ptr::null_mut(),
+                                                MINIGAME_TOGGLE_ID,
+                                                k.modifiers,
+                                                k.vk,
+                                            ) != 0
+                                            {
+                                                cur_minigame_toggle = Some(k);
+                                            }
+                                        }
+                                        if let Some(k) = cur_minigame_desired.stop {
+                                            if RegisterHotKey(
+                                                ptr::null_mut(),
+                                                MINIGAME_STOP_ID,
+                                                k.modifiers,
+                                                k.vk,
+                                            ) != 0
+                                            {
+                                                cur_minigame_stop = Some(k);
+                                            }
+                                        }
                                         let report = apply_hud_hotkeys_win32(
                                             &cur_hud_desired,
                                             cur_toggle,
@@ -931,6 +1040,8 @@ impl HotkeyController {
                                                 && find_nearest_registered)
                                             || (req.candidate == cur_quick_peek
                                                 && quick_peek_registered)
+                                            || cur_minigame_toggle == Some(req.candidate)
+                                            || cur_minigame_stop == Some(req.candidate)
                                             || cur_hud_bindings
                                                 .iter()
                                                 .any(|b| *b == Some(req.candidate)));
@@ -966,6 +1077,12 @@ impl HotkeyController {
                         };
                         UnregisterHotKey(ptr::null_mut(), hk_id);
                     }
+                }
+                if cur_minigame_toggle.is_some() {
+                    UnregisterHotKey(ptr::null_mut(), MINIGAME_TOGGLE_ID);
+                }
+                if cur_minigame_stop.is_some() {
+                    UnregisterHotKey(ptr::null_mut(), MINIGAME_STOP_ID);
                 }
                 UnregisterHotKey(ptr::null_mut(), 1);
                 UnregisterHotKey(ptr::null_mut(), 2);
@@ -1009,6 +1126,35 @@ impl HotkeyController {
                 warning: None,
             },
         })
+    }
+
+    /// Dynamically registers/updates the minigame manual toggle hotkey (`Alt+G`) and optional
+    /// emergency-stop hotkey (`Alt+F10`, registered only while a minigame session is active).
+    pub fn sync_minigame_hotkeys(
+        &self,
+        toggle_spec: Option<&str>,
+        stop_spec: Option<&str>,
+    ) -> (bool, bool) {
+        let next = MinigameHotkeyDesired {
+            toggle: toggle_spec.and_then(|s| parse_hotkey_spec(s).ok()),
+            stop: stop_spec.and_then(|s| parse_hotkey_spec(s).ok()),
+        };
+        // The worker owns the actual registration. An unchanged request may have
+        // failed on a conflict or timed out, so never report the desired state as success.
+        #[cfg(not(windows))]
+        {
+            return (next.toggle.is_some(), next.stop.is_some());
+        }
+        #[cfg(windows)]
+        {
+            let (tx, rx) = mpsc::channel();
+            self.dispatch_cmd(HotkeyThreadCmd::MinigameSync(PendingMinigameSync {
+                desired: next,
+                reply: Some(tx),
+            }));
+            rx.recv_timeout(Duration::from_millis(400))
+                .unwrap_or((false, false))
+        }
     }
 
     /// Temporarily suspends/resumes all OS global hotkeys while the Settings hotkey recorder is armed.
