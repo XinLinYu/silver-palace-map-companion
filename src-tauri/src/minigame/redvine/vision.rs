@@ -164,16 +164,18 @@ impl<'a> View<'a> {
         if w == 0 || h < 8 || x + w > self.img.width() || y + h > self.img.height() {
             return vec![];
         }
-        // Store 12x8 RGB color cells (288 bytes) so identically shaped crowns with distinct
-        // colors (e.g. 默契之冠 vs 镜中之冠 vs 偏爱之冠) remain cleanly separable.
-        let mut v = Vec::with_capacity(288);
-        for j in 0..8 {
-            for i in 0..12 {
+        // Store 16x10 RGB color cells (480 bytes) so identically shaped crowns with distinct
+        // gems/accent colors (e.g. 血蔷之冠 vs 霜雪之冠 vs 金月之冠 vs 三位之冠) stay cleanly separable.
+        let mut v = Vec::with_capacity(480);
+        for j in 0..10 {
+            let top = j * h / 10;
+            let bot = ((j + 1) * h / 10).max(top + 1).min(h);
+            for i in 0..16 {
+                let left = i * w / 16;
+                let right = ((i + 1) * w / 16).max(left + 1).min(w);
                 let (mut sr, mut sg, mut sb, mut count) = (0u32, 0u32, 0u32, 0u32);
-                for sy in j * h / 8..(j + 1) * h / 8 {
-                    // Narrow hover borders are less than 12 pixels at 1080p.
-                    let left = i * w / 12;
-                    for sx in left..((i + 1) * w / 12).max(left + 1) {
+                for sy in top..bot {
+                    for sx in left..right {
                         let p = self.img.get_pixel(x + sx, y + sy);
                         sr += p[0] as u32;
                         sg += p[1] as u32;
@@ -669,6 +671,9 @@ pub fn numbers(text: &str) -> Vec<u64> {
 pub fn identify(lib: &Library, kind: &str, f: &[u8]) -> Option<&'static str> {
     if let Some(n) = lib.identify(kind, f) {
         return Some(n);
+    }
+    if f.len() != 96 && f.len() != 288 {
+        return None;
     }
     let mut gray_buf = [0u8; 96];
     let gray: &[u8] = if f.len() == 288 {

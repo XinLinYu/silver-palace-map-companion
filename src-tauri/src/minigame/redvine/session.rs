@@ -116,57 +116,80 @@ fn purchases(
     {
         return None;
     }
-    let mut result: Option<Vec<strategy::Offer>> = None;
-    for mask in subsets(gone.len(), 4) {
-        if b.shop && mask.count_ones() as usize != gone.len() {
-            continue;
-        }
-        let mut items: Vec<_> = indices(mask).map(|i| gone[i]).collect();
-        if items.iter().map(|o| o.price).sum::<u32>() != spent {
-            continue;
-        }
-        let contacts = items.iter().filter(|o| CONTACTS.contains(&o.name)).count();
-        let seals = items.iter().filter(|o| SEALS.contains(&o.name)).count();
-        if before.contacts.len() + contacts != b.contacts.len()
-            || before.seals.len() + seals != b.seals.len()
-        {
-            continue;
-        }
-        if items.iter().any(|o| {
-            let count = items.iter().filter(|p| p.name == o.name).count();
-            if CONTACTS.contains(&o.name) {
-                before.contacts.iter().filter(|j| j.name == o.name).count() + count
-                    > b.contacts
-                        .iter()
-                        .filter(|j| j.name == o.name || j.name.is_empty())
-                        .count()
-            } else if SEALS.contains(&o.name) {
-                before.seals.iter().filter(|&&s| s == o.name).count() + count
-                    > b.seals
-                        .iter()
-                        .filter(|&&s| s == o.name || s.is_empty())
-                        .count()
-            } else {
-                false
+    let find_matching = |strict_names: bool| -> Option<Vec<strategy::Offer>> {
+        let mut result: Option<Vec<strategy::Offer>> = None;
+        for mask in subsets(gone.len(), 4) {
+            if b.shop && mask.count_ones() as usize != gone.len() {
+                continue;
             }
-        }) {
-            continue;
-        }
-        items.sort_by_key(|o| (o.name, o.extra));
-        if let Some(previous) = &result {
-            // Identical offers in different slots imply the same upgrade when the shop has closed.
-            if previous
-                .iter()
-                .map(|o| (o.name, o.extra))
-                .ne(items.iter().map(|o| (o.name, o.extra)))
+            let mut items: Vec<_> = indices(mask).map(|i| gone[i]).collect();
+            if items.iter().map(|o| o.price).sum::<u32>() != spent {
+                continue;
+            }
+            let contacts = items.iter().filter(|o| CONTACTS.contains(&o.name)).count();
+            let seals = items.iter().filter(|o| SEALS.contains(&o.name)).count();
+            if before.contacts.len() + contacts != b.contacts.len()
+                || before.seals.len() + seals != b.seals.len()
             {
-                return None;
+                continue;
             }
-        } else {
-            result = Some(items);
+            // If the user explicitly opened a popup on a newly added contact slot, respect that OCR name.
+            if let Some((h_slot, _)) = b.hover {
+                if h_slot >= before.contacts.len() {
+                    if let Some(h_name) = b
+                        .contacts
+                        .get(h_slot)
+                        .map(|c| c.name)
+                        .filter(|s| !s.is_empty())
+                    {
+                        if !items.iter().any(|o| o.name == h_name) {
+                            continue;
+                        }
+                    }
+                }
+            }
+            if strict_names
+                && items.iter().any(|o| {
+                    let count = items.iter().filter(|p| p.name == o.name).count();
+                    if CONTACTS.contains(&o.name) {
+                        before.contacts.iter().filter(|j| j.name == o.name).count() + count
+                            > b.contacts
+                                .iter()
+                                .filter(|j| j.name == o.name || j.name.is_empty())
+                                .count()
+                    } else if SEALS.contains(&o.name) {
+                        before.seals.iter().filter(|&&s| s == o.name).count() + count
+                            > b.seals
+                                .iter()
+                                .filter(|&&s| s == o.name || s.is_empty())
+                                .count()
+                    } else {
+                        false
+                    }
+                })
+            {
+                continue;
+            }
+            items.sort_by_key(|o| (o.name, o.extra));
+            if let Some(previous) = &result {
+                // Identical offers in different slots imply the same upgrade when the shop has closed.
+                if previous
+                    .iter()
+                    .map(|o| (o.name, o.extra))
+                    .ne(items.iter().map(|o| (o.name, o.extra)))
+                {
+                    return None;
+                }
+            } else {
+                result = Some(items);
+            }
         }
-    }
-    result
+        result
+    };
+    // Prefer exact template-consistent matches first, then fall back to shop OCR ground truth
+    // (price + vanished tile + inventory slot count) so a false template match on a brand-new
+    // crown/seal icon can never reject or hijack a real shop purchase.
+    find_matching(true).or_else(|| find_matching(false))
 }
 
 impl Pilot {
@@ -233,6 +256,29 @@ impl Pilot {
     }
     pub fn current_advice_only(&self) -> Advice {
         self.advice.clone()
+    }
+    /// Fallback when AutoExecute selects all cards for `checkLevel` but the level preview OCR
+    /// cannot be read after a timeout: clears `pending_levels[kind]` so play can continue cleanly.
+    pub fn clear_pending_level_for_current(&mut self) -> bool {
+        if self.advice.action != "checkLevel" || self.board.selected == 0 || self.game.cards.is_empty()
+        {
+            return false;
+        }
+        let kind = score(&self.game, self.board.selected, false).kind;
+        if !self.game.pending_levels[kind] {
+            return false;
+        }
+        self.game.pending_levels[kind] = false;
+        self.game.estimated = true;
+        let mut a = strategy::play(&self.game, self.board.selected, self.board.using);
+        a.shop = self.board.shop;
+        a.money = self.game.money;
+        a.round = self.game.round;
+        a.rounds = self.game.rounds;
+        a.applied.clone_from(&self.applied);
+        a.learned = self.library.learned();
+        self.advice = a;
+        true
     }
     pub fn new(deck: usize, library: Library) -> Self {
         let configured_deck = deck.min(5);
@@ -313,7 +359,12 @@ impl Pilot {
         {
             self.pending_selection = Some((b.round, b.hands, b.selected));
         }
-        if self.pending.as_ref().is_none_or(|p| !p.same_state(&b)) {
+        // Require 2 identical frames before applying a state transition, but immediately confirm
+        // when the board still matches our already-confirmed state (prevents 1-frame cursor/shimmer
+        // misses from bouncing the overlay back to "wait").
+        if b.same_state(&self.board) {
+            self.pending = Some(b.clone());
+        } else if self.pending.as_ref().is_none_or(|p| !p.same_state(&b)) {
             self.pending = Some(b);
             return None;
         }
@@ -417,6 +468,8 @@ impl Pilot {
         let mid_run_first = g.round == 0 && prev.contacts.is_empty() && (b.shop || b.round > 1);
         let new_round = !b.shop && (prev.shop || g.round != b.round);
         let mut acquired = Vec::new();
+        let mut confirmed_contact_slots: Vec<usize> = Vec::new();
+        let mut confirmed_seal_slots: Vec<usize> = Vec::new();
         if !prev.shop {
             self.applied.clear()
         }
@@ -479,6 +532,8 @@ impl Pilot {
                 ) {
                     acquired = items;
                     let mut changes = Vec::new();
+                    let mut next_new_contact = before.contacts.len();
+                    let mut next_new_seal = before.seals.len();
                     for o in &acquired {
                         lib.log(
                             g.round,
@@ -501,28 +556,57 @@ impl Pilot {
                                 .and_then(|u| u.goods.get(o.slot))
                                 .and_then(|(_, text)| parse_growth(o.name, text))
                                 .unwrap_or(0);
-                            let single = b.contacts.len() == before.contacts.len() + 1;
-                            if let Some(j) = b.contacts.iter_mut().find(|c| c.name == o.name) {
-                                if o.extra != 0 {
-                                    j.extra = o.extra
-                                }
-                                if init_growth != 0 {
-                                    j.growth = init_growth
-                                }
-                            } else if single {
-                                if let Some(j) = b.contacts.last_mut().filter(|c| c.name.is_empty())
-                                {
-                                    j.name = o.name;
-                                    j.extra = o.extra;
-                                    j.growth = init_growth;
-                                }
+                            if next_new_contact < b.contacts.len() {
+                                // Prefer a newly appended slot that already matches or is empty;
+                                // otherwise unconditionally overwrite the newly appended slot with
+                                // shop OCR ground truth (preventing crown template hijacks).
+                                let target_slot = (before.contacts.len()..b.contacts.len())
+                                    .find(|&idx| {
+                                        !confirmed_contact_slots.contains(&idx)
+                                            && b.contacts[idx].name == o.name
+                                    })
+                                    .or_else(|| {
+                                        (before.contacts.len()..b.contacts.len()).find(|&idx| {
+                                            !confirmed_contact_slots.contains(&idx)
+                                                && b.contacts[idx].name.is_empty()
+                                        })
+                                    })
+                                    .or_else(|| {
+                                        (before.contacts.len()..b.contacts.len())
+                                            .find(|&idx| !confirmed_contact_slots.contains(&idx))
+                                    })
+                                    .unwrap_or(next_new_contact);
+                                let j = &mut b.contacts[target_slot];
+                                j.name = o.name;
+                                j.extra = o.extra;
+                                j.growth = init_growth;
+                                j.sell = 0;
+                                j.needs_sync = false;
+                                confirmed_contact_slots.push(target_slot);
+                                next_new_contact += 1;
                             }
                             changes.push(o.name.to_string());
                         } else {
-                            if b.seals.len() == before.seals.len() + 1 {
-                                if let Some(s) = b.seals.last_mut().filter(|s| s.is_empty()) {
-                                    *s = o.name
-                                }
+                            if next_new_seal < b.seals.len() {
+                                let target_slot = (before.seals.len()..b.seals.len())
+                                    .find(|&idx| {
+                                        !confirmed_seal_slots.contains(&idx)
+                                            && b.seals[idx] == o.name
+                                    })
+                                    .or_else(|| {
+                                        (before.seals.len()..b.seals.len()).find(|&idx| {
+                                            !confirmed_seal_slots.contains(&idx)
+                                                && b.seals[idx].is_empty()
+                                        })
+                                    })
+                                    .or_else(|| {
+                                        (before.seals.len()..b.seals.len())
+                                            .find(|&idx| !confirmed_seal_slots.contains(&idx))
+                                    })
+                                    .unwrap_or(next_new_seal);
+                                b.seals[target_slot] = o.name;
+                                confirmed_seal_slots.push(target_slot);
+                                next_new_seal += 1;
                             }
                             changes.push(o.name.to_string());
                         }
@@ -701,7 +785,7 @@ impl Pilot {
                 prev.selected & ((1u32 << g.cards.len().min(16)) - 1)
             };
             if !name.is_empty()
-                && strategy::seal_targets(name, g.cards.len()).contains(&valid_selected)
+                && strategy::valid_seal_targets(name, g.cards.len()).contains(&valid_selected)
             {
                 let targets = indices(valid_selected)
                     .map(|i| g.cards[i].label())
@@ -781,8 +865,8 @@ impl Pilot {
                 cur
             };
             let prev_n = prev_counts.get(j.name).copied().unwrap_or(0);
-            let just_bought =
-                bought_counts.get(j.name).copied().unwrap_or(0) > 0 && occ_idx >= prev_n;
+            let just_bought = confirmed_contact_slots.contains(&i)
+                || (bought_counts.get(j.name).copied().unwrap_or(0) > 0 && occ_idx >= prev_n);
             if let Some(old) = (!j.name.is_empty() && !just_bought)
                 .then(|| g.contacts.iter().filter(|p| p.name == j.name).nth(occ_idx))
                 .flatten()
@@ -826,18 +910,19 @@ impl Pilot {
                     lib.log(g.round, "details", j.name, text)
                 }
             }
-            if !matches!(j.extra, 2 | 3 | 4)
-                && (detail.is_some()
-                    || acquired.iter().any(|o| o.name == j.name)
-                    || super::vision::identify(lib, "contact", &ui.icons[i]) == Some(j.name))
-            {
-                if let Err(e) = lib.remember(
-                    "contact",
-                    j.name,
-                    &ui.icons[i],
-                    g.round,
-                    detail.unwrap_or(EXTRAS[j.extra as usize]),
-                ) {
+            let ocr_confirmed = detail.is_some() || confirmed_contact_slots.contains(&i);
+            if ocr_confirmed {
+                if !matches!(j.extra, 1..=4) {
+                    if let Err(e) = lib.remember(
+                        "contact",
+                        j.name,
+                        &ui.icons[i],
+                        g.round,
+                        detail.unwrap_or(EXTRAS[j.extra as usize]),
+                    ) {
+                        eprintln!("[redvine] {e}")
+                    }
+                } else if let Err(e) = lib.quarantine_conflicts("contact", j.name, &ui.icons[i]) {
                     eprintln!("[redvine] {e}")
                 }
             }
@@ -873,11 +958,15 @@ impl Pilot {
             if name.is_empty() {
                 lib.unknown(g.round, "seal", &ui.wax[i]);
             } else {
+                let seal_confirmed = confirmed_seal_slots.contains(&i)
+                    || (b.seal_ocr_mask & (1 << i) != 0);
                 if b.using == Some(i) && !b.seal_text.is_empty() && prev.seal_text != b.seal_text {
                     lib.log(g.round, "details", name, &b.seal_text);
                 }
-                if let Err(e) = lib.remember("seal", name, &ui.wax[i], g.round, &b.seal_text) {
-                    eprintln!("[redvine] {e}")
+                if seal_confirmed {
+                    if let Err(e) = lib.remember("seal", name, &ui.wax[i], g.round, &b.seal_text) {
+                        eprintln!("[redvine] {e}")
+                    }
                 }
             }
         }
@@ -890,16 +979,21 @@ impl Pilot {
             g.marked = 0;
             g.target = 0;
             g.score = 0;
-            for o in &b.offers {
-                let (icon, text) = &ui.goods[o.slot];
-                if let Err(e) = lib.remember(
-                    "shop",
-                    o.name,
-                    icon,
-                    g.round,
-                    &format!("{} · {text}", o.price),
-                ) {
-                    eprintln!("[redvine] {e}")
+            if b.hover.is_none() {
+                for o in &b.offers {
+                    if b.shop_ocr_mask & (1 << o.slot) == 0 {
+                        continue;
+                    }
+                    let (icon, text) = &ui.goods[o.slot];
+                    if let Err(e) = lib.remember(
+                        "shop",
+                        o.name,
+                        icon,
+                        g.round,
+                        &format!("{} · {text}", o.price),
+                    ) {
+                        eprintln!("[redvine] {e}")
+                    }
                 }
             }
             return;

@@ -89,9 +89,24 @@ fn best_play(g: &Game) -> (u32, Score) {
 pub fn seal_targets(name: &str, n: usize) -> Vec<u32> {
     let (min, max) = match name {
         "溢流" => (0, 0),
-        "赋权" | "升格" => (2, 2),
+        "赋权" | "升格" => (2u32.min(n as u32), 2),
         "结晶" | "振翅" | "生息" | "趋光" => (1, 3),
         "衰变" => (1, 2),
+        _ => (1, 1),
+    };
+    if max == 0 {
+        return vec![0];
+    }
+    subsets_range(n, min, max).collect()
+}
+
+/// Valid card masks accepted when reconciling a seal the player actually consumed
+/// (allows applying 1 or 2 cards for 2-target seals like 赋权/升格).
+pub fn valid_seal_targets(name: &str, n: usize) -> Vec<u32> {
+    let (min, max) = match name {
+        "溢流" => (0, 0),
+        "赋权" | "升格" | "衰变" => (1, 2),
+        "结晶" | "振翅" | "生息" | "趋光" => (1, 3),
         _ => (1, 1),
     };
     if max == 0 {
@@ -331,12 +346,19 @@ pub fn play(g: &Game, selected: u32, using: Option<usize>) -> Advice {
             return a;
         }
     } else {
-        let mut best_seal = None;
+        let mut best_seal: Option<(usize, u32, Score)> = None;
         let mut candidates = Vec::new();
+        let active_slots = if using.is_some() { 1 } else { g.seals.len().max(1) };
+        let per_slot_budget = Duration::from_millis((290 / active_slots as u64).max(95));
+        let seal_better = |cand: &Score, cur: &Score| {
+            cand.points > cur.points
+                || (cand.points == cur.points && cand.coins > cur.coins + 1e-6)
+        };
         for (slot, &seal) in g.seals.iter().enumerate() {
             if using.is_some_and(|s| s != slot) {
                 continue;
             }
+            let slot_started = Instant::now();
             for targets in seal_targets(seal, g.cards.len()) {
                 let mut next = g.clone();
                 change(&mut next, seal, targets);
@@ -347,14 +369,14 @@ pub fn play(g: &Game, selected: u32, using: Option<usize>) -> Advice {
                 let value = s.points;
                 if best_seal
                     .as_ref()
-                    .is_none_or(|(_, _, b): &(usize, u32, Score)| value > b.points)
+                    .is_none_or(|(_, _, b)| seal_better(&s, b))
                 {
                     best_seal = Some((slot, targets, s));
                 }
                 if g.seals.len() >= 2 {
                     candidates.push((value, slot, targets, next));
                 }
-                if started.elapsed() > Duration::from_millis(290) {
+                if slot_started.elapsed() > per_slot_budget {
                     break;
                 }
             }
@@ -365,7 +387,8 @@ pub fn play(g: &Game, selected: u32, using: Option<usize>) -> Advice {
                 .is_some_and(|(_, _, s)| s.points < g.gap())
         {
             candidates.sort_by_key(|x| std::cmp::Reverse(x.0));
-            'chain: for (_, slot, first, next) in candidates.into_iter().take(6) {
+            let chain_limit = if using.is_some() { 8 } else { 6 };
+            'chain: for (_, slot, first, next) in candidates.into_iter().take(chain_limit) {
                 for second_slot in 0..g.seals.len() {
                     if second_slot == slot {
                         continue;
@@ -380,14 +403,16 @@ pub fn play(g: &Game, selected: u32, using: Option<usize>) -> Advice {
                             a.reason = "chain";
                             break 'chain;
                         }
-                        if started.elapsed() > Duration::from_millis(390) {
+                        if started.elapsed() > Duration::from_millis(420) {
                             break 'chain;
                         }
                     }
                 }
             }
         }
-        if let Some((slot, targets, s)) = best_seal.filter(|(_, _, s)| s.points > base.points) {
+        if let Some((slot, targets, s)) = best_seal.filter(|(_, _, s)| {
+            s.points > base.points || (s.points >= base.points && s.coins > base.coins + 0.01)
+        }) {
             if s.points >= g.gap() || g.hands == 1 && g.discards == 0 || using.is_some() {
                 a.action = if using.is_some() { "target" } else { "seal" };
                 a.slot = slot;
@@ -765,7 +790,8 @@ pub fn shop(g: &Game, offers: &[Offer], refresh: u32) -> Advice {
             continue;
         }
         let info = CONTACTS.contains(&o.name);
-        let full = info && g.contacts.len() >= g.capacity && o.extra != 4;
+        // In Red Vine, even 狂热 (知情者上限+1, extra == 4) requires an empty contact slot to buy.
+        let full = info && g.contacts.len() >= g.capacity;
         let choices = if full { g.contacts.len() } else { 1 };
         for i in 0..choices {
             let mut next = g.clone();
@@ -788,6 +814,15 @@ pub fn shop(g: &Game, offers: &[Offer], refresh: u32) -> Advice {
             next.money -= o.price;
             let mut bonus = 0.;
             if info {
+                if o.extra == 4 {
+                    next.capacity += 1;
+                    let horizon = if g.rounds > 0 {
+                        (g.rounds.saturating_sub(g.round) as f64 / 4.).min(1.)
+                    } else {
+                        1.
+                    };
+                    bonus += 0.12 * horizon;
+                }
                 next.contacts.push(Contact {
                     name: o.name,
                     extra: o.extra,

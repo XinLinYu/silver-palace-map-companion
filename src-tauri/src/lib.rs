@@ -9957,12 +9957,10 @@ async fn toggle_minigame_internal(
             .as_deref()
             .unwrap_or(&cfg.minigame_selected),
     );
-    let mode = if game == minigame::MinigameKind::RedVine {
-        minigame::MinigameRunMode::VisualHint
-    } else { minigame::MinigameRunMode::parse(
+    let mode = minigame::MinigameRunMode::parse(
         override_mode.as_deref().unwrap_or(&cfg.minigame_mode),
         cfg.minigame_auto_risk_accepted,
-    ) };
+    );
 
     // Cancel any previous transient alert hide timer
     state.minigame_notice_seq.fetch_add(1, Ordering::SeqCst);
@@ -9974,7 +9972,7 @@ async fn toggle_minigame_internal(
 
     // If AutoExecute is blocked by Windows UIPI (game runs as Administrator while companion is
     // standard user), immediately trigger standard Windows UAC elevation and auto-resume upon approval.
-    if game == minigame::MinigameKind::Coffee && mode == minigame::MinigameRunMode::AutoExecute {
+    if mode == minigame::MinigameRunMode::AutoExecute {
         if let Some(game_info) = inspect_game_window(None, |_, _| None).filter(|w| !w.is_fallback_fg) {
             if !game_info.is_iconic {
                 let priv_st = minigame::input_exec::check_input_privilege_compat(game_info.hwnd);
@@ -9986,13 +9984,20 @@ async fn toggle_minigame_internal(
                         );
                     }
                     request_uac_relaunch_internal(app, Some(game.as_str().to_string())).await?;
+                    let game_zh = if game == minigame::MinigameKind::RedVine {
+                        "红藤秘弈"
+                    } else {
+                        "咖啡工坊"
+                    };
                     return Ok(minigame::MinigameStatusPayload {
                         active: false,
                         game,
                         mode,
                         phase_label: "正在切换至管理员进程...".to_string(),
-                        summary: "已通过 UAC 授权，正在以管理员身份重启并自动开始咖啡工坊"
-                            .to_string(),
+                        summary: format!(
+                            "已通过 UAC 授权，正在以管理员身份重启并自动开始{}",
+                            game_zh
+                        ),
                         last_stop_reason: None,
                         privilege: priv_st,
                         coffee_stats: None,
@@ -10052,6 +10057,15 @@ async fn toggle_minigame_internal(
                         "自动输入被拦截".to_string(),
                         stop_reason.as_message().to_string(),
                         6500,
+                    );
+                }
+                StopReason::RunEnded => {
+                    show_minigame_overlay_notice(
+                        &app_dn,
+                        Some(rect),
+                        "红藤秘弈已结束".to_string(),
+                        stop_reason.as_message().to_string(),
+                        4500,
                     );
                 }
                 _ => {

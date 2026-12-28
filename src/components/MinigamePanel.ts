@@ -432,7 +432,9 @@ export class MinigamePanel {
       } else {
         const game = this.config.minigameSelected ?? 'coffee';
         const mode =
-          game === 'redvine' || this.config.minigameMode === 'visualHint' ? 'visualHint' : 'autoExecute';
+          (this.config.minigameAutoRiskAccepted ?? true) && this.config.minigameMode === 'autoExecute'
+            ? 'autoExecute'
+            : 'visualHint';
         this.status = await invoke<MinigameStatusPayload>('toggle_minigame_session', {
           game,
           mode,
@@ -620,6 +622,49 @@ export class MinigamePanel {
           )}</div>`
         : '';
 
+    const modeDescKey: MessageKey = isRedVine
+      ? activeMode === 'autoExecute'
+        ? 'minigame.rv.modeAutoDesc'
+        : 'minigame.rv.modeHintDesc'
+      : activeMode === 'autoExecute'
+        ? 'minigame.modeAutoDesc'
+        : 'minigame.modeHintDesc';
+
+    const privHtml = `
+      <div class="mg-priv-row ${privTone}">
+        <div class="mg-priv-text">
+          <span>${escapeHtml(coffeeText(priv.message) || t('minigame.privChecking'))}</span>
+        </div>
+        <button type="button" class="mg-icon-btn" data-mg-act="refresh-priv" title="${escapeHtml(t('minigame.refreshPriv'))}">
+          ${iconHtml('refreshCw', 13)}
+        </button>
+      </div>
+
+      ${
+        priv.uipiBlocked && !this.status.active
+          ? `<div class="sp-row">
+              <button type="button" class="chosen" data-mg-act="relaunch-admin" ${this.relaunchBusy ? 'disabled' : ''}>
+                ${iconHtml('shieldAlert', 14)}<span>${escapeHtml(
+                  this.relaunchBusy
+                    ? t('minigame.relaunchAdminBusy')
+                    : t('minigame.relaunchAdminBtn'),
+                )}</span>
+              </button>
+            </div>`
+          : ''
+      }
+    `;
+
+    const rvSummaryText = this.status.active
+      ? REDVINE_ACTION_KEYS.has(this.status.summary)
+        ? t(('minigame.rv.' + this.status.summary) as MessageKey)
+        : coffeeText(this.status.summary)
+      : this.status.game === 'redvine' && this.status.lastStopReason
+        ? coffeeText(this.status.lastStopReason)
+        : this.resourcesReady
+          ? t('minigame.rv.ready')
+          : '';
+
     host.innerHTML = `
       ${this.errorMsg ? `<p role="alert" class="sp-error">${escapeHtml(coffeeText(this.errorMsg))}</p>` : ''}
 
@@ -634,6 +679,21 @@ export class MinigamePanel {
           </button>
         </div>
       </div>
+
+      <div class="mg-section">
+        <div class="mg-label">${escapeHtml(t('minigame.selectMode'))}</div>
+        <div class="sp-row">
+          <button type="button" class="${activeMode === 'visualHint' ? 'chosen' : ''}" data-mg-mode="visualHint" ${this.status.active ? 'disabled' : ''}>
+            ${iconHtml('eye', 14)}<span>${escapeHtml(t('minigame.modeHintShort'))}</span>
+          </button>
+          <button type="button" class="${activeMode === 'autoExecute' ? 'chosen' : ''}" data-mg-mode="autoExecute" ${this.status.active ? 'disabled' : ''}>
+            ${iconHtml('play', 14)}<span>${escapeHtml(t('minigame.modeAutoShort'))}</span>
+          </button>
+        </div>
+        <small class="mg-hint">${escapeHtml(t(modeDescKey))}</small>
+      </div>
+
+      ${riskBoxHtml}
 
       ${
         isRedVine
@@ -672,30 +732,24 @@ export class MinigamePanel {
               }
               <div class="mg-status-card ${this.status.active ? 'is-running' : ''}" role="status">
                 <div class="mg-status-head"><strong>${escapeHtml(t('minigame.gameRedVine'))}</strong>
-                  <span class="mg-badge ${this.status.active ? 'is-running' : ''}">${escapeHtml(this.status.active ? t('minigame.runningBadge') : t('minigame.modeHintShort'))}</span></div>
-                ${
-                  this.status.active
-                    ? escapeHtml(
-                        t(
-                          ('minigame.rv.' +
-                            (REDVINE_ACTION_KEYS.has(this.status.summary) ? this.status.summary : 'wait')) as MessageKey,
-                        ),
-                      )
-                    : this.status.game === 'redvine' && this.status.lastStopReason
-                      ? escapeHtml(coffeeText(this.status.lastStopReason))
-                      : this.resourcesReady
-                        ? escapeHtml(t('minigame.rv.ready'))
-                        : ''
-                }
+                  <span class="mg-badge ${this.status.active ? 'is-running' : ''}">${escapeHtml(
+                    this.status.active
+                      ? t('minigame.runningBadge')
+                      : paused
+                        ? t('minigame.coffee.paused')
+                        : t(activeMode === 'autoExecute' ? 'minigame.modeAutoShort' : 'minigame.modeHintShort'),
+                  )}</span></div>
+                ${escapeHtml(rvSummaryText)}
               </div>
               <div class="sp-row">
                 ${
                   !this.resourcesReady && !this.status.active
                     ? `<button type="button" class="chosen rv-download" data-mg-act="install" aria-busy="${this.installing}" style="--rv-progress:${this.downloadPercent}%" ${this.installing ? 'disabled' : ''}>${this.installing ? escapeHtml(t(this.downloadPercent >= 99 ? 'minigame.rv.checking' : 'minigame.rv.installing')) + ' ' + this.downloadPercent + '%' : escapeHtml(t('minigame.rv.download'))}</button>`
-                    : `<button type="button" class="chosen" data-mg-act="toggle" ${this.toggleBusy ? 'disabled' : ''}>${escapeHtml(t(this.status.active ? 'minigame.stopBtn' : 'minigame.startBtn', { key: hkToggle }))}</button>
+                    : `<button type="button" class="${this.status.active ? '' : 'chosen'}" data-mg-act="toggle" ${this.toggleBusy ? 'disabled' : ''}>${escapeHtml(t(this.status.active ? 'minigame.stopBtn' : paused ? 'minigame.coffee.resume' : 'minigame.startBtn', { key: hkToggle }))}</button>
                      <button type="button" data-mg-act="diagnose" ${this.diagBusy || this.status.active ? 'disabled' : ''}>${escapeHtml(t(this.diagBusy ? 'minigame.diagnosingBtn' : 'minigame.diagnoseBtn'))}</button>`
                 }
               </div>
+              ${privHtml}
               ${
                 this.resourcesReady && !this.status.active
                   ? `<div class="sp-row">
@@ -707,21 +761,6 @@ export class MinigamePanel {
               <div class="mg-hotkey-foot">${escapeHtml(t('minigame.hotkeyFoot', { toggle: hkToggle, stop: hkStop }))}</div>
             </div>`
           : `
-      <div class="mg-section">
-        <div class="mg-label">${escapeHtml(t('minigame.selectMode'))}</div>
-        <div class="sp-row">
-          <button type="button" class="${activeMode === 'visualHint' ? 'chosen' : ''}" data-mg-mode="visualHint" ${this.status.active ? 'disabled' : ''}>
-            ${iconHtml('eye', 14)}<span>${escapeHtml(t('minigame.modeHintShort'))}</span>
-          </button>
-          <button type="button" class="${activeMode === 'autoExecute' ? 'chosen' : ''}" data-mg-mode="autoExecute" ${this.status.active ? 'disabled' : ''}>
-            ${iconHtml('play', 14)}<span>${escapeHtml(t('minigame.modeAutoShort'))}</span>
-          </button>
-        </div>
-        <small class="mg-hint">${escapeHtml(
-          activeMode === 'autoExecute' ? t('minigame.modeAutoDesc') : t('minigame.modeHintDesc'),
-        )}</small>
-      </div>
-
       ${
         activeMode === 'autoExecute'
           ? `<div class="mg-section">
@@ -739,8 +778,6 @@ export class MinigamePanel {
             </div>`
           : ''
       }
-
-      ${riskBoxHtml}
 
       <div class="mg-status-card ${this.status.active ? 'is-running' : ''}">
         <div class="mg-status-head">
@@ -784,28 +821,7 @@ export class MinigamePanel {
         <small class="mg-hint">${escapeHtml(t('minigame.coffee.actionKeyDesc'))}</small>
       </div>
 
-      <div class="mg-priv-row ${privTone}">
-        <div class="mg-priv-text">
-          <span>${escapeHtml(coffeeText(priv.message) || t('minigame.privChecking'))}</span>
-        </div>
-        <button type="button" class="mg-icon-btn" data-mg-act="refresh-priv" title="${escapeHtml(t('minigame.refreshPriv'))}">
-          ${iconHtml('refreshCw', 13)}
-        </button>
-      </div>
-
-      ${
-        priv.uipiBlocked && !this.status.active
-          ? `<div class="sp-row">
-              <button type="button" class="chosen" data-mg-act="relaunch-admin" ${this.relaunchBusy ? 'disabled' : ''}>
-                ${iconHtml('shieldAlert', 14)}<span>${escapeHtml(
-                  this.relaunchBusy
-                    ? t('minigame.relaunchAdminBusy')
-                    : t('minigame.relaunchAdminBtn'),
-                )}</span>
-              </button>
-            </div>`
-          : ''
-      }
+      ${privHtml}
 
       <div class="sp-row">
         <button type="button" data-mg-act="diagnose" ${this.diagBusy || this.status.active ? 'disabled' : ''}>

@@ -1035,6 +1035,262 @@ fn new_run_reset_restores_configured_deck_and_reconciles_consumed_seal() {
 }
 
 #[test]
+fn shop_purchase_overrides_false_crown_template_and_quarantines_conflict() {
+    // Reproduces Session 17 R1/R3/R4 live bug:
+    // A pre-existing confirmed pattern for 霜雪之冠 sits within conflict distance of 血蔷之冠's icon.
+    // When buying 血蔷之冠 from the shop, even if observe() speculatively pre-filled the new slot
+    // with "霜雪之冠", purchases() must reconcile using shop OCR ground truth, overwrite the new
+    // slot with "血蔷之冠", and quarantine the conflicting 霜雪之冠 pattern so it cannot snap back.
+    let mut lib = memory::Library::init(rusqlite::Connection::open_in_memory().unwrap()).unwrap();
+    let frost_icon = vec![80u8; 480];
+    let mut rose_icon = frost_icon.clone();
+    // Slight difference (~10.0) so frost_icon falsely matches rose_icon under identify()
+    for c in rose_icon.chunks_exact_mut(3).take(40) {
+        c[0] = 100;
+        c[1] = 80;
+        c[2] = 80;
+    }
+    let d = memory::distance(&frost_icon, &rose_icon);
+    assert!(d < 12.5, "expected close test icons, got d={d}");
+    // Confirm 霜雪之冠 with 2 independent votes
+    lib.remember("contact", "霜雪之冠", &frost_icon, 1, "").unwrap();
+    lib.remember("contact", "霜雪之冠", &frost_icon, 2, "").unwrap();
+    assert_eq!(lib.identify("contact", &rose_icon), Some("霜雪之冠"));
+
+    let mut pilot = Pilot::new(0, lib);
+    pilot.game.known.fill(true);
+    pilot.game.round = 4;
+    let base_icon = vec![20u8; 480];
+    let mut shop0 = Board {
+        shop: true,
+        round: 4,
+        rounds: 14,
+        money: 20,
+        refresh: 4,
+        capacity: 5,
+        seal_capacity: 2,
+        contacts: vec![Contact { name: "同谋", ..Default::default() }],
+        offers: vec![Offer { name: "血蔷之冠", price: 5, extra: 0, slot: 1 }],
+        shop_ocr_mask: 0b0010,
+        ..Board::default()
+    };
+    let ui0 = Layout {
+        icons: vec![base_icon.clone()],
+        goods: vec![Default::default(); 4],
+        ..Layout::default()
+    };
+    pilot.update(&mut shop0, &ui0);
+    pilot.board = shop0;
+    pilot.ui = ui0;
+
+    // Player buys 血蔷之冠 ($5); observe() speculatively mis-guessed slot 1 as 霜雪之冠!
+    let mut shop1 = Board {
+        shop: true,
+        round: 4,
+        rounds: 14,
+        money: 15,
+        refresh: 4,
+        capacity: 5,
+        seal_capacity: 2,
+        contacts: vec![
+            Contact { name: "同谋", ..Default::default() },
+            Contact { name: "霜雪之冠", ..Default::default() },
+        ],
+        offers: vec![],
+        ..Board::default()
+    };
+    let ui1 = Layout {
+        icons: vec![base_icon, rose_icon.clone()],
+        goods: vec![Default::default(); 4],
+        ..Layout::default()
+    };
+    pilot.update(&mut shop1, &ui1);
+    pilot.board = shop1;
+    pilot.ui = ui1;
+
+    assert_eq!(
+        pilot.game.contacts.iter().map(|c| c.name).collect::<Vec<_>>(),
+        vec!["同谋", "血蔷之冠"],
+        "Shop OCR ground truth must overwrite speculative crown template mismatch"
+    );
+    assert_eq!(
+        pilot.library.identify("contact", &rose_icon),
+        None,
+        "Conflicting 霜雪之冠 pattern must be quarantined immediately on shop purchase"
+    );
+}
+
+#[test]
+fn conflict_zone_has_no_dead_gap_and_shimmer_hover_quarantines_without_self_reinforcing() {
+    let mut lib = memory::Library::init(rusqlite::Connection::open_in_memory().unwrap()).unwrap();
+    // Create two RGB features separated by ~14.0 (previously inside the 13..14 dead zone!).
+    let base = vec![60u8; 480];
+    let mut nearby = base.clone();
+    for px in nearby.chunks_exact_mut(3).take(50) {
+        px[0] = 85;
+        px[1] = 60;
+        px[2] = 60;
+    }
+    let d = memory::distance(&base, &nearby);
+    assert!(
+        (11.0..=16.0).contains(&d),
+        "test fixture distance should sit in the 11..16 boundary band, got {d}"
+    );
+    lib.remember("contact", "血亲之冠", &base, 1, "").unwrap();
+    lib.remember("contact", "血亲之冠", &base, 2, "").unwrap();
+    // Hovering a 恐惧 (extra=1) contact via quarantine_conflicts blocks the conflicting template
+    // without inserting a shimmering positive template.
+    let quarantined = lib.quarantine_conflicts("contact", "三位之冠", &nearby).unwrap();
+    assert_eq!(quarantined, 1);
+    assert_eq!(lib.identify("contact", &base), None);
+    assert_eq!(lib.identify("contact", &nearby), None);
+
+    // Chroma-weighted RGB distance separates pure hue shifts even when mean luminance is identical.
+    let mut red_crown = vec![60u8; 480];
+    let mut green_crown = vec![60u8; 480];
+    for i in 0..40 {
+        red_crown[i * 3] = 120;
+        red_crown[i * 3 + 1] = 30;
+        red_crown[i * 3 + 2] = 30;
+        green_crown[i * 3] = 30;
+        green_crown[i * 3 + 1] = 120;
+        green_crown[i * 3 + 2] = 30;
+    }
+    let chroma_d = memory::distance(&red_crown, &green_crown);
+    assert!(
+        chroma_d > 45.0,
+        "Identical-luminance red vs green crowns must separate sharply, got {chroma_d}"
+    );
+}
+
+#[test]
+fn second_copy_purchase_with_edition_does_not_overwrite_first_copy() {
+    let lib = memory::Library::init(rusqlite::Connection::open_in_memory().unwrap()).unwrap();
+    let mut pilot = Pilot::new(0, lib);
+    pilot.game.round = 4;
+    pilot.game.rounds = 14;
+    pilot.game.money = 20;
+    pilot.game.contacts = vec![Contact {
+        name: "弃子之冠",
+        extra: 0,
+        ..Default::default()
+    }];
+
+    let mut s1 = shop_frame();
+    s1.round = 4;
+    s1.money = 20;
+    s1.contacts = vec![Contact { name: "弃子之冠", extra: 0, ..Default::default() }];
+    s1.offers = vec![Offer {
+        name: "弃子之冠",
+        price: 5,
+        extra: 1, // 恐惧 edition on the 2nd copy
+        slot: 0,
+    }];
+    observe_step(&mut pilot, s1);
+
+    let mut s2 = shop_frame();
+    s2.round = 4;
+    s2.money = 15;
+    s2.contacts = vec![
+        Contact { name: "弃子之冠", extra: 0, ..Default::default() },
+        Contact::default(),
+    ];
+    s2.offers = vec![];
+    observe_step(&mut pilot, s2);
+    assert_eq!(pilot.game.contacts.len(), 2);
+    assert_eq!(pilot.game.contacts[0].extra, 0, "Existing copy edition must stay 0");
+    assert_eq!(pilot.game.contacts[1].name, "弃子之冠");
+    assert_eq!(pilot.game.contacts[1].extra, 1, "New copy must receive 恐惧 edition");
+}
+
+#[test]
+fn non_ocr_identify_and_hovered_shop_never_self_reinforce_patterns() {
+    let mut lib = memory::Library::init(rusqlite::Connection::open_in_memory().unwrap()).unwrap();
+    let icon = vec![90u8; 480];
+    let seal_icon = vec![120u8; 480];
+    let shop_icon = vec![150u8; 480];
+    // Confirm 霜雪之冠 & 趋光 with 2 votes initially
+    lib.remember("contact", "霜雪之冠", &icon, 1, "").unwrap();
+    lib.remember("contact", "霜雪之冠", &icon, 2, "").unwrap();
+    lib.remember("seal", "趋光", &seal_icon, 1, "").unwrap();
+    lib.remember("seal", "趋光", &seal_icon, 2, "").unwrap();
+
+    let mut pilot = Pilot::new(0, lib);
+    pilot.game.known.fill(true);
+    pilot.game.round = 3;
+
+    // Advance to R4 with contacts/seals identified ONLY via template (no hover, no buy, seal_ocr_mask=0)
+    // and verify no self-reinforcement vote or contact/seal observation is emitted.
+    let mut r4 = Board {
+        round: 4,
+        rounds: 14,
+        money: 20,
+        hands: 4,
+        discards: 4,
+        target: 1500,
+        total: 52,
+        remaining: 44,
+        capacity: 5,
+        seal_capacity: 2,
+        contacts: vec![Contact { name: "霜雪之冠", ..Default::default() }],
+        seals: vec!["趋光"],
+        cards: vec![Card { rank: 14, suit: 0, ..Default::default() }],
+        ..Board::default()
+    };
+    let ui_r4 = Layout {
+        icons: vec![icon.clone()],
+        wax: vec![seal_icon.clone()],
+        ..Layout::default()
+    };
+    pilot.update(&mut r4, &ui_r4);
+    pilot.board = r4;
+
+    // Shop with active contact hover OR shop_ocr_mask == 0 must NOT remember shop icon.
+    let mut shop_hovered = Board {
+        shop: true,
+        round: 4,
+        rounds: 14,
+        money: 20,
+        refresh: 4,
+        capacity: 5,
+        seal_capacity: 2,
+        contacts: vec![Contact { name: "霜雪之冠", ..Default::default() }],
+        seals: vec!["趋光"],
+        offers: vec![Offer { name: "三位之冠", price: 4, extra: 0, slot: 0 }],
+        hover: Some((0, "雪花花色传闻计分时+3可信度".into())),
+        shop_ocr_mask: 0b0001,
+        ..Board::default()
+    };
+    let ui_shop = Layout {
+        icons: vec![icon.clone()],
+        wax: vec![seal_icon.clone()],
+        goods: vec![
+            (shop_icon.clone(), "打出的传闻包含三方类型+80传闻".into()),
+            Default::default(),
+            Default::default(),
+            Default::default(),
+        ],
+        ..Layout::default()
+    };
+    pilot.update(&mut shop_hovered, &ui_shop);
+    // Hovered shop must not learn shop icon
+    assert_eq!(pilot.library.identify("shop", &shop_icon), None);
+
+    // Same shop without hover, but shop_ocr_mask == 0 (resolved by fallback, not OCR), must not learn either
+    shop_hovered.hover = None;
+    shop_hovered.shop_ocr_mask = 0;
+    pilot.update(&mut shop_hovered, &ui_shop);
+    assert_eq!(pilot.library.identify("shop", &shop_icon), None);
+
+    // Once unhovered AND shop_ocr_mask has slot 0 confirmed across 2 rounds, shop learns cleanly
+    shop_hovered.shop_ocr_mask = 0b0001;
+    pilot.update(&mut shop_hovered, &ui_shop);
+    pilot.game.round = 5;
+    pilot.update(&mut shop_hovered, &ui_shop);
+    assert_eq!(pilot.library.identify("shop", &shop_icon), Some("三位之冠"));
+}
+
+#[test]
 #[ignore = "Set REDVINE_SHOP to the 24-clue screenshot and REDVINE_REPLAY to the OCR directory"]
 fn table_service() {
     let dir = PathBuf::from(std::env::var_os("REDVINE_REPLAY").unwrap());

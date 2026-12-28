@@ -543,7 +543,7 @@ impl MinigameManager {
         if !self.is_active() {
             st.active = false;
             st.game = default_game;
-            st.mode = if default_game == MinigameKind::RedVine { MinigameRunMode::VisualHint } else { default_mode };
+            st.mode = default_mode;
         }
         st.privilege = priv_st;
         st
@@ -583,7 +583,7 @@ impl MinigameManager {
 
     pub fn start_session<FOverlay, FStatus, FDone>(
         &self,
-        mut cfg: MinigameSessionConfig,
+        cfg: MinigameSessionConfig,
         on_overlay: FOverlay,
         on_status: FStatus,
         on_done: FDone,
@@ -595,7 +595,6 @@ impl MinigameManager {
         FDone: Fn(StopReason, ScreenRect) + Send + 'static,
     {
         if cfg.game == MinigameKind::RedVine {
-            cfg.mode = MinigameRunMode::VisualHint;
             if !redvine::ocr::ready(&cfg.redvine_dir) {
                 return Err("请在小游戏面板安装红藤离线识别组件".into());
             }
@@ -912,19 +911,19 @@ where
     };
     let mut guard = SafetyGuard::new(stop_flag, emergency_flag, game_hwnd, false)
         .with_client_width(initial_rect.w);
-    if cfg.game == MinigameKind::RedVine {
-        return redvine::drive(
+    let mut exec = InputExecutor::new().with_action_key(&cfg.coffee_action_key);
+    let result = if cfg.game == MinigameKind::RedVine {
+        redvine::drive(
             &cfg,
             &mut guard,
+            &mut exec,
             &redvine_state,
             &redvine_level_override,
             &mut emit,
         )
-        .err()
-        .unwrap_or(StopReason::SceneExited);
-    }
-    let mut exec = InputExecutor::new().with_action_key(&cfg.coffee_action_key);
-    let result = drive_coffee(&cfg, initial_rect, &mut guard, &mut exec, &mut emit);
+    } else {
+        drive_coffee(&cfg, initial_rect, &mut guard, &mut exec, &mut emit)
+    };
     if let Err(reason) = exec.release() {
         return reason;
     }

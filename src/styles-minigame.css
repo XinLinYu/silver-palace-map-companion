@@ -72,6 +72,17 @@ body.minigame-window-mode #app,
   color: #fca5a5;
 }
 
+.mg-status-bar.is-done {
+  border-color: rgba(52, 211, 153, 0.72);
+  background: rgba(14, 34, 28, 0.92);
+}
+
+.mg-mode-pill.is-done {
+  background: rgba(16, 185, 129, 0.24);
+  border: 1px solid rgba(52, 211, 153, 0.68);
+  color: #6ee7b7;
+}
+
 .mg-mode-pill {
   display: inline-flex;
   align-items: center;

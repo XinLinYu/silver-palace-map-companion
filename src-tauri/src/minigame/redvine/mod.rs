@@ -1,3 +1,4 @@
+mod auto;
 mod memory;
 mod observe;
 pub mod ocr;
@@ -7,6 +8,7 @@ mod strategy;
 mod vision;
 
 use super::*;
+use auto::{AutoCommand, AutoPilot, Transition};
 pub use memory::{clear_blocked, entries, reset_library, Entry};
 pub use ocr::clear_cache as clear_ocr_cache;
 pub use session::{RedvineContactSummary, RedvineStateSnapshot};
@@ -51,14 +53,82 @@ pub fn diagnose(
     })
 }
 
+fn execute_auto_command(
+    cmd: AutoCommand,
+    rect: ScreenRect,
+    img_w: u32,
+    img_h: u32,
+    park_pt: (f32, f32),
+    guard: &mut SafetyGuard,
+    exec: &mut InputExecutor,
+    frames: &mut Frames,
+    payload: &mut MinigameOverlayPayload,
+    emit: &mut impl FnMut(MinigameOverlayPayload),
+) -> Result<bool, StopReason> {
+    match cmd {
+        AutoCommand::Wait | AutoCommand::ClearPendingLevel => Ok(false),
+        AutoCommand::Click {
+            img_pt,
+            park_after,
+            summary,
+            ..
+        } => {
+            payload.summary = summary;
+            emit(payload.clone());
+            let (sx, sy) = auto::img_point_to_screen(rect, img_w, img_h, img_pt);
+            exec.move_and_click(sx, sy, None, guard)?;
+            if park_after {
+                let (px, py) = auto::img_point_to_screen(rect, img_w, img_h, park_pt);
+                exec.move_cursor(px, py, guard)?;
+            }
+            frames.last_good = Instant::now();
+            Ok(true)
+        }
+        AutoCommand::ParkCursor {
+            img_pt, summary, ..
+        } => {
+            payload.summary = summary;
+            emit(payload.clone());
+            let (sx, sy) = auto::img_point_to_screen(rect, img_w, img_h, img_pt);
+            exec.move_cursor(sx, sy, guard)?;
+            frames.last_good = Instant::now();
+            Ok(true)
+        }
+        AutoCommand::Drag {
+            from,
+            to,
+            steps,
+            park_after,
+            summary,
+            ..
+        } => {
+            payload.summary = summary;
+            emit(payload.clone());
+            let (fx, fy) = auto::img_point_to_screen(rect, img_w, img_h, from);
+            let (tx, ty) = auto::img_point_to_screen(rect, img_w, img_h, to);
+            exec.drag(fx, fy, tx, ty, steps, guard)?;
+            if park_after {
+                let (px, py) = auto::img_point_to_screen(rect, img_w, img_h, park_pt);
+                exec.move_cursor(px, py, guard)?;
+            }
+            frames.last_good = Instant::now();
+            Ok(true)
+        }
+    }
+}
+
 pub(super) fn drive(
     cfg: &MinigameSessionConfig,
     guard: &mut SafetyGuard,
+    exec: &mut InputExecutor,
     redvine_state: &Arc<Mutex<Option<RedvineStateSnapshot>>>,
     redvine_override: &Arc<Mutex<Option<(usize, u32)>>>,
     emit: &mut impl FnMut(MinigameOverlayPayload),
 ) -> Result<(), StopReason> {
     let hwnd = guard.game_hwnd;
+    let auto = cfg.mode == MinigameRunMode::AutoExecute;
+
+    guard.check_stop_only()?;
     let mut ocr = ocr::Ocr::open(&cfg.redvine_dir).map_err(|e| {
         eprintln!("[redvine] {e}");
         StopReason::RecognitionFailed
@@ -67,7 +137,34 @@ pub(super) fn drive(
         eprintln!("[redvine] {e}");
         StopReason::RecognitionFailed
     })?;
+
+    if auto {
+        let start = Instant::now();
+        while !is_window_foreground(hwnd) {
+            if start.elapsed() >= Duration::from_secs(6) {
+                return Err(StopReason::FocusLost);
+            }
+            guard.interruptible_sleep(Duration::from_millis(50))?;
+        }
+        guard.enforce_foreground = true;
+        guard.enforce_mouse = true;
+        if any_modifier_key_down() {
+            let init_rect = query_game_client_rect(hwnd).ok_or(StopReason::GameClosed)?;
+            emit(overlay(
+                cfg,
+                init_rect,
+                "等待松开快捷键",
+                format!("松开 {} 后开始自动执行", cfg.hotkey_toggle),
+            ));
+            while any_modifier_key_down() {
+                guard.interruptible_sleep(Duration::from_millis(16))?;
+            }
+        }
+        guard.expected_cursor = None;
+    }
+
     let mut pilot = Pilot::new(cfg.redvine_deck, lib);
+    let mut auto_pilot = AutoPilot::new();
     if let Ok(mut st) = redvine_state.lock() {
         *st = Some(pilot.state_snapshot());
     }
@@ -80,17 +177,30 @@ pub(super) fn drive(
     let mut last_size = None;
     let mut locked_anchor: Option<HorizontalAnchor> = None;
     let mut last_stable: Option<(Instant, Advice, Vec<OverlayAnnotation>)> = None;
-    let mut was_fg = false;
+    let mut was_fg = auto;
     let mut last_unfocused_fg: isize = -1;
+    let loop_period = Duration::from_millis(if auto { 68 } else { 96 });
+
     loop {
-        guard.check_stop_only()?;
+        if auto {
+            guard.check()?;
+            if !is_window_foreground(hwnd) {
+                return Err(StopReason::FocusLost);
+            }
+        } else {
+            guard.check_stop_only()?;
+        }
         let rect = query_game_client_rect(hwnd).ok_or(StopReason::GameClosed)?;
         let tick = Instant::now();
         if last_size != Some(rect) {
             pilot.invalidate();
+            auto_pilot.invalidate();
             last_stable = None;
             locked_anchor = None;
             last_size = Some(rect);
+            if auto {
+                *guard = guard.clone().with_client_width(rect.w);
+            }
         }
         let pending_ov = redvine_override.lock().ok().and_then(|mut g| g.take());
         let mut override_applied = false;
@@ -102,56 +212,62 @@ pub(super) fn drive(
                 }
             }
         }
-        let cur_fg = input_exec::foreground_hwnd();
-        let game_fg = hwnd != 0 && cur_fg == hwnd;
-        if !game_fg {
-            // RedVine is 100% read-only VisualHint: never wipe tracked deck/growth/level state
-            // when the player Alt-Tabs, Alt-drags the HUD, or calibrates hand levels in the sidebar.
-            last_visible = Instant::now();
-            frames.last_good = Instant::now();
-            if was_fg || override_applied || cur_fg != last_unfocused_fg {
-                let advice = if override_applied {
-                    let a = pilot.current_advice_only();
-                    if let Some((when, prev_a, _)) = &mut last_stable {
-                        *when = Instant::now();
-                        *prev_a = a.clone();
-                    }
-                    a
-                } else {
-                    last_stable
-                        .as_ref()
-                        .map(|(_, a, _)| a.clone())
-                        .unwrap_or_else(|| Advice {
-                            action: "wait",
-                            ..Default::default()
-                        })
-                };
-                let mut paused_payload = overlay(cfg, rect, "红藤秘弈", advice.action.into());
-                paused_payload.active = false;
-                paused_payload.redvine = Some(advice);
-                emit(paused_payload);
-                was_fg = false;
-                last_unfocused_fg = cur_fg;
+        if !auto {
+            let cur_fg = input_exec::foreground_hwnd();
+            let game_fg = hwnd != 0 && cur_fg == hwnd;
+            if !game_fg {
+                // In VisualHint mode, never wipe tracked deck/growth/level state when the player
+                // Alt-Tabs, Alt-drags the HUD, or calibrates hand levels in the sidebar.
+                last_visible = Instant::now();
+                frames.last_good = Instant::now();
+                if was_fg || override_applied || cur_fg != last_unfocused_fg {
+                    let advice = if override_applied {
+                        let a = pilot.current_advice_only();
+                        if let Some((when, prev_a, _)) = &mut last_stable {
+                            *when = Instant::now();
+                            *prev_a = a.clone();
+                        }
+                        a
+                    } else {
+                        last_stable
+                            .as_ref()
+                            .map(|(_, a, _)| a.clone())
+                            .unwrap_or_else(|| Advice {
+                                action: "wait",
+                                ..Default::default()
+                            })
+                    };
+                    let mut paused_payload = overlay(cfg, rect, "红藤秘弈", advice.action.into());
+                    paused_payload.active = false;
+                    paused_payload.redvine = Some(advice);
+                    emit(paused_payload);
+                    was_fg = false;
+                    last_unfocused_fg = cur_fg;
+                }
+                guard.interruptible_sleep(Duration::from_millis(80))?;
+                continue;
             }
-            guard.interruptible_sleep(Duration::from_millis(80))?;
-            continue;
+            if !was_fg {
+                was_fg = true;
+                last_unfocused_fg = -1;
+                frames.last_good = Instant::now();
+                last_visible = Instant::now();
+            }
         }
-        if !was_fg {
-            was_fg = true;
-            last_unfocused_fg = -1;
-            frames.last_good = Instant::now();
-            last_visible = Instant::now();
-        }
+
         let mut payload = overlay(cfg, rect, "红藤秘弈", "wait".into());
         let mut advice = Advice {
             action: "wait",
             ..Default::default()
         };
+        let mut acted = false;
         if frames.read(cfg, hwnd, rect, false, &mut buf)?.is_some() {
             let img = buf.as_ref().ok_or(StopReason::CaptureStalled)?;
+            let (img_w, img_h) = (img.width(), img.height());
             let anchor = locked_anchor.unwrap_or(HorizontalAnchor::Pillarbox);
             let mut v = View::new(img, &mut ocr).with_anchor(anchor);
             let is_uw = v.is_ultrawide();
+            let mut active_anchor = anchor;
             let mut obs = pilot.observe(&mut v);
             if obs.is_some() || pilot.has_pending() {
                 if locked_anchor.is_none() {
@@ -162,6 +278,7 @@ pub(super) fn drive(
                 obs = pilot.observe(&mut v_edge);
                 if obs.is_some() || pilot.has_pending() {
                     locked_anchor = Some(HorizontalAnchor::EdgePinned);
+                    active_anchor = HorizontalAnchor::EdgePinned;
                 }
             }
             if let Some((a, anns)) = obs {
@@ -173,6 +290,55 @@ pub(super) fn drive(
                 if let Ok(mut st) = redvine_state.lock() {
                     *st = Some(pilot.state_snapshot());
                 }
+
+                if auto {
+                    let mut v_act = View::new(img, &mut ocr).with_anchor(active_anchor);
+                    let buttons = auto::probe_popup_buttons(&mut v_act, &advice, &pilot.board);
+                    let park_pt = auto::neutral_park_point(&v_act);
+                    let play_rect = v_act.bottom([1420, 1040, 430, 80]);
+                    let discard_rect = v_act.bottom([705, 1040, 430, 80]);
+                    let confirm_rect = v_act.bottom([1390, 1430, 425, 85]);
+                    let cancel_rect = v_act.bottom([744, 1430, 415, 85]);
+                    let refresh_rect = v_act.bottom([744, 1410, 424, 79]);
+                    let next_rect = v_act.bottom([1392, 1410, 424, 79]);
+                    let cmd = auto_pilot.on_board(
+                        Instant::now(),
+                        &advice,
+                        &pilot.board,
+                        &pilot.ui,
+                        buttons,
+                        play_rect,
+                        discard_rect,
+                        confirm_rect,
+                        cancel_rect,
+                        refresh_rect,
+                        next_rect,
+                        park_pt,
+                    )?;
+                    if cmd == AutoCommand::ClearPendingLevel {
+                        if pilot.clear_pending_level_for_current() {
+                            let (new_a, new_anns) = pilot.current_advice(&v_act);
+                            payload.summary = new_a.action.into();
+                            payload.annotations = new_anns.clone();
+                            advice = new_a.clone();
+                            last_stable = Some((Instant::now(), new_a, new_anns));
+                        }
+                    } else {
+                        payload.redvine = Some(advice.clone());
+                        acted = execute_auto_command(
+                            cmd,
+                            rect,
+                            img_w,
+                            img_h,
+                            park_pt,
+                            guard,
+                            exec,
+                            &mut frames,
+                            &mut payload,
+                            emit,
+                        )?;
+                    }
+                }
             } else if override_applied {
                 let v_now = View::new(img, &mut ocr)
                     .with_anchor(locked_anchor.unwrap_or(HorizontalAnchor::Pillarbox));
@@ -182,15 +348,49 @@ pub(super) fn drive(
                 payload.annotations = anns.clone();
                 advice = a.clone();
                 last_stable = Some((last_visible, a, anns));
-            } else if let Some((when, prev_a, prev_anns)) = &last_stable {
-                // Keep the last confirmed advice/overlay during 1-frame stability debounce and
-                // short card/shop animations (< 550ms) so clicks never flash to "wait".
-                if when.elapsed() < Duration::from_millis(550) {
-                    payload.summary = prev_a.action.into();
-                    payload.annotations = prev_anns.clone();
-                    advice = prev_a.clone();
-                } else {
-                    last_stable = None;
+            } else {
+                if auto && !pilot.has_pending() {
+                    let now = Instant::now();
+                    let deep_scan = auto_pilot.should_deep_scan_transition(now);
+                    let (lr, lrs, fin) = auto_pilot.last_round_info();
+                    let mut v_tr = View::new(img, &mut ocr).with_anchor(active_anchor);
+                    let transition = auto::detect_transition(&mut v_tr, deep_scan, lr, lrs, fin);
+                    let park_pt = auto::neutral_park_point(&v_tr);
+                    if let Transition::Cutscene(kind) = transition {
+                        last_visible = now;
+                        payload.summary = format!("检测到{}，准备自动继续", kind.label_zh());
+                    }
+                    let cmd = auto_pilot.on_non_board(now, transition, park_pt)?;
+                    if !matches!(cmd, AutoCommand::Wait | AutoCommand::ClearPendingLevel) {
+                        payload.redvine = Some(advice.clone());
+                        acted = execute_auto_command(
+                            cmd,
+                            rect,
+                            img_w,
+                            img_h,
+                            park_pt,
+                            guard,
+                            exec,
+                            &mut frames,
+                            &mut payload,
+                            emit,
+                        )?;
+                    }
+                }
+                if !acted {
+                    if let Some((when, prev_a, prev_anns)) = &last_stable {
+                        // Keep the last confirmed advice/overlay during 1-frame stability debounce and
+                        // short card/shop/seal-lift animations (< 850ms) so clicks never flash to "wait".
+                        if when.elapsed() < Duration::from_millis(850) {
+                            if payload.summary == "wait" {
+                                payload.summary = prev_a.action.into();
+                            }
+                            payload.annotations = prev_anns.clone();
+                            advice = prev_a.clone();
+                        } else {
+                            last_stable = None;
+                        }
+                    }
                 }
             }
         } else if frames.last_good.elapsed() < Duration::from_millis(250) {
@@ -203,13 +403,29 @@ pub(super) fn drive(
         if last_visible.elapsed() > Duration::from_secs(60) {
             return Err(StopReason::SceneExited);
         }
-        guard.check_stop_only()?;
+        if auto {
+            guard.check()?;
+        } else {
+            guard.check_stop_only()?;
+        }
         if !is_window_foreground(hwnd) {
+            if auto {
+                return Err(StopReason::FocusLost);
+            }
             continue;
         }
-        payload.redvine = Some(advice);
-        emit(payload);
-        guard.interruptible_sleep(Duration::from_millis(96).saturating_sub(tick.elapsed()))?;
+        if !acted {
+            payload.redvine = Some(advice);
+            emit(payload);
+        }
+        let sleep_dur = if acted {
+            Duration::from_millis(24)
+        } else {
+            loop_period.saturating_sub(tick.elapsed())
+        };
+        if !sleep_dur.is_zero() {
+            guard.interruptible_sleep(sleep_dur)?;
+        }
     }
 }
 

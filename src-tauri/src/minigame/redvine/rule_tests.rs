@@ -567,6 +567,67 @@ fn card_order_property_matches_exact_reordered_scoring_and_never_leaks_to_non_pl
 }
 
 #[test]
+fn manic_edition_contact_requires_empty_slot_when_full() {
+    // Confirmed live rule: even 狂热 (知情者上限+1, extra == 4) cannot be bought when contacts are full.
+    let mut g = table(
+        &[14, 13, 12, 11, 10, 9, 8, 7],
+        &["弃子之冠", "同谋", "顺与从", "三位之冠", "血蔷之冠"],
+    );
+    g.round = 7;
+    g.rounds = 14;
+    g.capacity = 5;
+    g.money = 30;
+    // All 5 contacts have sell == 0 (unverified/unsellable) -> cannot directly buy 狂热 节律之冠
+    let manic_offer = Offer {
+        name: "节律之冠",
+        price: 10,
+        extra: 4,
+        slot: 0,
+    };
+    let adv_full_no_sell = shop(&g, &[manic_offer], 0);
+    assert_ne!(
+        adv_full_no_sell.action, "buy",
+        "Full 5/5 contacts must NEVER recommend directly buying a 狂热 contact without freeing a slot first"
+    );
+
+    // If all 5 contacts are 宿命 (extra == 5), still cannot sell or buy
+    for c in &mut g.contacts {
+        c.extra = 5;
+        c.sell = 3;
+    }
+    let adv_all_fate = shop(&g, &[manic_offer], 0);
+    assert_ne!(adv_all_fate.action, "buy");
+    assert_ne!(adv_all_fate.action, "sell");
+
+    // If there IS an empty slot (4/5), buying 狂热 节律之冠 directly IS allowed
+    g.contacts.pop();
+    let adv_open = shop(&g, &[manic_offer], 0);
+    assert_eq!(adv_open.action, "buy");
+    assert_eq!(adv_open.item, "节律之冠");
+}
+
+#[test]
+fn seal_targets_handle_single_card_and_coin_seals_when_using() {
+    // 升格 / 赋权 still prefer 2 targets when >=2 cards exist, degrade to 1 on 1-card hand,
+    // and valid_seal_targets accepts both 1-card and 2-card applications.
+    assert!(seal_targets("升格", 4).iter().all(|m| m.count_ones() == 2));
+    assert_eq!(seal_targets("升格", 1), vec![1]);
+    assert!(valid_seal_targets("升格", 4).contains(&1));
+    assert!(valid_seal_targets("升格", 4).contains(&3));
+
+    // When the player clicks Use on 机遇 (expected coin seal), strategy suggests a target card
+    // instead of bouncing to "cancel" even when base points tie.
+    let mut g = table(&[14, 14, 8, 5, 3], &[]);
+    g.target = 5000;
+    g.hands = 2;
+    g.discards = 0;
+    g.seals = vec!["机遇"];
+    let adv = play(&g, 0, Some(0));
+    assert_eq!(adv.action, "target");
+    assert_ne!(adv.mask, 0);
+}
+
+#[test]
 fn overflow_seal_when_using_confirms_instead_of_cancel_loop() {
     let mut g = Game::new(0);
     g.known.fill(true);

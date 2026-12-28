@@ -1,7 +1,7 @@
 import '../styles-minigame.css';
 
 import { listen } from '@tauri-apps/api/event';
-import { loadLocalePreference, t } from '../i18n';
+import { loadLocalePreference, t, type MessageKey } from '../i18n';
 import { coffeeText } from '../i18n/coffee';
 import { invokeWithRetry } from '../ipcRetry';
 import type {
@@ -11,6 +11,25 @@ import type {
   ThemeChangedPayload,
   ThemeMode,
 } from '../types';
+
+const REDVINE_ACTION_KEYS = new Set([
+  'wait',
+  'play',
+  'discard',
+  'seal',
+  'target',
+  'cancel',
+  'buy',
+  'sell',
+  'sellSeal',
+  'sort',
+  'next',
+  'refresh',
+  'contact',
+  'wax',
+  'checkShop',
+  'checkLevel',
+]);
 
 function escapeHtml(raw: string): string {
   return raw
@@ -29,6 +48,7 @@ export class MinigameOverlay {
   private lastStatusHtml = '';
   private lastAnnHtml = '';
   private lastIsAlert: boolean | null = null;
+  private lastIsDone: boolean | null = null;
   private lastStatusHidden: boolean | null = null;
   private payload: MinigameOverlayPayload = {
     active: false,
@@ -131,7 +151,8 @@ export class MinigameOverlay {
     if (this.rootEl.hidden) this.rootEl.hidden = false;
     this.updateCompactClass();
     const isAlert = Boolean(p.stopReason);
-    const statusHidden = p.game === 'redvine' && !isAlert;
+    const isDone = isAlert && p.phaseLabel === '红藤秘弈已结束';
+    const statusHidden = p.game === 'redvine' && p.mode !== 'autoExecute' && !isAlert;
     if (statusHidden !== this.lastStatusHidden) {
       this.lastStatusHidden = statusHidden;
       this.statusBarEl.hidden = statusHidden;
@@ -139,12 +160,18 @@ export class MinigameOverlay {
     if (!statusHidden) {
       const isAuto = p.mode === 'autoExecute';
       const paused = isAlert && p.phaseLabel === '已暂停';
-      const modeLabel = isAlert
-        ? t(paused ? 'minigame.coffee.paused' : 'minigame.overlayAlertBadge')
-        : isAuto
-          ? t('minigame.modeAutoShort')
-          : t('minigame.modeHintShort');
-      const summaryText = isAlert ? (p.stopReason ?? p.summary) : p.summary;
+      const modeLabel = isDone
+        ? t('minigame.overlayDoneBadge')
+        : isAlert
+          ? t(paused ? 'minigame.coffee.paused' : 'minigame.overlayAlertBadge')
+          : isAuto
+            ? t('minigame.modeAutoShort')
+            : t('minigame.modeHintShort');
+      const rawSummary = isAlert ? (p.stopReason ?? p.summary) : p.summary;
+      const summaryText =
+        p.game === 'redvine' && !isAlert && REDVINE_ACTION_KEYS.has(rawSummary)
+          ? t(('minigame.rv.' + rawSummary) as MessageKey)
+          : coffeeText(rawSummary);
       const stopHint = isAlert
         ? t('minigame.overlayAlertDismiss')
         : isAuto
@@ -154,14 +181,23 @@ export class MinigameOverlay {
             })
           : t('minigame.overlayStopHintVisual', { toggle: p.hotkeyToggle });
 
-      if (isAlert !== this.lastIsAlert) {
-        this.lastIsAlert = isAlert;
-        this.statusBarEl.classList.toggle('is-alert', isAlert);
+      const alertStyle = isAlert && !isDone;
+      if (alertStyle !== this.lastIsAlert) {
+        this.lastIsAlert = alertStyle;
+        this.statusBarEl.classList.toggle('is-alert', alertStyle);
       }
+      if (isDone !== this.lastIsDone) {
+        this.lastIsDone = isDone;
+        this.statusBarEl.classList.toggle('is-done', isDone);
+      }
+      const phaseText = paused
+        ? t(p.game === 'redvine' ? 'minigame.gameRedVine' : 'minigame.gameCoffee')
+        : coffeeText(p.phaseLabel);
+      const pillClass = isDone ? 'is-done' : isAlert ? 'is-alert' : isAuto ? 'is-auto' : 'is-hint';
       const nextStatusHtml = `
-      <span class="mg-mode-pill ${isAlert ? 'is-alert' : isAuto ? 'is-auto' : 'is-hint'}">${escapeHtml(modeLabel)}</span>
-      <span class="mg-phase-text">${escapeHtml(paused ? t('minigame.gameCoffee') : coffeeText(p.phaseLabel))}</span>
-      <span class="mg-summary-text">${escapeHtml(coffeeText(summaryText))}</span>
+      <span class="mg-mode-pill ${pillClass}">${escapeHtml(modeLabel)}</span>
+      <span class="mg-phase-text">${escapeHtml(phaseText)}</span>
+      <span class="mg-summary-text">${escapeHtml(summaryText)}</span>
       <span class="mg-stop-hint">${escapeHtml(stopHint)}</span>
     `;
       if (nextStatusHtml !== this.lastStatusHtml) {

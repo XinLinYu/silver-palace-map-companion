@@ -45,7 +45,12 @@ pub fn reset_library(dir: &Path) -> Result<(), String> {
     .map_err(|e| e.to_string())
 }
 
-const PATTERN_VERSION: i64 = 2;
+const PATTERN_VERSION: i64 = 3;
+const IDENTIFY_MAX_DIST: f32 = 12.5;
+const IDENTIFY_MIN_MARGIN: f32 = 4.5;
+const MERGE_SAME_DIST: f32 = 12.5;
+const CONFLICT_DIST: f32 = 16.5;
+const BLOCKED_VETO_DIST: f32 = 17.0;
 
 fn load_entries(db: &Connection) -> rusqlite::Result<Vec<Entry>> {
     let mut query = db.prepare(
@@ -53,9 +58,9 @@ fn load_entries(db: &Connection) -> rusqlite::Result<Vec<Entry>> {
         COALESCE((SELECT details FROM observations WHERE item=name AND action IN ('shop','details')
             AND length(details)>0 ORDER BY rowid DESC LIMIT 1),''),
         (SELECT COUNT(*) FROM observations WHERE item=name AND action IN ('use','trigger-context'))
-        FROM patterns WHERE version=2 GROUP BY name ORDER BY MAX(id) DESC",
+        FROM patterns WHERE version=? GROUP BY name ORDER BY MAX(id) DESC",
     )?;
-    let rows = query.query_map([], |r| {
+    let rows = query.query_map([PATTERN_VERSION], |r| {
         Ok(Entry {
             name: r.get(0)?,
             confirmed: r.get(1)?,
@@ -87,6 +92,26 @@ pub fn distance(a: &[u8], b: &[u8]) -> f32 {
     if a.len() != b.len() || a.is_empty() {
         return f32::MAX;
     }
+    if a.len() >= 192 && a.len() % 3 == 0 {
+        let cells = (a.len() / 3) as f32;
+        let mut ml = 0.0f32;
+        for (ca, cb) in a.chunks_exact(3).zip(b.chunks_exact(3)) {
+            let la = (ca[0] as f32 + ca[1] as f32 + ca[2] as f32) * (1.0 / 3.0);
+            let lb = (cb[0] as f32 + cb[1] as f32 + cb[2] as f32) * (1.0 / 3.0);
+            ml += la - lb;
+        }
+        ml /= cells;
+        let mut sq = 0.0f32;
+        for (ca, cb) in a.chunks_exact(3).zip(b.chunks_exact(3)) {
+            let (ra, ga, ba) = (ca[0] as f32, ca[1] as f32, ca[2] as f32);
+            let (rb, gb, bb) = (cb[0] as f32, cb[1] as f32, cb[2] as f32);
+            let dl = (ra + ga + ba - rb - gb - bb) * (1.0 / 3.0) - ml;
+            let drg = (ra - ga) - (rb - gb);
+            let dbg = (ba - ga) - (bb - gb);
+            sq += dl * dl + 0.85 * (drg * drg + dbg * dbg);
+        }
+        return (sq / cells).sqrt();
+    }
     let mean = a
         .iter()
         .zip(b)
@@ -117,9 +142,9 @@ impl Library {
         let mut patterns = vec![];
         {
             let mut query = db.prepare(
-                "SELECT id,kind,name,feature,votes,blocked,evidence FROM patterns WHERE version=2",
+                "SELECT id,kind,name,feature,votes,blocked,evidence FROM patterns WHERE version=?",
             )?;
-            let mut rows = query.query([])?;
+            let mut rows = query.query([PATTERN_VERSION])?;
             while let Some(row) = rows.next()? {
                 if let Some(name) = named(&row.get::<_, String>(2)?) {
                     patterns.push(Pattern {
@@ -141,6 +166,31 @@ impl Library {
         })
     }
 
+    pub fn quarantine_conflicts(
+        &mut self,
+        kind: &str,
+        name: &'static str,
+        feature: &[u8],
+    ) -> rusqlite::Result<usize> {
+        if named(name) != Some(name) || feature.is_empty() {
+            return Ok(0);
+        }
+        let mut quarantined = 0usize;
+        for p in &mut self.patterns {
+            if p.kind == kind
+                && p.name != name
+                && !p.blocked
+                && distance(&p.feature, feature) <= CONFLICT_DIST
+            {
+                p.blocked = true;
+                self.db
+                    .execute("UPDATE patterns SET blocked=1 WHERE id=?", [p.id])?;
+                quarantined += 1;
+            }
+        }
+        Ok(quarantined)
+    }
+
     pub fn remember(
         &mut self,
         kind: &str,
@@ -155,26 +205,29 @@ impl Library {
         let evidence = format!("{}:{round}", self.session);
         let mut has_conflict = false;
         for p in &self.patterns {
-            if p.kind == kind && distance(&p.feature, feature) <= 13. && p.name != name {
+            if p.kind == kind && distance(&p.feature, feature) <= CONFLICT_DIST && p.name != name {
                 has_conflict = true;
                 break;
             }
         }
         let mut found = false;
         for p in &mut self.patterns {
-            if p.kind != kind || distance(&p.feature, feature) > 13. {
+            if p.kind != kind {
                 continue;
             }
+            let d = distance(&p.feature, feature);
             if has_conflict {
-                if !p.blocked {
-                    p.blocked = true;
-                    self.db
-                        .execute("UPDATE patterns SET blocked=1 WHERE id=?", [p.id])?;
+                if d <= CONFLICT_DIST {
+                    if !p.blocked {
+                        p.blocked = true;
+                        self.db
+                            .execute("UPDATE patterns SET blocked=1 WHERE id=?", [p.id])?;
+                    }
+                    if p.name == name && d <= MERGE_SAME_DIST {
+                        found = true;
+                    }
                 }
-                if p.name == name {
-                    found = true;
-                }
-            } else if p.name == name && !found {
+            } else if p.name == name && d <= MERGE_SAME_DIST && !found {
                 if p.evidence == evidence {
                     return Ok(());
                 }
@@ -214,7 +267,7 @@ impl Library {
                 continue;
             }
             let d = distance(&p.feature, feature);
-            if p.blocked && d < 15. {
+            if p.blocked && d < BLOCKED_VETO_DIST {
                 return None;
             }
             if p.blocked || p.votes < 2 {
@@ -229,7 +282,7 @@ impl Library {
                 second = second.min(d)
             }
         }
-        (best.0 < 14. && second - best.0 > 4.).then_some(best.1)
+        (best.0 < IDENTIFY_MAX_DIST && second - best.0 > IDENTIFY_MIN_MARGIN).then_some(best.1)
     }
 
     pub fn unknown(&self, round: u32, kind: &str, feature: &[u8]) {

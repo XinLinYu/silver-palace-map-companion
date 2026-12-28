@@ -30,6 +30,8 @@ pub struct Board {
     pub refresh: u32,
     pub using: Option<usize>,
     pub hover: Option<(usize, String)>,
+    pub shop_ocr_mask: u8,
+    pub seal_ocr_mask: u8,
 }
 
 impl Board {
@@ -233,9 +235,14 @@ fn has_shop_kw(text: &str) -> bool {
     norm.contains("桌边服务") || lower.contains("table") || lower.contains("service") || lower.contains("shop")
 }
 
-fn has_sell_kw(text: &str) -> bool {
+pub(super) fn has_sell_kw(text: &str) -> bool {
     let norm = normalize_zh(text);
     norm.contains("出售") || text.to_ascii_lowercase().contains("sell")
+}
+
+pub(super) fn has_use_kw(text: &str) -> bool {
+    let norm = normalize_zh(text);
+    norm.contains("使用") || text.to_ascii_lowercase().contains("use")
 }
 
 fn has_buy_kw(text: &str) -> bool {
@@ -297,8 +304,14 @@ impl View<'_> {
                 }
                 let counts = self.line([340, 166, 192, 46]);
                 let wax = self.ocr.line(self.img, self.top([2034, 436, 226, 46]));
-                seal_menu = has_sell_kw(&wax);
-                let seals = pair(&wax).or_else(|| {
+                let wax_pair = pair(&wax);
+                seal_menu = has_sell_kw(&wax)
+                    || (wax_pair.is_none()
+                        && !previous.seals.is_empty()
+                        && has_sell_kw(
+                            &self.ocr.line(self.img, self.top([1990, 436, 310, 52])),
+                        ));
+                let seals = wax_pair.or_else(|| {
                     (seal_menu && !previous.seals.is_empty())
                         .then_some((previous.seals.len(), previous.seal_capacity))
                 })?;
@@ -316,8 +329,14 @@ impl View<'_> {
                     .unwrap_or(0) as u32;
                 let counts = self.ocr.line(self.img, self.mid([340, 366, 192, 45]));
                 let wax = self.ocr.line(self.img, self.mid([2020, 632, 238, 47]));
-                seal_menu = has_sell_kw(&wax);
-                let seals = pair(&wax).or_else(|| {
+                let wax_pair = pair(&wax);
+                seal_menu = has_sell_kw(&wax)
+                    || (wax_pair.is_none()
+                        && !previous.seals.is_empty()
+                        && has_sell_kw(
+                            &self.ocr.line(self.img, self.mid([1990, 630, 310, 54])),
+                        ));
+                let seals = wax_pair.or_else(|| {
                     (seal_menu && !previous.seals.is_empty())
                         .then_some((previous.seals.len(), previous.seal_capacity))
                 })?;
@@ -330,7 +349,7 @@ impl View<'_> {
                         .ocr
                         .line(self.img, self.mid([789 + x, 467 + y, 285, 49]));
                     let price = self.ocr.line(self.img, button);
-                    let icon = self.feature(self.mid([625 + x, 508 + y, 122, 148]));
+                    let icon = self.feature(self.mid([638 + x, 524 + y, 96, 116]));
                     let mut detail = String::new();
                     let mut name = named(&label);
                     if name.is_none() && has_buy_kw(&price) {
@@ -431,21 +450,21 @@ impl View<'_> {
                             }
                         }
                         let description = from_description(&detail);
-                        let resolved =
-                            name.or(description)
-                                .or_else(|| lib.identify("shop", &icon))
-                                .or_else(|| {
-                                    previous
-                                        .offers
-                                        .iter()
-                                        .find(|o| {
-                                            o.slot == slot
-                                                && prev_ui.goods.get(slot).is_some_and(
-                                                    |(old, _)| distance(old, &icon) < 10.,
-                                                )
-                                        })
-                                        .map(|o| o.name)
-                                });
+                        let ocr_name = name.or(description);
+                        let resolved = ocr_name
+                            .or_else(|| lib.identify("shop", &icon))
+                            .or_else(|| {
+                                previous
+                                    .offers
+                                    .iter()
+                                    .find(|o| {
+                                        o.slot == slot
+                                            && prev_ui.goods.get(slot).is_some_and(
+                                                |(old, _)| distance(old, &icon) < 10.,
+                                            )
+                                    })
+                                    .map(|o| o.name)
+                            });
                         let cost = num(&price).or_else(|| {
                             let r = self.mid([1096 + x, 694 + y, 48, 43]);
                             num(&self.ocr.line(self.img, r))
@@ -454,6 +473,9 @@ impl View<'_> {
                             if description.is_some_and(|id| id != name && SODAS.contains(&id)) {
                                 b.unread |= 1 << slot;
                             } else {
+                                if ocr_name.is_some() {
+                                    b.shop_ocr_mask |= 1 << slot;
+                                }
                                 b.offers.push(Offer {
                                     name,
                                     price: price as u32,
@@ -493,22 +515,32 @@ impl View<'_> {
                 b.selected = selected;
                 b.level = None;
                 b.hover = None;
+                b.shop_ocr_mask = 0;
+                b.seal_ocr_mask = 0;
                 ui.cards = rects;
                 let detail = self.line([895, 955, 765, 60]);
                 let effect = self.line([895, 1010, 765, 50]);
                 let info = format!("{detail}{effect}");
+                let text_name = seal_from_text(&info);
                 b.using = if b.seals.len() == 1 {
                     Some(0)
                 } else {
-                    let f = self.feature(self.mid([2090, 546, 105, 117]));
-                    let id = identify(lib, "seal", &f);
-                    b.seals
-                        .iter()
-                        .position(|&s| Some(s) == id || seal_from_text(&info) == Some(s))
+                    let by_text = text_name.and_then(|tn| {
+                        b.seals
+                            .iter()
+                            .position(|&s| s == tn)
+                            .or_else(|| b.seals.iter().position(|s| s.is_empty()))
+                    });
+                    by_text.or_else(|| {
+                        let f = self.feature(self.mid([2090, 546, 105, 117]));
+                        let id = identify(lib, "seal", &f);
+                        b.seals.iter().position(|&s| Some(s) == id)
+                    })
                 };
                 let slot = b.using?;
-                if let Some(name) = seal_from_text(&info) {
+                if let Some(name) = text_name {
                     b.seals[slot] = name;
+                    b.seal_ocr_mask |= 1 << slot;
                 }
                 b.seal_text = info;
                 return Some((b, ui));
@@ -519,6 +551,19 @@ impl View<'_> {
         }
         b.capacity = cap;
         b.seal_capacity = sc;
+        let new_run = (!b.shop && previous.round > 0 && b.round < previous.round)
+            || (!b.shop && b.round == 1 && previous.shop);
+        let prev_nc = if new_run { 0 } else { previous.contacts.len() };
+        let refreshed_shop = b.shop && previous.refresh > 0 && b.refresh > previous.refresh;
+        let contact_offer_gone = !refreshed_shop
+            && b.shop
+            && b.money != previous.money
+            && previous.offers.iter().any(|o| {
+                CONTACTS.contains(&o.name)
+                    && !b.offers.iter().any(|p| p.slot == o.slot && p.name == o.name)
+            });
+        let same_contact_roster = prev_nc == nc && prev_nc > 0 && !contact_offer_gone;
+        let bought_one_contact = b.shop && prev_nc > 0 && nc == prev_nc + 1;
         let contact_step: u32 = if nc <= 6 { 85 } else { (510 / nc.max(1) as u32).clamp(60, 85) };
         for i in 0..nc {
             let y = 250 + i as u32 * contact_step + if b.shop { 200 } else { 0 };
@@ -534,17 +579,8 @@ impl View<'_> {
             let hover = !rim.is_empty()
                 && !rim_red
                 && rim.iter().map(|&x| x as usize).sum::<usize>() > rim.len() * 48;
-            let mut f = self.feature(area(self, [392, y - 32, 120, 64]));
-            let mut name = identify(lib, "contact", &f);
-            if name.is_none() {
-                name = prev_ui
-                    .icons
-                    .iter()
-                    .enumerate()
-                    .find(|(_, p)| distance(p, &f) < 12.)
-                    .and_then(|(j, _)| previous.contacts.get(j))
-                    .map(|j| j.name);
-            }
+            let mut f = self.feature(area(self, [408, y - 27, 88, 54]));
+            let mut name: Option<&'static str> = None;
             let mut c = Contact::default();
             if hover {
                 // Verify an actual detail popup is open (出售 button or rarity badge), so
@@ -563,16 +599,20 @@ impl View<'_> {
                     let label = normalize_zh(&self.ocr.line(self.img, tight_label));
                     let mut info = CONTACTS.iter().copied().find(|&n| label.contains(n));
                     if info.is_none() {
-                        let wide = normalize_zh(&self.ocr.line(self.img, area(self, [548, y + 37, 340, 47])));
+                        let wide_w = if b.shop { 244 } else { 340 };
+                        let wide = normalize_zh(&self.ocr.line(self.img, area(self, [548, y + 37, wide_w, 47])));
                         info = CONTACTS.iter().copied().find(|&n| wide.contains(n));
                     }
                     if let Some(n) = info {
                         name = Some(n)
                     }
+                    // In the shop, clip detail lines before x=789 so adjacent shop slot text
+                    // (e.g. another item's name or edition) never leaks into the contact popup.
+                    let line_w = if b.shop { 244 } else { 320 };
                     let mut lines = vec![];
                     let mut empty_run = 0u8;
                     for dy in [114, 149, 184, 219, 254, 289] {
-                        let l = self.ocr.line(self.img, area(self, [544, y + dy, 365, 41]));
+                        let l = self.ocr.line(self.img, area(self, [544, y + dy, line_w, 41]));
                         if l.is_empty() {
                             if !lines.is_empty() {
                                 empty_run += 1;
@@ -594,10 +634,13 @@ impl View<'_> {
                         }
                     }
                     if let Some(old) = prev_ui.icons.get(i) {
-                        if previous.contacts.len() == nc
-                            && previous.contacts.get(i).is_some_and(|j| {
-                                name.is_none() || j.name.is_empty() || Some(j.name) == name
-                            })
+                        if !new_run
+                            && previous.contacts.len() == nc
+                            && !old.is_empty()
+                            && (distance(old, &f) < 22.0
+                                || previous.contacts.get(i).is_some_and(|j| {
+                                    name.is_none() || j.name.is_empty() || Some(j.name) == name
+                                }))
                         {
                             f = old.clone();
                             name = name.or_else(|| previous.contacts.get(i).map(|j| j.name));
@@ -615,11 +658,79 @@ impl View<'_> {
                     }
                 }
             }
+            if name.is_none_or(|s| s.is_empty()) {
+                // Priority A: keep a previously confirmed contact in the same slot unless another
+                // slot's icon is a much closer match (indicating a drag-reorder).
+                if (same_contact_roster || (bought_one_contact && i < prev_nc))
+                    && previous.contacts.get(i).is_some_and(|j| !j.name.is_empty())
+                {
+                    if let Some(old_icon) = prev_ui.icons.get(i).filter(|v| !v.is_empty()) {
+                        let d_same = distance(old_icon, &f);
+                        let moved_here = prev_ui
+                            .icons
+                            .iter()
+                            .enumerate()
+                            .filter(|&(j, p)| {
+                                j != i
+                                    && !p.is_empty()
+                                    && previous
+                                        .contacts
+                                        .get(j)
+                                        .is_some_and(|pc| !pc.name.is_empty())
+                            })
+                            .map(|(_, p)| distance(p, &f))
+                            .fold(f32::MAX, f32::min);
+                        if d_same < 18.0 && moved_here + 4.0 >= d_same {
+                            name = Some(previous.contacts[i].name);
+                            if matches!(previous.contacts[i].extra, 1..=4) {
+                                f = old_icon.clone();
+                            }
+                        }
+                    }
+                }
+            }
+            if name.is_none_or(|s| s.is_empty()) && !new_run && !(bought_one_contact && i >= prev_nc)
+            {
+                // Priority B: match against prior-frame roster icons (handles drag-reorder & sell shifts).
+                let mut best = (f32::MAX, "");
+                let mut second = f32::MAX;
+                for (j, p) in prev_ui.icons.iter().enumerate() {
+                    let Some(prev_name) = previous
+                        .contacts
+                        .get(j)
+                        .map(|pc| pc.name)
+                        .filter(|s| !s.is_empty())
+                    else {
+                        continue;
+                    };
+                    let d = distance(p, &f);
+                    if d < best.0 {
+                        if prev_name != best.1 {
+                            second = best.0;
+                        }
+                        best = (d, prev_name);
+                    } else if prev_name != best.1 {
+                        second = second.min(d);
+                    }
+                }
+                if best.0 < 14.0 && second - best.0 > 3.5 {
+                    name = Some(best.1);
+                }
+            }
+            if name.is_none_or(|s| s.is_empty()) {
+                // Priority C: fall back to global pattern library only when prior continuity did not resolve.
+                name = identify(lib, "contact", &f);
+            }
             c.name = name.unwrap_or("");
-            if let Some(old) = previous
-                .contacts
-                .iter()
-                .find(|j| j.name == c.name && !j.name.is_empty())
+            if let Some(old) = (!new_run && !c.name.is_empty())
+                .then(|| {
+                    previous
+                        .contacts
+                        .get(i)
+                        .filter(|j| j.name == c.name)
+                        .or_else(|| previous.contacts.iter().find(|j| j.name == c.name))
+                })
+                .flatten()
             {
                 if c.extra == 0 {
                     c.extra = old.extra
@@ -641,6 +752,30 @@ impl View<'_> {
             ui.contacts.push(area(self, [337, y - 40, 192, 80]));
             b.contacts.push(c);
         }
+        if b.shop
+            && b.hover.is_some()
+            && previous.shop
+            && b.money == previous.money
+            && b.refresh == previous.refresh
+        {
+            // A contact detail popup in the shop physically overlaps left-column shop slots (0 & 2),
+            // which can drop those offers or truncate their edition/growth text. Preserve the clean
+            // pre-hover offers and goods metadata from `previous` while hovering.
+            for slot in [0usize, 2usize] {
+                if let Some(&prev_offer) = previous.offers.iter().find(|o| o.slot == slot) {
+                    b.unread &= !(1 << slot);
+                    b.shop_ocr_mask &= !(1 << slot);
+                    b.offers.retain(|o| o.slot != slot);
+                    b.offers.push(prev_offer);
+                    if let Some(prev_good) = prev_ui.goods.get(slot) {
+                        if let Some(dst) = ui.goods.get_mut(slot) {
+                            *dst = prev_good.clone();
+                        }
+                    }
+                }
+            }
+            b.offers.sort_by_key(|o| o.slot);
+        }
         if nc > 0
             && ui
                 .icons
@@ -651,18 +786,35 @@ impl View<'_> {
         }
         dedup_contacts(&mut b, previous);
         reconcile_shimmer_contacts(&mut b, &mut ui, previous, prev_ui);
+        let prev_ns = if new_run { 0 } else { previous.seals.len() };
+        let same_seal_roster = prev_ns == ns && prev_ns > 0;
+        let bought_one_seal = b.shop && prev_ns > 0 && ns == prev_ns + 1;
         for i in 0..ns {
             let x = 2146 + (2 * i as i32 + 1 - ns as i32) * 52;
             let y = 350 + if b.shop { 200 } else { 0 };
             let area = |v: &View<'_>, r| if b.shop { v.mid(r) } else { v.top(r) };
             let mut f = self.feature(area(self, [(x - 46) as u32, y - 53, 90, 104]));
-            let mut name = identify(lib, "seal", &f).or_else(|| {
-                prev_ui
+            let mut name: Option<&'static str> = None;
+            if (same_seal_roster || (bought_one_seal && i < prev_ns))
+                && previous.seals.get(i).is_some_and(|s| !s.is_empty())
+            {
+                if let Some(old_wax) = prev_ui.wax.get(i).filter(|v| !v.is_empty()) {
+                    if distance(old_wax, &f) < 16.0 {
+                        name = Some(previous.seals[i]);
+                    }
+                }
+            }
+            if name.is_none_or(|s| s.is_empty()) && !new_run && !(bought_one_seal && i >= prev_ns) {
+                name = prev_ui
                     .wax
                     .iter()
                     .position(|p| distance(p, &f) < 13.)
                     .and_then(|k| previous.seals.get(k).copied())
-            });
+                    .filter(|s| !s.is_empty());
+            }
+            if name.is_none_or(|s| s.is_empty()) {
+                name = identify(lib, "seal", &f);
+            }
             if seal_menu && previous.seals.len() == ns {
                 if !previous.seals[i].is_empty() {
                     name = Some(previous.seals[i]);
@@ -691,6 +843,9 @@ impl View<'_> {
                     .iter()
                     .copied()
                     .find(|&s| label.contains(s) || left.contains(s) || popup.contains(s));
+                if name.is_some() {
+                    b.seal_ocr_mask |= 1 << i;
+                }
             }
             b.seals.push(name.unwrap_or(""));
             ui.seals
@@ -819,6 +974,7 @@ pub(super) fn reconcile_shimmer_contacts(
     let refreshed = b.shop && previous.refresh > 0 && b.refresh > previous.refresh;
     let contact_offer_gone = !refreshed
         && b.shop
+        && b.money != previous.money
         && previous.offers.iter().any(|o| {
             CONTACTS.contains(&o.name)
                 && !b.offers.iter().any(|p| p.slot == o.slot && p.name == o.name)

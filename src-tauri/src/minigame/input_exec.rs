@@ -37,6 +37,7 @@ pub enum StopReason {
     RecognitionFailed,
     InputFailed,
     MeterStalled,
+    RunEnded,
 }
 
 impl StopReason {
@@ -62,6 +63,7 @@ impl StopReason {
             Self::RecognitionFailed => "红藤识别组件或学习库无法加载，请检查本地数据目录和离线组件",
             Self::InputFailed => "未能完成键鼠操作，已停止。请检查游戏焦点和输入状态",
             Self::MeterStalled => "控火或打发进度未确认，已暂停。确认制作步骤后可重新开始辅助",
+            Self::RunEnded => "本局红藤秘弈已结束，已自动停止辅助",
         }
     }
 }
@@ -596,20 +598,13 @@ impl InputExecutor {
         result
     }
 
-    pub fn move_and_click(
+    fn move_pointer_to(
         &mut self,
-        px: i32,
-        py: i32,
-        recenter: Option<(i32, i32)>,
+        tx: i32,
+        ty: i32,
+        tol_px: i32,
         guard: &mut SafetyGuard,
     ) -> Result<(), StopReason> {
-        guard.check()?;
-        if any_modifier_key_down() {
-            return Err(StopReason::InputFailed);
-        }
-        let tx = px + self.next_jitter(2);
-        let ty = py + self.next_jitter(2);
-
         #[cfg(windows)]
         unsafe {
             use windows_sys::Win32::Foundation::POINT;
@@ -665,13 +660,48 @@ impl InputExecutor {
                     break;
                 }
             }
-            if GetCursorPos(&mut pt) == 0 || (pt.x - tx).abs() > 16 || (pt.y - ty).abs() > 16 {
+            if GetCursorPos(&mut pt) == 0
+                || (pt.x - tx).abs() > tol_px
+                || (pt.y - ty).abs() > tol_px
+            {
                 return Err(StopReason::ManualMouseTakeover);
             }
             guard.expected_cursor = Some((pt.x, pt.y));
         }
         #[cfg(not(windows))]
-        let _ = (tx, ty);
+        let _ = (tx, ty, tol_px, guard);
+        Ok(())
+    }
+
+    pub fn move_cursor(
+        &mut self,
+        px: i32,
+        py: i32,
+        guard: &mut SafetyGuard,
+    ) -> Result<(), StopReason> {
+        guard.check()?;
+        if any_modifier_key_down() {
+            return Err(StopReason::InputFailed);
+        }
+        let tx = px + self.next_jitter(2);
+        let ty = py + self.next_jitter(2);
+        self.move_pointer_to(tx, ty, 16, guard)
+    }
+
+    pub fn move_and_click(
+        &mut self,
+        px: i32,
+        py: i32,
+        recenter: Option<(i32, i32)>,
+        guard: &mut SafetyGuard,
+    ) -> Result<(), StopReason> {
+        guard.check()?;
+        if any_modifier_key_down() {
+            return Err(StopReason::InputFailed);
+        }
+        let tx = px + self.next_jitter(2);
+        let ty = py + self.next_jitter(2);
+        self.move_pointer_to(tx, ty, 16, guard)?;
         guard.check()?;
         if let Some(center) = recenter {
             guard.allow_page_recenter(center);
@@ -691,7 +721,97 @@ impl InputExecutor {
         self.tap(btn, || guard.interruptible_sleep(Duration::from_millis(hold_ms)))
     }
 
-    /// Smooth vertical drag primitive (prepared for Phase 2 vertical Informant reordering).
+    /// Smooth pointer drag primitive used for Informant (vertical) and hand-card (horizontal)
+    /// reordering. Always tracks `Button::Left` in `self.held` so aborting mid-drag cleanly
+    /// releases the mouse button.
+    pub fn drag(
+        &mut self,
+        from_x: i32,
+        from_y: i32,
+        to_x: i32,
+        to_y: i32,
+        steps: usize,
+        guard: &mut SafetyGuard,
+    ) -> Result<(), StopReason> {
+        guard.check()?;
+        if any_modifier_key_down() {
+            return Err(StopReason::InputFailed);
+        }
+        let steps = steps.clamp(6, 36);
+        let sx = from_x + self.next_jitter(1);
+        let sy = from_y + self.next_jitter(1);
+        let ex = to_x + self.next_jitter(1);
+        let ey = to_y + self.next_jitter(1);
+        self.move_pointer_to(sx, sy, 16, guard)?;
+        guard.interruptible_sleep(Duration::from_millis(28))?;
+        self.down(Button::Left)?;
+        let drag_res = (|| -> Result<(), StopReason> {
+            guard.interruptible_sleep(Duration::from_millis(45))?;
+            let step_tol = guard.mouse_abort_px.max(24);
+            for i in 1..=steps {
+                let t = i as f64 / steps as f64;
+                let cx = (sx as f64 + (ex - sx) as f64 * t).round() as i32;
+                let cy = (sy as f64 + (ey - sy) as f64 * t).round() as i32;
+                #[cfg(windows)]
+                unsafe {
+                    use windows_sys::Win32::Foundation::POINT;
+                    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+                        SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_ABSOLUTE,
+                        MOUSEEVENTF_MOVE, MOUSEEVENTF_VIRTUALDESK, MOUSEINPUT,
+                    };
+                    use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
+
+                    let (ax, ay) = Self::virtual_desktop_abs(cx, cy);
+                    let step_mv = INPUT {
+                        r#type: INPUT_MOUSE,
+                        Anonymous: INPUT_0 {
+                            mi: MOUSEINPUT {
+                                dx: ax,
+                                dy: ay,
+                                mouseData: 0,
+                                dwFlags: MOUSEEVENTF_MOVE
+                                    | MOUSEEVENTF_ABSOLUTE
+                                    | MOUSEEVENTF_VIRTUALDESK,
+                                time: 0,
+                                dwExtraInfo: 0,
+                            },
+                        },
+                    };
+                    if SendInput(1, &step_mv, std::mem::size_of::<INPUT>() as i32) != 1 {
+                        return Err(StopReason::InputFailed);
+                    }
+                    let mut pt = POINT { x: 0, y: 0 };
+                    for _ in 0..3 {
+                        std::thread::sleep(Duration::from_millis(2));
+                        if GetCursorPos(&mut pt) != 0
+                            && (pt.x - cx).abs() <= 8
+                            && (pt.y - cy).abs() <= 8
+                        {
+                            break;
+                        }
+                    }
+                    if GetCursorPos(&mut pt) == 0
+                        || (pt.x - cx).abs() > step_tol
+                        || (pt.y - cy).abs() > step_tol
+                    {
+                        return Err(StopReason::ManualMouseTakeover);
+                    }
+                    guard.expected_cursor = Some((pt.x, pt.y));
+                }
+                #[cfg(not(windows))]
+                let _ = (cx, cy, step_tol);
+                guard.interruptible_sleep(Duration::from_millis(10))?;
+            }
+            guard.interruptible_sleep(Duration::from_millis(55))?;
+            Ok(())
+        })();
+        let rel_res = self.release();
+        drag_res?;
+        rel_res?;
+        guard.interruptible_sleep(Duration::from_millis(35))
+    }
+
+    /// Smooth vertical drag helper for Informant reordering.
     #[allow(dead_code)]
     pub fn drag_vertical(
         &mut self,
@@ -701,115 +821,7 @@ impl InputExecutor {
         steps: usize,
         guard: &mut SafetyGuard,
     ) -> Result<(), StopReason> {
-        guard.check()?;
-        let steps = steps.max(4);
-        #[cfg(windows)]
-        unsafe {
-            use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-                SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN,
-                MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_VIRTUALDESK, MOUSEINPUT,
-            };
-            let (ax0, ay0) = Self::virtual_desktop_abs(px, from_y);
-            let mv0 = INPUT {
-                r#type: INPUT_MOUSE,
-                Anonymous: INPUT_0 {
-                    mi: MOUSEINPUT {
-                        dx: ax0,
-                        dy: ay0,
-                        mouseData: 0,
-                        dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
-                        time: 0,
-                        dwExtraInfo: 0,
-                    },
-                },
-            };
-            SendInput(1, &mv0, std::mem::size_of::<INPUT>() as i32);
-            guard.expected_cursor = Some((px, from_y));
-            guard.interruptible_sleep(Duration::from_millis(25))?;
-
-            let down = INPUT {
-                r#type: INPUT_MOUSE,
-                Anonymous: INPUT_0 {
-                    mi: MOUSEINPUT {
-                        dx: ax0,
-                        dy: ay0,
-                        mouseData: 0,
-                        dwFlags: MOUSEEVENTF_LEFTDOWN
-                            | MOUSEEVENTF_ABSOLUTE
-                            | MOUSEEVENTF_VIRTUALDESK,
-                        time: 0,
-                        dwExtraInfo: 0,
-                    },
-                },
-            };
-            SendInput(1, &down, std::mem::size_of::<INPUT>() as i32);
-            guard.interruptible_sleep(Duration::from_millis(30))?;
-
-            for i in 1..=steps {
-                let t = i as f64 / steps as f64;
-                let cy = (from_y as f64 + (to_y - from_y) as f64 * t).round() as i32;
-                let (ax, ay) = Self::virtual_desktop_abs(px, cy);
-                let step_mv = INPUT {
-                    r#type: INPUT_MOUSE,
-                    Anonymous: INPUT_0 {
-                        mi: MOUSEINPUT {
-                            dx: ax,
-                            dy: ay,
-                            mouseData: 0,
-                            dwFlags: MOUSEEVENTF_MOVE
-                                | MOUSEEVENTF_ABSOLUTE
-                                | MOUSEEVENTF_VIRTUALDESK,
-                            time: 0,
-                            dwExtraInfo: 0,
-                        },
-                    },
-                };
-                SendInput(1, &step_mv, std::mem::size_of::<INPUT>() as i32);
-                guard.expected_cursor = Some((px, cy));
-                if let Err(err) = guard.interruptible_sleep(Duration::from_millis(18)) {
-                    let release = INPUT {
-                        r#type: INPUT_MOUSE,
-                        Anonymous: INPUT_0 {
-                            mi: MOUSEINPUT {
-                                dx: ax,
-                                dy: ay,
-                                mouseData: 0,
-                                dwFlags: MOUSEEVENTF_LEFTUP
-                                    | MOUSEEVENTF_ABSOLUTE
-                                    | MOUSEEVENTF_VIRTUALDESK,
-                                time: 0,
-                                dwExtraInfo: 0,
-                            },
-                        },
-                    };
-                    SendInput(1, &release, std::mem::size_of::<INPUT>() as i32);
-                    return Err(err);
-                }
-            }
-
-            let (ax1, ay1) = Self::virtual_desktop_abs(px, to_y);
-            let up = INPUT {
-                r#type: INPUT_MOUSE,
-                Anonymous: INPUT_0 {
-                    mi: MOUSEINPUT {
-                        dx: ax1,
-                        dy: ay1,
-                        mouseData: 0,
-                        dwFlags: MOUSEEVENTF_LEFTUP
-                            | MOUSEEVENTF_ABSOLUTE
-                            | MOUSEEVENTF_VIRTUALDESK,
-                        time: 0,
-                        dwExtraInfo: 0,
-                    },
-                },
-            };
-            SendInput(1, &up, std::mem::size_of::<INPUT>() as i32);
-        }
-        #[cfg(not(windows))]
-        {
-            let _ = (px, from_y, to_y, steps);
-        }
-        Ok(())
+        self.drag(px, from_y, px, to_y, steps, guard)
     }
 }
 
@@ -916,6 +928,12 @@ mod tests {
         assert_eq!(parse_action_key_vk("E"), b'E' as u16);
         assert_eq!(parse_action_key_vk("F5"), 0x74);
         assert_eq!(parse_action_key_vk("unknown_key"), 0x20);
+    }
+
+    #[test]
+    fn run_ended_stop_reason_is_non_pause_terminal() {
+        assert!(!StopReason::RunEnded.is_pause());
+        assert!(StopReason::RunEnded.as_message().contains("结束"));
     }
 
     #[test]
