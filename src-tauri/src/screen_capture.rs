@@ -783,6 +783,8 @@ fn is_game_title(title: &str) -> bool {
     let lower = title.to_ascii_lowercase();
     if !title.contains("白银之城")
         && !title.contains("白銀之城")
+        && !title.contains("シルバーパレス")
+        && !title.contains("실버 팰리스")
         && !lower.contains("silver palace")
         && !lower.contains("silverpalace")
     {

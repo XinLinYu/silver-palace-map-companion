@@ -290,6 +290,7 @@ pub struct CoffeeFrameAnalysis {
 
 pub struct CoffeeMatcher {
     templates: [[u8; TEMPLATE_LEN]; 13],
+    prepared: [PreparedPatch; 13],
     calibrated_step1: bool,
     calibrated_step2: bool,
 }
@@ -303,11 +304,15 @@ impl Default for CoffeeMatcher {
 impl CoffeeMatcher {
     pub fn new() -> Self {
         let mut templates = [[0u8; TEMPLATE_LEN]; 13];
+        let mut prepared = [PreparedPatch::EMPTY; 13];
         for item in CoffeeItem::ALL {
-            templates[item.index()] = *item.builtin_template();
+            let idx = item.index();
+            templates[idx] = *item.builtin_template();
+            prepared[idx] = PreparedPatch::from_patch(&templates[idx]);
         }
         Self {
             templates,
+            prepared,
             calibrated_step1: false,
             calibrated_step2: false,
         }
@@ -324,13 +329,23 @@ impl CoffeeMatcher {
                 {
                     return;
                 }
+                let builtins = builtin_prepared_templates();
                 for item in CoffeeItem::STEP1_ITEMS {
                     let (nx, ny) = item.tile_icon_center();
                     let (cx, cy) = canvas.top_norm_to_img_f32(nx, ny);
                     let live = sample_box_patch_rgb(img, cx, cy, half_px);
-                    let builtin = item.builtin_template();
-                    if score_patch_combined(&live, builtin) >= 0.72 {
-                        blend_template(&mut self.templates[item.index()], &live, 0.50);
+                    let live_prep = PreparedPatch::from_patch(&live);
+                    let self_sc = score_prepared(&live_prep, &builtins[item.index()]);
+                    let second_sc = CoffeeItem::ALL
+                        .iter()
+                        .filter(|&&c| c != item)
+                        .map(|&c| score_prepared(&live_prep, &builtins[c.index()]))
+                        .fold(-10.0f32, f32::max);
+                    if self_sc >= 0.72 || (self_sc >= 0.60 && self_sc - second_sc >= 0.10) {
+                        let idx = item.index();
+                        let weight = if self_sc >= 0.72 { 0.50 } else { 0.65 };
+                        blend_template(&mut self.templates[idx], &live, weight);
+                        self.prepared[idx] = PreparedPatch::from_patch(&self.templates[idx]);
                     }
                 }
                 self.calibrated_step1 = true;
@@ -341,13 +356,23 @@ impl CoffeeMatcher {
                 {
                     return;
                 }
+                let builtins = builtin_prepared_templates();
                 for item in CoffeeItem::STEP2_ITEMS {
                     let (nx, ny) = item.tile_icon_center();
                     let (cx, cy) = canvas.top_norm_to_img_f32(nx, ny);
                     let live = sample_box_patch_rgb(img, cx, cy, half_px);
-                    let builtin = item.builtin_template();
-                    if score_patch_combined(&live, builtin) >= 0.72 {
-                        blend_template(&mut self.templates[item.index()], &live, 0.50);
+                    let live_prep = PreparedPatch::from_patch(&live);
+                    let self_sc = score_prepared(&live_prep, &builtins[item.index()]);
+                    let second_sc = CoffeeItem::ALL
+                        .iter()
+                        .filter(|&&c| c != item)
+                        .map(|&c| score_prepared(&live_prep, &builtins[c.index()]))
+                        .fold(-10.0f32, f32::max);
+                    if self_sc >= 0.72 || (self_sc >= 0.60 && self_sc - second_sc >= 0.10) {
+                        let idx = item.index();
+                        let weight = if self_sc >= 0.72 { 0.50 } else { 0.65 };
+                        blend_template(&mut self.templates[idx], &live, weight);
+                        self.prepared[idx] = PreparedPatch::from_patch(&self.templates[idx]);
                     }
                 }
                 self.calibrated_step2 = true;
@@ -366,11 +391,13 @@ impl CoffeeMatcher {
             let half_px = (0.025 * canvas.ui_w).max(8.0);
             let mut s1_score = 0.0f32;
             let mut s2_score = 0.0f32;
+            let builtins = builtin_prepared_templates();
             for col in 0..3 {
                 let (cx, cy) = canvas.top_norm_to_img_f32(TILE_COL_CENTERS[col], TILE_ROW_CENTERS[0]);
                 let live = sample_box_patch_rgb(img, cx, cy, half_px);
-                s1_score += score_patch_combined(&live, CoffeeItem::STEP1_ITEMS[col].builtin_template());
-                s2_score += score_patch_combined(&live, CoffeeItem::STEP2_ITEMS[col].builtin_template());
+                let live_prep = PreparedPatch::from_patch(&live);
+                s1_score += score_prepared(&live_prep, &builtins[CoffeeItem::STEP1_ITEMS[col].index()]);
+                s2_score += score_prepared(&live_prep, &builtins[CoffeeItem::STEP2_ITEMS[col].index()]);
             }
             let s1_avg = s1_score / 3.0;
             let s2_avg = s2_score / 3.0;
@@ -430,13 +457,42 @@ impl CoffeeMatcher {
             }
             order.visible_slots += 1;
             let mut scores = [-1.0f32; 13];
+            // Coarse-to-fine fast path: evaluate centered (dx=0, dy=0) at both scales first.
+            // Unshifted clean frames resolve unambiguously in 2 evaluations instead of 24.
             for &half in &half_scales {
-                for &dy in &dy_offsets {
-                    for &dx in &dx_offsets {
-                        let patch = sample_box_patch_rgb(img, cx0 + dx, cy0 + dy, half);
-                        for item in CoffeeItem::ALL {
-                            let i = item.index();
-                            scores[i] = scores[i].max(score_patch_combined(&patch, &self.templates[i]));
+                let patch = sample_box_patch_rgb(img, cx0, cy0, half);
+                let prep = PreparedPatch::from_patch(&patch);
+                for i in 0..13 {
+                    let s = score_prepared(&prep, &self.prepared[i]);
+                    if s > scores[i] {
+                        scores[i] = s;
+                    }
+                }
+            }
+            let (mut top1, mut top2) = (-1.0f32, -1.0f32);
+            for &s in &scores {
+                if s > top1 {
+                    top2 = top1;
+                    top1 = s;
+                } else if s > top2 {
+                    top2 = s;
+                }
+            }
+            if !(top1 >= 0.88 && top1 - top2 >= 0.15) {
+                for &half in &half_scales {
+                    for &dy in &dy_offsets {
+                        for &dx in &dx_offsets {
+                            if dx == 0.0 && dy == 0.0 {
+                                continue;
+                            }
+                            let patch = sample_box_patch_rgb(img, cx0 + dx, cy0 + dy, half);
+                            let prep = PreparedPatch::from_patch(&patch);
+                            for i in 0..13 {
+                                let s = score_prepared(&prep, &self.prepared[i]);
+                                if s > scores[i] {
+                                    scores[i] = s;
+                                }
+                            }
                         }
                     }
                 }
@@ -455,7 +511,10 @@ impl CoffeeMatcher {
             valid &= margin >= 0.035 && rim >= 10 && slot_idx == order.slots.len();
             order.slots.push(RecognizedSlot { slot_index: slot_idx, item, score, margin });
         }
-        order.complete = valid && order.slots.first().is_some_and(|s| s.item.category() == CoffeeCategory::Bean);
+        let first_ok = order.slots.first().is_some_and(|s| {
+            s.item.category() == CoffeeCategory::Bean || (s.score >= 0.68 && s.margin >= 0.06)
+        });
+        order.complete = valid && first_ok;
         order
     }
 
@@ -539,7 +598,13 @@ pub(super) fn timer_visible(img: &RgbaImage, canvas: &UiCanvasRect) -> bool {
     let mut lit = 0;
     for i in 0..48 {
         let (x, y) = canvas.top_norm_to_img_f32(0.404 + i as f32 * 0.004, 0.081);
-        let p = img.get_pixel(x.round() as u32, y.round() as u32);
+        let (ix, iy) = (x.round() as i32, y.round() as i32);
+        if ix < 0 || iy < 0 {
+            continue;
+        }
+        let Some(p) = img.get_pixel_checked(ix as u32, iy as u32) else {
+            continue;
+        };
         let low = p[0].min(p[1]).min(p[2]);
         let high = p[0].max(p[1]).max(p[2]);
         if high - low <= 22 && (low >= 155 || high <= 65) {
@@ -586,17 +651,30 @@ pub(super) fn scene_signature_changed(a: &[u8; 96], b: &[u8; 96]) -> bool {
     sad >= 18
 }
 
+fn rim_circle_lut() -> &'static [(f32, f32); 64] {
+    static LUT: std::sync::OnceLock<[(f32, f32); 64]> = std::sync::OnceLock::new();
+    LUT.get_or_init(|| {
+        std::array::from_fn(|i| (i as f32 * std::f32::consts::TAU / 64.0).sin_cos())
+    })
+}
+
 // Sample the outline at several radii. This keeps an occluded small cup distinct from an empty slot.
 fn slot_rim_samples(img: &RgbaImage, cx: f32, cy: f32, width: f32) -> usize {
-    (0..64).filter(|&i| {
-        let (sy, sx) = (i as f32 * std::f32::consts::TAU / 64.0).sin_cos();
-        (18..=24).any(|r| {
-            let radius = width * r as f32 / 1000.0;
-            let x = (cx + sx * radius).round() as u32;
-            let y = (cy + sy * radius).round() as u32;
-            img.get_pixel_checked(x, y).is_some_and(|p| p[0].min(p[1]).min(p[2]) > 118)
+    rim_circle_lut()
+        .iter()
+        .filter(|&&(sy, sx)| {
+            (18..=24).any(|r| {
+                let radius = width * r as f32 / 1000.0;
+                let ix = (cx + sx * radius).round() as i32;
+                let iy = (cy + sy * radius).round() as i32;
+                ix >= 0
+                    && iy >= 0
+                    && img
+                        .get_pixel_checked(ix as u32, iy as u32)
+                        .is_some_and(|p| p[0].min(p[1]).min(p[2]) > 118)
+            })
         })
-    }).count()
+        .count()
 }
 
 fn next_button_enabled(img: &RgbaImage, canvas: &UiCanvasRect) -> bool {
@@ -605,11 +683,17 @@ fn next_button_enabled(img: &RgbaImage, canvas: &UiCanvasRect) -> bool {
         let (left, y) = canvas.bottom_norm_to_img_f32(0.793, ny);
         let radius = (canvas.ui_h * 0.003).ceil() as i32;
         (0..30).filter(|&i| {
-            let x = (left + i as f32 * 0.0044 * canvas.ui_w).round() as u32;
+            let ix = (left + i as f32 * 0.0044 * canvas.ui_w).round() as i32;
+            if ix < 0 {
+                return false;
+            }
             (-radius..=radius).any(|dy| {
-                img.get_pixel_checked(x, (y.round() as i32 + dy) as u32)
-                    .is_some_and(|p| p[0] > 115 && p[1] > 105 && p[2] > 65
-                        && (p[0].saturating_sub(p[2]) >= 7 || p[0] > 170))
+                let iy = y.round() as i32 + dy;
+                iy >= 0
+                    && img
+                        .get_pixel_checked(ix as u32, iy as u32)
+                        .is_some_and(|p| p[0] > 115 && p[1] > 105 && p[2] > 65
+                            && (p[0].saturating_sub(p[2]) >= 7 || p[0] > 170))
             })
         }).count() >= 24
     })
@@ -627,12 +711,22 @@ fn tile_selection(img: &RgbaImage, canvas: &UiCanvasRect, item: CoffeeItem) -> O
             if dx * dx + dy * dy > r * r {
                 continue;
             }
-            let p = img.get_pixel((cx.round() as i32 + dx) as u32, (cy.round() as i32 + dy) as u32);
+            let px = cx.round() as i32 + dx;
+            let py = cy.round() as i32 + dy;
+            if px < 0 || py < 0 {
+                continue;
+            }
+            let Some(p) = img.get_pixel_checked(px as u32, py as u32) else {
+                continue;
+            };
             if p[0] > 155 && p[1] > 135 && p[2] > 78 {
                 bright += 1;
             }
             total += 1;
         }
+    }
+    if total == 0 {
+        return None;
     }
     if bright * 100 >= total * 24 {
         Some(true)
@@ -699,8 +793,14 @@ pub fn build_coffee_annotations(
                 step_num += 1;
             }
 
-            if analysis.next_enabled && !analysis.selection_unclear
-                && analysis.page_targets == analysis.selected_targets {
+            if analysis.next_enabled
+                && !analysis.selection_unclear
+                && analysis.page_targets.len() == analysis.selected_targets.len()
+                && analysis
+                    .page_targets
+                    .iter()
+                    .all(|item| analysis.selected_targets.contains(item))
+            {
                 out.push(OverlayAnnotation {
                     id: "next-space".to_string(),
                     norm_rect: map_bottom_rect(NEXT_BTN_NORM_RECT),
@@ -924,7 +1024,13 @@ fn inspect_qte_bar_pixels(
         }
         let center_x = (px0_f + 24.0 * unit_x).round() as u32;
         let moving = prev.is_some_and(|prev| {
-            prev.get_pixel(center_x, y as u32)[1].abs_diff(img.get_pixel(center_x, y as u32)[1]) > 22
+            matches!(
+                (
+                    prev.get_pixel_checked(center_x, y as u32),
+                    img.get_pixel_checked(center_x, y as u32),
+                ),
+                (Some(p0), Some(p1)) if p0[1].abs_diff(p1[1]) > 22
+            )
         });
         let value = strength + if moving { 1.0 } else { 0.0 };
         if value > best_val {
@@ -959,12 +1065,16 @@ pub struct QtePredictor {
 
 impl QtePredictor {
     pub fn new(lead_ms: u32) -> Self {
+        Self::new_with_cap(lead_ms, 80)
+    }
+
+    pub fn new_with_cap(lead_ms: u32, max_lead_ms: u32) -> Self {
         Self {
             samples: VecDeque::with_capacity(6),
             last_trigger_t: -10.0,
             fired_zone: None,
             outside_count: 0,
-            lead_ms: lead_ms.clamp(0, 80),
+            lead_ms: lead_ms.clamp(0, max_lead_ms.max(80)),
         }
     }
 
@@ -1099,6 +1209,9 @@ fn white_strip_ratio(
 ) -> f32 {
     let w = img.width() as i32;
     let h = img.height() as i32;
+    if w <= 0 || h <= 0 {
+        return 0.0;
+    }
     let mut white = 0u32;
     let mut total = 0u32;
     for col in cols {
@@ -1110,8 +1223,10 @@ fn white_strip_ratio(
         let ix1 = (x1.round() as i32).clamp(ix0, w - 1);
         let iy0 = (y0.round() as i32).clamp(0, h - 1);
         let iy1 = (y1.round() as i32).clamp(iy0, h - 1);
-        for y in (iy0..=iy1).step_by(2) {
-            for x in (ix0..=ix1).step_by(3) {
+        let step_y = ((iy1 - iy0) / 4).max(1) as usize;
+        let step_x = ((ix1 - ix0) / 14).max(1) as usize;
+        for y in (iy0..=iy1).step_by(step_y) {
+            for x in (ix0..=ix1).step_by(step_x) {
                 let p = img.get_pixel(x as u32, y as u32).0;
                 if p[0] > 185 && p[1] > 185 && p[2] > 185 {
                     white += 1;
@@ -1135,60 +1250,219 @@ pub fn sample_box_patch_rgb(img: &RgbaImage, cx: f32, cy: f32, half: f32) -> [u8
     if w <= 0 || h <= 0 {
         return out;
     }
+    let raw = img.as_raw();
+    let stride = (w as usize) * 4;
     let x0 = cx - half;
     let y0 = cy - half;
     let cell = (2.0 * half) / TEMPLATE_DIM as f32;
-    let mut idx = 0usize;
 
+    let mut px_ranges = [(0usize, 0usize); TEMPLATE_DIM];
+    for ix in 0..TEMPLATE_DIM {
+        let px0 = ((x0 + ix as f32 * cell).floor() as i32).clamp(0, w - 1) as usize;
+        let px1 = (((x0 + (ix + 1) as f32 * cell).ceil() as i32) - 1).clamp(px0 as i32, w - 1) as usize;
+        px_ranges[ix] = (px0, px1);
+    }
+
+    let mut idx = 0usize;
     for iy in 0..TEMPLATE_DIM {
-        let py0 = ((y0 + iy as f32 * cell).floor() as i32).clamp(0, h - 1);
-        let py1 = (((y0 + (iy + 1) as f32 * cell).ceil() as i32) - 1).clamp(py0, h - 1);
-        for ix in 0..TEMPLATE_DIM {
-            let px0 = ((x0 + ix as f32 * cell).floor() as i32).clamp(0, w - 1);
-            let px1 = (((x0 + (ix + 1) as f32 * cell).ceil() as i32) - 1).clamp(px0, w - 1);
+        let py0 = ((y0 + iy as f32 * cell).floor() as i32).clamp(0, h - 1) as usize;
+        let py1 = (((y0 + (iy + 1) as f32 * cell).ceil() as i32) - 1).clamp(py0 as i32, h - 1) as usize;
+        let y_count = (py1 - py0 + 1) as u32;
+        for &(px0, px1) in &px_ranges {
             let mut sr = 0u32;
             let mut sg = 0u32;
             let mut sb = 0u32;
-            let mut cnt = 0u32;
+            let x_count = (px1 - px0 + 1) as u32;
             for y in py0..=py1 {
-                for x in px0..=px1 {
-                    let p = img.get_pixel(x as u32, y as u32).0;
+                let row = &raw[y * stride + px0 * 4..y * stride + (px1 + 1) * 4];
+                for p in row.chunks_exact(4) {
                     sr += p[0] as u32;
                     sg += p[1] as u32;
                     sb += p[2] as u32;
-                    cnt += 1;
                 }
             }
-            let denom = cnt.max(1);
-            out[idx] = ((sr + denom / 2) / denom) as u8;
-            out[idx + 1] = ((sg + denom / 2) / denom) as u8;
-            out[idx + 2] = ((sb + denom / 2) / denom) as u8;
+            let denom = (y_count * x_count).max(1);
+            let half_d = denom >> 1;
+            out[idx] = ((sr + half_d) / denom) as u8;
+            out[idx + 1] = ((sg + half_d) / denom) as u8;
+            out[idx + 2] = ((sb + half_d) / denom) as u8;
             idx += 3;
         }
     }
     out
 }
 
+const MASK_CELLS: usize = 164;
+const MASK_CH: usize = MASK_CELLS * 3;
+
+const fn build_mask_offsets() -> [usize; MASK_CELLS] {
+    let mut offsets = [0usize; MASK_CELLS];
+    let mut pos = 0usize;
+    let mut iy = 0usize;
+    while iy < TEMPLATE_DIM {
+        let dy2 = (2 * iy as i32 - 15) * (2 * iy as i32 - 15);
+        let mut ix = 0usize;
+        while ix < TEMPLATE_DIM {
+            let dx2 = (2 * ix as i32 - 15) * (2 * ix as i32 - 15);
+            // Equivalent to dx^2 + dy^2 <= 0.21 where dx = (2*ix - 15)/32
+            if dx2 + dy2 <= 215 {
+                offsets[pos] = (iy * TEMPLATE_DIM + ix) * 3;
+                pos += 1;
+            }
+            ix += 1;
+        }
+        iy += 1;
+    }
+    offsets
+}
+
+const MASK_OFFSETS: [usize; MASK_CELLS] = build_mask_offsets();
+
+#[derive(Clone, Copy)]
+struct PreparedPatch {
+    raw: [u8; MASK_CH],
+    unit: [f32; MASK_CH],
+    has_norm: bool,
+    ch_mean: [f32; 3],
+    has_sat: bool,
+}
+
+impl PreparedPatch {
+    const EMPTY: Self = Self {
+        raw: [0u8; MASK_CH],
+        unit: [0.0f32; MASK_CH],
+        has_norm: false,
+        ch_mean: [0.0f32; 3],
+        has_sat: false,
+    };
+
+    #[inline]
+    fn from_patch(patch: &[u8; TEMPLATE_LEN]) -> Self {
+        let mut raw = [0u8; MASK_CH];
+        let mut sum = 0u32;
+        let mut ch = [0u32; 3];
+        let mut sat_cnt = 0u32;
+
+        for (i, &k) in MASK_OFFSETS.iter().enumerate() {
+            let r = patch[k];
+            let g = patch[k + 1];
+            let b = patch[k + 2];
+            let dst = i * 3;
+            raw[dst] = r;
+            raw[dst + 1] = g;
+            raw[dst + 2] = b;
+            sum += r as u32 + g as u32 + b as u32;
+            let mx = r.max(g).max(b);
+            let mn = r.min(g).min(b);
+            if mx - mn > 28 {
+                ch[0] += r as u32;
+                ch[1] += g as u32;
+                ch[2] += b as u32;
+                sat_cnt += 1;
+            }
+        }
+
+        let mean = sum as f32 / MASK_CH as f32;
+        let mut unit = [0.0f32; MASK_CH];
+        let mut norm_sq = 0.0f32;
+        for i in 0..MASK_CH {
+            let v = raw[i] as f32 - mean;
+            unit[i] = v;
+            norm_sq += v * v;
+        }
+        let has_norm = norm_sq > 1e-6;
+        if has_norm {
+            let inv_norm = 1.0 / norm_sq.sqrt();
+            for v in &mut unit {
+                *v *= inv_norm;
+            }
+        }
+        let has_sat = sat_cnt >= 3;
+        let ch_mean = if has_sat {
+            let inv_s = 1.0 / sat_cnt as f32;
+            [
+                ch[0] as f32 * inv_s,
+                ch[1] as f32 * inv_s,
+                ch[2] as f32 * inv_s,
+            ]
+        } else {
+            [0.0; 3]
+        };
+
+        Self {
+            raw,
+            unit,
+            has_norm,
+            ch_mean,
+            has_sat,
+        }
+    }
+}
+
+fn builtin_prepared_templates() -> &'static [PreparedPatch; 13] {
+    static CACHE: std::sync::OnceLock<[PreparedPatch; 13]> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| {
+        let mut arr = [PreparedPatch::EMPTY; 13];
+        for item in CoffeeItem::ALL {
+            arr[item.index()] = PreparedPatch::from_patch(item.builtin_template());
+        }
+        arr
+    })
+}
+
+#[inline]
+fn score_prepared(a: &PreparedPatch, b: &PreparedPatch) -> f32 {
+    let zncc = if a.has_norm && b.has_norm {
+        let mut s0 = 0.0f32;
+        let mut s1 = 0.0f32;
+        let mut s2 = 0.0f32;
+        let mut s3 = 0.0f32;
+        let mut i = 0usize;
+        while i + 4 <= MASK_CH {
+            s0 += a.unit[i] * b.unit[i];
+            s1 += a.unit[i + 1] * b.unit[i + 1];
+            s2 += a.unit[i + 2] * b.unit[i + 2];
+            s3 += a.unit[i + 3] * b.unit[i + 3];
+            i += 4;
+        }
+        (s0 + s1) + (s2 + s3)
+    } else {
+        0.0
+    };
+
+    let mut l1_u32 = 0u32;
+    for i in 0..MASK_CH {
+        l1_u32 += a.raw[i].abs_diff(b.raw[i]) as u32;
+    }
+    let l1_sim = 1.0 - (l1_u32 as f32 * (1.0 / (MASK_CH as f32 * 255.0)));
+
+    let chroma_sim = if a.has_sat && b.has_sat {
+        let d = ((a.ch_mean[0] - b.ch_mean[0]).abs()
+            + (a.ch_mean[1] - b.ch_mean[1]).abs()
+            + (a.ch_mean[2] - b.ch_mean[2]).abs())
+            * (1.0 / (3.0 * 255.0));
+        1.0 - 2.6 * d
+    } else if !a.has_sat && !b.has_sat {
+        0.90
+    } else {
+        0.0
+    };
+
+    0.50 * zncc + 0.18 * l1_sim + 0.32 * chroma_sim
+}
+
 fn count_foreground_cells(patch: &[u8; TEMPLATE_LEN]) -> u32 {
     let mut cnt = 0u32;
-    for iy in 0..TEMPLATE_DIM {
-        let dy = (iy as f32 + 0.5) / TEMPLATE_DIM as f32 - 0.5;
-        for ix in 0..TEMPLATE_DIM {
-            let dx = (ix as f32 + 0.5) / TEMPLATE_DIM as f32 - 0.5;
-            if dx * dx + dy * dy > 0.21 {
-                continue;
-            }
-            let k = (iy * TEMPLATE_DIM + ix) * 3;
-            let r = patch[k] as u32;
-            let g = patch[k + 1] as u32;
-            let b = patch[k + 2] as u32;
-            let maxv = r.max(g).max(b);
-            let minv = r.min(g).min(b);
-            let sat = maxv - minv;
-            let lum = (r + g + b) / 3;
-            if sat > 32 || lum > 125 {
-                cnt += 1;
-            }
+    for &k in &MASK_OFFSETS {
+        let r = patch[k] as u32;
+        let g = patch[k + 1] as u32;
+        let b = patch[k + 2] as u32;
+        let maxv = r.max(g).max(b);
+        let minv = r.min(g).min(b);
+        let sat = maxv - minv;
+        let lum = (r + g + b) / 3;
+        if sat > 32 || lum > 125 {
+            cnt += 1;
         }
     }
     cnt
@@ -1196,93 +1470,9 @@ fn count_foreground_cells(patch: &[u8; TEMPLATE_LEN]) -> u32 {
 
 /// Circularly masked RGB ZNCC + L1 + saturated chromaticity distance matcher.
 pub fn score_patch_combined(a: &[u8; TEMPLATE_LEN], b: &[u8; TEMPLATE_LEN]) -> f32 {
-    let mut sum_a = 0.0f32;
-    let mut sum_b = 0.0f32;
-    let mut cnt = 0usize;
-    let mut ch_a = [0.0f32; 3];
-    let mut ch_b = [0.0f32; 3];
-    let mut sat_a = 0u32;
-    let mut sat_b = 0u32;
-    let mut l1 = 0.0f32;
-
-    for iy in 0..TEMPLATE_DIM {
-        let dy = (iy as f32 + 0.5) / TEMPLATE_DIM as f32 - 0.5;
-        for ix in 0..TEMPLATE_DIM {
-            let dx = (ix as f32 + 0.5) / TEMPLATE_DIM as f32 - 0.5;
-            if dx * dx + dy * dy > 0.21 {
-                continue;
-            }
-            let k = (iy * TEMPLATE_DIM + ix) * 3;
-            let ar = a[k] as f32;
-            let ag = a[k + 1] as f32;
-            let ab = a[k + 2] as f32;
-            let br = b[k] as f32;
-            let bg = b[k + 1] as f32;
-            let bb = b[k + 2] as f32;
-            sum_a += ar + ag + ab;
-            sum_b += br + bg + bb;
-            cnt += 3;
-            l1 += (ar - br).abs() + (ag - bg).abs() + (ab - bb).abs();
-
-            if ar.max(ag).max(ab) - ar.min(ag).min(ab) > 28.0 {
-                ch_a[0] += ar;
-                ch_a[1] += ag;
-                ch_a[2] += ab;
-                sat_a += 1;
-            }
-            if br.max(bg).max(bb) - br.min(bg).min(bb) > 28.0 {
-                ch_b[0] += br;
-                ch_b[1] += bg;
-                ch_b[2] += bb;
-                sat_b += 1;
-            }
-        }
-    }
-
-    if cnt == 0 {
-        return 0.0;
-    }
-    let m_a = sum_a / cnt as f32;
-    let m_b = sum_b / cnt as f32;
-    let mut dot = 0.0f32;
-    let mut na = 0.0f32;
-    let mut nb = 0.0f32;
-    for iy in 0..TEMPLATE_DIM {
-        let dy = (iy as f32 + 0.5) / TEMPLATE_DIM as f32 - 0.5;
-        for ix in 0..TEMPLATE_DIM {
-            let dx = (ix as f32 + 0.5) / TEMPLATE_DIM as f32 - 0.5;
-            if dx * dx + dy * dy > 0.21 {
-                continue;
-            }
-            let k = (iy * TEMPLATE_DIM + ix) * 3;
-            for c in 0..3 {
-                let va = a[k + c] as f32 - m_a;
-                let vb = b[k + c] as f32 - m_b;
-                dot += va * vb;
-                na += va * va;
-                nb += vb * vb;
-            }
-        }
-    }
-    let zncc = if na > 1e-6 && nb > 1e-6 {
-        dot / (na * nb).sqrt()
-    } else {
-        0.0
-    };
-    let l1_sim = 1.0 - (l1 / (cnt as f32 * 255.0));
-    let chroma_sim = if sat_a >= 3 && sat_b >= 3 {
-        let d = ((ch_a[0] / sat_a as f32 - ch_b[0] / sat_b as f32).abs()
-            + (ch_a[1] / sat_a as f32 - ch_b[1] / sat_b as f32).abs()
-            + (ch_a[2] / sat_a as f32 - ch_b[2] / sat_b as f32).abs())
-            / (3.0 * 255.0);
-        1.0 - 2.6 * d
-    } else if sat_a < 3 && sat_b < 3 {
-        0.90
-    } else {
-        0.0
-    };
-
-    0.50 * zncc + 0.18 * l1_sim + 0.32 * chroma_sim
+    let pa = PreparedPatch::from_patch(a);
+    let pb = PreparedPatch::from_patch(b);
+    score_prepared(&pa, &pb)
 }
 
 fn blend_template(dst: &mut [u8; TEMPLATE_LEN], live: &[u8; TEMPLATE_LEN], live_weight: f32) {
@@ -1573,5 +1763,189 @@ mod tests {
             "Step 4b pointer expected near 0.317, got {:?}",
             qte4b.pointer_y_norm
         );
+    }
+
+    #[test]
+    fn annotations_show_next_space_independent_of_target_order_and_tiny_images_never_panic() {
+        let canvas = UiCanvasRect::from_client_rect(ScreenRect {
+            x: 0,
+            y: 0,
+            w: 1920,
+            h: 1080,
+        });
+        let analysis = CoffeeFrameAnalysis {
+            page: CoffeePage::Step2,
+            order: CustomerOrder {
+                slots: vec![
+                    RecognizedSlot { slot_index: 0, item: CoffeeItem::BeanWine, score: 0.9, margin: 0.2 },
+                    RecognizedSlot { slot_index: 1, item: CoffeeItem::ToppingSnow, score: 0.9, margin: 0.2 },
+                    RecognizedSlot { slot_index: 2, item: CoffeeItem::BaseMilk, score: 0.9, margin: 0.2 },
+                ],
+                complete: true,
+                visible_slots: 3,
+                row_cy: CUSTOMER_ROW1_CY,
+            },
+            // Customer order has ToppingSnow before BaseMilk, while selected_targets is in CoffeeItem::ALL order
+            page_targets: vec![CoffeeItem::ToppingSnow, CoffeeItem::BaseMilk],
+            selected_targets: vec![CoffeeItem::BaseMilk, CoffeeItem::ToppingSnow],
+            selection_unclear: false,
+            next_enabled: true,
+            qte_telemetry: None,
+            summary: String::new(),
+        };
+        let anns = build_coffee_annotations(&analysis, &canvas, 1920, 1080);
+        assert!(
+            anns.iter().any(|a| a.id == "next-space"),
+            "next-space annotation must appear when selected_targets matches page_targets regardless of order"
+        );
+
+        // Edge case: tiny or empty images with a 1080p canvas must NEVER panic
+        for (w, h) in [(0u32, 0u32), (4, 4), (32, 32)] {
+            let img = RgbaImage::new(w, h);
+            assert!(!timer_visible(&img, &canvas));
+            assert!(tile_selection(&img, &canvas, CoffeeItem::BeanFruity).is_none());
+            assert_eq!(white_strip_ratio(&img, &canvas, WHITE_LABEL_ROW_Y[0], 0..3), 0.0);
+            let qte = inspect_qte_bar_full_frame(&img, &canvas, Some(&img));
+            assert!(!qte.track_detected);
+        }
+    }
+
+    #[test]
+    fn prepared_patch_matches_scalar_reference_and_benchmarks_fast() {
+        fn scalar_ref(a: &[u8; TEMPLATE_LEN], b: &[u8; TEMPLATE_LEN]) -> f32 {
+            let mut mean_a = 0.0f32;
+            let mut mean_b = 0.0f32;
+            let mut count = 0.0f32;
+            let mut l1_sum = 0.0f32;
+            let mut ra_s = 0.0f32;
+            let mut ga_s = 0.0f32;
+            let mut ba_s = 0.0f32;
+            let mut cnt_a = 0.0f32;
+            let mut rb_s = 0.0f32;
+            let mut gb_s = 0.0f32;
+            let mut bb_s = 0.0f32;
+            let mut cnt_b = 0.0f32;
+            for iy in 0..TEMPLATE_DIM {
+                let dy = (iy as f32 + 0.5) / TEMPLATE_DIM as f32 - 0.5;
+                for ix in 0..TEMPLATE_DIM {
+                    let dx = (ix as f32 + 0.5) / TEMPLATE_DIM as f32 - 0.5;
+                    if dx * dx + dy * dy > 0.21 {
+                        continue;
+                    }
+                    let k = (iy * TEMPLATE_DIM + ix) * 3;
+                    for c in 0..3 {
+                        let va = a[k + c] as f32;
+                        let vb = b[k + c] as f32;
+                        mean_a += va;
+                        mean_b += vb;
+                        l1_sum += (va - vb).abs();
+                        count += 1.0;
+                    }
+                    let max_a = a[k].max(a[k + 1]).max(a[k + 2]);
+                    let min_a = a[k].min(a[k + 1]).min(a[k + 2]);
+                    if max_a - min_a > 28 {
+                        ra_s += a[k] as f32;
+                        ga_s += a[k + 1] as f32;
+                        ba_s += a[k + 2] as f32;
+                        cnt_a += 1.0;
+                    }
+                    let max_b = b[k].max(b[k + 1]).max(b[k + 2]);
+                    let min_b = b[k].min(b[k + 1]).min(b[k + 2]);
+                    if max_b - min_b > 28 {
+                        rb_s += b[k] as f32;
+                        gb_s += b[k + 1] as f32;
+                        bb_s += b[k + 2] as f32;
+                        cnt_b += 1.0;
+                    }
+                }
+            }
+            mean_a /= count;
+            mean_b /= count;
+            let (mut num, mut da, mut db) = (0.0f32, 0.0f32, 0.0f32);
+            for iy in 0..TEMPLATE_DIM {
+                let dy = (iy as f32 + 0.5) / TEMPLATE_DIM as f32 - 0.5;
+                for ix in 0..TEMPLATE_DIM {
+                    let dx = (ix as f32 + 0.5) / TEMPLATE_DIM as f32 - 0.5;
+                    if dx * dx + dy * dy > 0.21 {
+                        continue;
+                    }
+                    let k = (iy * TEMPLATE_DIM + ix) * 3;
+                    for c in 0..3 {
+                        let xa = a[k + c] as f32 - mean_a;
+                        let xb = b[k + c] as f32 - mean_b;
+                        num += xa * xb;
+                        da += xa * xa;
+                        db += xb * xb;
+                    }
+                }
+            }
+            let zncc = if da > 1e-6 && db > 1e-6 {
+                num / (da.sqrt() * db.sqrt())
+            } else {
+                0.0
+            };
+            let l1_sim = 1.0 - (l1_sum / (count * 255.0));
+            let chroma_sim = if cnt_a >= 3.0 && cnt_b >= 3.0 {
+                let d = ((ra_s / cnt_a - rb_s / cnt_b).abs()
+                    + (ga_s / cnt_a - gb_s / cnt_b).abs()
+                    + (ba_s / cnt_a - bb_s / cnt_b).abs())
+                    / (3.0 * 255.0);
+                1.0 - 2.6 * d
+            } else if cnt_a < 3.0 && cnt_b < 3.0 {
+                0.90
+            } else {
+                0.0
+            };
+            0.50 * zncc + 0.18 * l1_sim + 0.32 * chroma_sim
+        }
+
+        let prepped = builtin_prepared_templates();
+        let mut max_diff = 0.0f32;
+        for a in CoffeeItem::ALL {
+            for b in CoffeeItem::ALL {
+                let fast = score_prepared(&prepped[a.index()], &prepped[b.index()]);
+                let exact = scalar_ref(a.builtin_template(), b.builtin_template());
+                let diff = (fast - exact).abs();
+                max_diff = max_diff.max(diff);
+                assert!(diff < 1e-4, "Mismatch ({a:?}, {b:?}): fast={fast} exact={exact}");
+            }
+        }
+
+        // Benchmark 20,000 prepared-patch comparisons
+        let t0 = std::time::Instant::now();
+        let mut acc = 0.0f32;
+        for iter in 0..20_000usize {
+            let a = &prepped[iter % 13];
+            let b = &prepped[(iter * 7 + 3) % 13];
+            acc += score_prepared(a, b);
+        }
+        let elapsed_us = t0.elapsed().as_micros();
+        assert!(acc.is_finite());
+        println!(
+            "BENCH Coffee score_prepared: 20,000 evals in {} us ({:.3} us/eval, max_err={:.2e})",
+            elapsed_us,
+            elapsed_us as f64 / 20_000.0,
+            max_diff
+        );
+    }
+
+    #[test]
+    fn low_res_white_strip_and_noisy_non_order_rejection() {
+        let matcher = CoffeeMatcher::new();
+        for (w, h) in [(640u32, 360u32), (960, 540), (1280, 720)] {
+            let canvas = UiCanvasRect::from_client_rect(ScreenRect { x: 0, y: 0, w, h });
+            let dark = RgbaImage::from_pixel(w, h, image::Rgba([30, 32, 38, 255]));
+            assert!(white_strip_ratio(&dark, &canvas, WHITE_LABEL_ROW_Y[0], 0..3) < 0.05);
+            let white = RgbaImage::from_pixel(w, h, image::Rgba([248, 248, 248, 255]));
+            assert!(white_strip_ratio(&white, &canvas, WHITE_LABEL_ROW_Y[0], 0..3) > 0.95);
+
+            // Pseudo-random textured noise must NEVER falsely pass parse_customer_row_order
+            let noise = RgbaImage::from_fn(w, h, |x, y| {
+                let v = (x.wrapping_mul(37) ^ y.wrapping_mul(91)) as u8;
+                image::Rgba([v, v.wrapping_add(50), v.wrapping_add(110), 255])
+            });
+            let ord = matcher.parse_customer_row_order(&noise, &canvas, CUSTOMER_ROW1_CY);
+            assert!(!ord.complete, "Noisy frame must never parse as complete order at {w}x{h}");
+        }
     }
 }

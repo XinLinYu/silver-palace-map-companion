@@ -5,11 +5,11 @@ use crate::{
     now_epoch_ms,
     pack_loader::{point_in_polygon, MarkerRecord, PackData},
     proximity_hud::{
-        format_hud_marker_name, matches_elevation_filter, resolve_marker_elevation, HudPoseInput,
-        ProximityHudRouteInfo, INDOOR_MINIMAP_R_PX, SURFACE_MINIMAP_R_PX,
+        format_hud_marker_name, matches_elevation_filter, resolve_marker_elevation_level,
+        HudPoseInput, ProximityHudRouteInfo, INDOOR_MINIMAP_R_PX, SURFACE_MINIMAP_R_PX,
     },
     resolve_and_emit_navigation_state, snapshot_config,
-    storage::{atomic_write_json, AppConfig, ProgressStore},
+    storage::{atomic_write_json, normalize_elevation_filter, AppConfig, ProgressStore},
     sync_hud_window_and_hotkeys, AppState, RadarRoutePayload, RadarRouteStop,
 };
 use serde::{Deserialize, Serialize};
@@ -125,24 +125,46 @@ impl Plan {
                 })
                 .cloned()
                 .collect();
-            let idx = index_opt.get_or_insert_with(|| LayerIndex::new(pack));
             self.remaining = next_remaining;
-            self.meters =
-                measure_remaining_meters(pack, idx, &self.options, &self.remaining, pose_opt);
+        }
+        if gen_changed || remaining_changed {
+            let idx = index_opt.get_or_insert_with(|| LayerIndex::new(pack));
+            let (meters, partial) =
+                measure_remaining(pack, idx, &self.options, &self.remaining, pose_opt);
+            self.meters = meters;
+            self.partial = partial;
         }
         self.generation = pack.runtime_index.generation;
         gen_changed || remaining_changed
+    }
+
+    pub fn refresh_metrics(&mut self, pack: &PackData, pose_opt: Option<&HudPoseInput>) {
+        let idx = LayerIndex::new(pack);
+        let (meters, partial) =
+            measure_remaining(pack, &idx, &self.options, &self.remaining, pose_opt);
+        self.meters = meters;
+        self.partial = partial;
     }
 }
 
 const SURFACE_SCALE: f64 = MINIMAP_RADIUS_METERS / SURFACE_MINIMAP_R_PX;
 const INDOOR_SCALE: f64 = MINIMAP_RADIUS_METERS / INDOOR_MINIMAP_R_PX;
 
+fn next_route_token() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 #[inline(always)]
-fn fast_dist(a: [f64; 2], b: [f64; 2]) -> f64 {
+fn fast_dist_sq(a: [f64; 2], b: [f64; 2]) -> f64 {
     let dx = a[0] - b[0];
     let dy = a[1] - b[1];
-    dx.mul_add(dx, dy * dy).sqrt()
+    dx.mul_add(dx, dy * dy)
+}
+
+#[inline(always)]
+fn fast_dist(a: [f64; 2], b: [f64; 2]) -> f64 {
+    fast_dist_sq(a, b).sqrt()
 }
 
 struct LayerIndex<'a> {
@@ -247,25 +269,37 @@ impl<'a> Point<'a> {
     }
 }
 
-fn measure_remaining_meters(
+fn measure_remaining(
     pack: &PackData,
     index: &LayerIndex<'_>,
     options: &Options,
     remaining: &[String],
     pose_opt: Option<&HudPoseInput>,
-) -> u32 {
+) -> (u32, bool) {
     if remaining.is_empty() {
-        return 0;
+        return (0, false);
     }
     let mut meters = 0.0;
+    let mut partial = false;
     let mut prev: Option<Point<'_>> = pose_opt.and_then(|pose| {
-        let scene = pose.scene_id.as_deref().unwrap_or_default();
-        let floor = pose.floor_id.as_deref().unwrap_or_default();
-        if pose.target_kind == "indoor" && pack.floor_height(scene, floor).is_none() {
+        let is_indoor = pose.target_kind == "indoor";
+        let scene = if is_indoor {
+            pose.scene_id.as_deref().unwrap_or_default()
+        } else {
+            ""
+        };
+        let floor = if is_indoor {
+            pose.floor_id.as_deref().unwrap_or_default()
+        } else {
+            ""
+        };
+        if is_indoor && pack.floor_height(scene, floor).is_none() {
             return None;
         }
         let here = [pose.lat, pose.lng];
-        let indoors = index.scenes.get(scene).map(|(s, _)| *s);
+        let indoors = is_indoor
+            .then(|| index.scenes.get(scene).map(|(s, _)| *s))
+            .flatten();
         Some(index.point(
             here,
             indoors
@@ -286,13 +320,16 @@ fn measure_remaining_meters(
         if let Some(p) = prev {
             if p.same_layer(at) {
                 meters += p.distance(at);
-            } else if p.scene_id == 0 && !at.entries.is_empty() {
-                meters += (p.distance(at) - MINIMAP_RADIUS_METERS).max(0.0);
+            } else {
+                partial = true;
+                if p.scene_id != at.scene_id && (!p.entries.is_empty() || !at.entries.is_empty()) {
+                    meters += (p.distance(at) - MINIMAP_RADIUS_METERS).max(0.0);
+                }
             }
         }
         prev = Some(at);
     }
-    meters.round() as u32
+    (meters.round() as u32, partial)
 }
 
 pub fn build_hud_route_info(plan: &Plan, pack: &PackData) -> Option<ProximityHudRouteInfo> {
@@ -333,9 +370,20 @@ pub fn build_radar_route_payload(
     };
     let mut stops: Vec<RadarRouteStop> = Vec::with_capacity(plan.remaining.len() + 8);
     let mut remaining_crystals = 0u32;
-    let mut prev_surface: Option<[f64; 2]> = pose_opt
-        .filter(|p| p.target_kind == "surface")
-        .map(|p| [p.lat, p.lng]);
+    let mut prev_surface: Option<[f64; 2]> = pose_opt.and_then(|p| {
+        if p.target_kind == "surface" {
+            Some([p.lat, p.lng])
+        } else {
+            p.scene_id
+                .as_deref()
+                .and_then(|sid| pack.indoor.scenes.iter().find(|s| s.id == sid))
+                .and_then(|sc| sc.entries.first())
+                .map(|e| e.pos)
+        }
+    });
+    let mut prev_scene: Option<&str> = pose_opt
+        .filter(|p| p.target_kind == "indoor")
+        .and_then(|p| p.scene_id.as_deref());
 
     for (idx, id) in plan.remaining.iter().enumerate() {
         let Some(m) = pack.marker_by_id(id) else {
@@ -344,14 +392,19 @@ pub fn build_radar_route_payload(
         remaining_crystals += m.crystal.value.unwrap_or(0);
         let num = idx + 1;
         if let Some(ind) = &m.indoor {
-            // Surface sewer entrance hop when transitioning from surface -> indoor
-            if let Some(from) = prev_surface {
+            // Surface sewer entrance hop when entering a different sewer (from surface, another sewer, or no pose)
+            if prev_scene != Some(ind.s.as_str()) {
                 if let Some(scene) = pack.indoor.scenes.iter().find(|s| s.id == ind.s) {
-                    if let Some(entry) = scene.entries.iter().min_by(|a, b| {
-                        let da = fast_dist(from, a.pos);
-                        let db = fast_dist(from, b.pos);
-                        da.total_cmp(&db)
-                    }) {
+                    let picked = if let Some(from) = prev_surface {
+                        scene.entries.iter().min_by(|a, b| {
+                            let da = fast_dist(from, a.pos);
+                            let db = fast_dist(from, b.pos);
+                            da.total_cmp(&db)
+                        })
+                    } else {
+                        scene.entries.first()
+                    };
+                    if let Some(entry) = picked {
                         stops.push(RadarRouteStop {
                             id: format!("__entry__{}__{}", ind.s, num),
                             lat: entry.pos[0],
@@ -361,6 +414,7 @@ pub fn build_radar_route_payload(
                             is_entry: true,
                             num,
                         });
+                        prev_surface = Some(entry.pos);
                     }
                 }
             }
@@ -375,7 +429,7 @@ pub fn build_radar_route_payload(
                     num,
                 });
             }
-            prev_surface = None;
+            prev_scene = Some(ind.s.as_str());
         } else {
             stops.push(RadarRouteStop {
                 id: m.id.clone(),
@@ -387,6 +441,7 @@ pub fn build_radar_route_payload(
                 num,
             });
             prev_surface = Some(m.pos);
+            prev_scene = None;
         }
     }
 
@@ -412,40 +467,95 @@ fn optimize(origin: Point, path: &mut [Stop]) {
     if n < 2 {
         return;
     }
-    // Precompute consecutive edge distances so the inner O(N^2) loop avoids redundant sqrt calls.
+    // Compact L1-friendly parallel arrays for coordinates, layers, and consecutive edge lengths,
+    // combined with Bentley's "don't-look" bits so passes 2..8 skip converged neighborhoods.
+    let mut xs = Vec::with_capacity(n);
+    let mut ys = Vec::with_capacity(n);
+    let mut layers = Vec::with_capacity(n);
+    for s in path.iter() {
+        xs.push(s.at.xy[0]);
+        ys.push(s.at.xy[1]);
+        layers.push(s.at.layer_id);
+    }
     let mut edge_next = vec![0.0_f64; n];
     for k in 0..n - 1 {
         edge_next[k] = path[k].at.distance(path[k + 1].at);
     }
+    let mut dont_look = vec![false; n];
     // Reverse open segments only. Keeping both ends on the same layer preserves grouped sewer visits.
     for _ in 0..8 {
         let mut changed = false;
         for i in 0..n {
+            if dont_look[i] {
+                continue;
+            }
             let prev = if i == 0 { origin } else { path[i - 1].at };
+            let prev_x = prev.xy[0];
+            let prev_y = prev.xy[1];
             let mut a = path[i].at;
+            let mut a_layer = layers[i];
             let mut prev_to_a = prev.distance(a);
+            let prev_same_as_a = prev.layer_id == a_layer;
+            let prev_scale = prev.scale;
+            let inv_prev_scale = 1.0 / prev_scale;
+            let mut improved_i = false;
             for j in i + 1..n {
-                let b = path[j].at;
-                if a.layer_id != b.layer_id {
+                if a_layer != layers[j] {
                     continue;
                 }
-                let mut delta = prev.distance(b) - prev_to_a;
-                if j + 1 < n {
+                let has_next = j + 1 < n;
+                let prev_to_b = if prev_same_as_a {
+                    let budget = if has_next {
+                        prev_to_a + edge_next[j] - 0.01
+                    } else {
+                        prev_to_a - 0.01
+                    };
+                    if budget <= 0.0 {
+                        continue;
+                    }
+                    let raw_budget = budget * inv_prev_scale;
+                    let dx = prev_x - xs[j];
+                    if dx.abs() >= raw_budget {
+                        continue;
+                    }
+                    let dy = prev_y - ys[j];
+                    let d_sq = dx.mul_add(dx, dy * dy);
+                    if d_sq >= raw_budget * raw_budget {
+                        continue;
+                    }
+                    d_sq.sqrt() * prev_scale
+                } else {
+                    prev.distance(path[j].at)
+                };
+                let mut delta = prev_to_b - prev_to_a;
+                if has_next {
                     delta += a.distance(path[j + 1].at) - edge_next[j];
                 }
                 if delta < -0.01 {
                     path[i..=j].reverse();
+                    xs[i..=j].reverse();
+                    ys[i..=j].reverse();
+                    layers[i..=j].reverse();
                     edge_next[i..j].reverse();
                     if i > 0 {
                         edge_next[i - 1] = path[i - 1].at.distance(path[i].at);
+                        dont_look[i - 1] = false;
                     }
-                    if j + 1 < n {
+                    dont_look[i] = false;
+                    dont_look[j] = false;
+                    if has_next {
                         edge_next[j] = path[j].at.distance(path[j + 1].at);
+                        dont_look[j + 1] = false;
                     }
                     a = path[i].at;
+                    a_layer = layers[i];
                     prev_to_a = prev.distance(a);
+                    improved_i = true;
                     changed = true;
                 }
+            }
+            if !improved_i {
+                dont_look[i] = true;
             }
         }
         if !changed {
@@ -493,11 +603,22 @@ fn plan(
     restrict: Option<&HashSet<String>>,
 ) -> Result<Plan, String> {
     let index = LayerIndex::new(pack);
-    let scene = pose.scene_id.as_deref().unwrap_or_default();
-    let floor = pose.floor_id.as_deref().unwrap_or_default();
+    let is_indoor = pose.target_kind == "indoor";
+    let scene = if is_indoor {
+        pose.scene_id.as_deref().unwrap_or_default()
+    } else {
+        ""
+    };
+    let floor = if is_indoor {
+        pose.floor_id.as_deref().unwrap_or_default()
+    } else {
+        ""
+    };
     let here = [pose.lat, pose.lng];
-    let indoors = index.scenes.get(scene).map(|(s, _)| *s);
-    if pose.target_kind == "indoor" && pack.floor_height(scene, floor).is_none() {
+    let indoors = is_indoor
+        .then(|| index.scenes.get(scene).map(|(s, _)| *s))
+        .flatten();
+    if is_indoor && pack.floor_height(scene, floor).is_none() {
         return Err("waiting".into());
     }
     let origin = index.point(
@@ -509,6 +630,14 @@ fn plan(
         scene,
         floor,
     );
+    if !options.districts.is_empty() {
+        options.districts = options
+            .districts
+            .into_iter()
+            .map(|d| d.trim().to_owned())
+            .filter(|d| !d.is_empty())
+            .collect();
+    }
     if options.current {
         let district = if let Some(sc) = indoors {
             Some(
@@ -526,6 +655,8 @@ fn plan(
         options.districts = vec![district.to_owned()];
         options.current = false;
     }
+    let hidden_set: HashSet<&str> = cfg.hidden_item_ids.iter().map(String::as_str).collect();
+    let elev_filter = normalize_elevation_filter(&cfg.elevation_filter);
     let mut seen = HashSet::new();
     let mut candidates = Vec::new();
     for m in &pack.markers {
@@ -537,11 +668,11 @@ fn plan(
                 continue;
             }
         } else if options.filter == Filter::Visible
-            && (cfg.hidden_item_ids.contains(&m.item_id)
+            && (hidden_set.contains(m.item_id.as_str())
                 || (cfg.only_with_password && m.passwords.is_empty())
                 || !matches_elevation_filter(
-                    &resolve_marker_elevation(m, &progress.elevation_overrides).level,
-                    &cfg.elevation_filter,
+                    resolve_marker_elevation_level(m, &progress.elevation_overrides),
+                    &elev_filter,
                 ))
         {
             continue;
@@ -561,13 +692,17 @@ fn plan(
     };
     let value = |s: &Stop| s.marker.crystal.value.unwrap_or(0);
     if options.mode == Mode::Value {
-        candidates.sort_by(|a, b| {
-            value(b)
-                .cmp(&value(a))
-                .then_with(|| origin.distance(a.at).total_cmp(&origin.distance(b.at)))
-                .then_with(|| a.marker.id.cmp(&b.marker.id))
+        let mut ranked: Vec<(u32, f64, Stop<'_>)> = candidates
+            .into_iter()
+            .map(|s| (value(&s), origin.distance(s.at), s))
+            .collect();
+        ranked.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| a.1.total_cmp(&b.1))
+                .then_with(|| a.2.marker.id.cmp(&b.2.marker.id))
         });
-        candidates.truncate(limit);
+        ranked.truncate(limit);
+        candidates = ranked.into_iter().map(|(_, _, s)| s).collect();
     }
     if options.mode == Mode::Efficiency {
         let mut at = origin;
@@ -599,27 +734,42 @@ fn plan(
         path.push(first);
     }
     while !candidates.is_empty() {
-        let rank = |s: &Stop| {
-            if at.scene_id == 0 || at.layer_id == s.at.layer_id {
-                0
+        let mut best_idx = 0usize;
+        let mut best_rank = u8::MAX;
+        let mut best_metric = f64::INFINITY;
+        let mut best_id = "";
+        for (idx, s) in candidates.iter().enumerate() {
+            let rank = if at.scene_id == 0 || at.layer_id == s.at.layer_id {
+                0u8
             } else if at.scene_id == s.at.scene_id {
-                1
+                1u8
             } else {
-                2
+                2u8
+            };
+            if rank > best_rank {
+                continue;
             }
-        };
-        let idx = candidates
-            .iter()
-            .enumerate()
-            .min_by(|(_, a), (_, b)| {
-                rank(a)
-                    .cmp(&rank(b))
-                    .then_with(|| at.distance(a.at).total_cmp(&at.distance(b.at)))
-                    .then_with(|| a.marker.id.cmp(&b.marker.id))
-            })
-            .unwrap()
-            .0;
-        let next = candidates.swap_remove(idx);
+            // Use exact squared distance when both candidates are on the same layer to skip sqrt().
+            let metric = if at.layer_id == s.at.layer_id {
+                fast_dist_sq(at.xy, s.at.xy) * (at.scale * at.scale)
+            } else {
+                let d = at.distance(s.at);
+                d * d
+            };
+            let better = rank < best_rank
+                || match metric.total_cmp(&best_metric) {
+                    std::cmp::Ordering::Less => true,
+                    std::cmp::Ordering::Equal => s.marker.id.as_str() < best_id,
+                    std::cmp::Ordering::Greater => false,
+                };
+            if better {
+                best_idx = idx;
+                best_rank = rank;
+                best_metric = metric;
+                best_id = s.marker.id.as_str();
+            }
+        }
+        let next = candidates.swap_remove(best_idx);
         at = next.at;
         path.push(next);
     }
@@ -636,14 +786,13 @@ fn plan(
             meters += at.distance(s.at);
         } else {
             partial = true;
-            if at.scene_id == 0 && !s.at.entries.is_empty() {
+            if at.scene_id != s.at.scene_id && (!at.entries.is_empty() || !s.at.entries.is_empty()) {
                 meters += (at.distance(s.at) - MINIMAP_RADIUS_METERS).max(0.);
             }
         }
         at = s.at;
     }
     let ids = path.iter().map(|s| s.marker.id.clone()).collect::<Vec<_>>();
-    static NEXT: AtomicU64 = AtomicU64::new(1);
     Ok(Plan {
         options,
         remaining: ids.clone(),
@@ -651,7 +800,7 @@ fn plan(
         running: false,
         meters: meters.round() as u32,
         partial,
-        token: NEXT.fetch_add(1, Ordering::Relaxed),
+        token: next_route_token(),
         generation: pack.runtime_index.generation,
     })
 }
@@ -663,6 +812,9 @@ impl NavigationEngine {
         };
         if let Ok(mut plan) = serde_json::from_slice::<Plan>(&data) {
             plan.running = false;
+            if plan.token == 0 {
+                plan.token = next_route_token();
+            }
             if let Some(pack) = pack {
                 plan.sync(pack, progress, None);
             }
@@ -813,7 +965,10 @@ pub async fn preview_route_for_app(
         .ok_or("pack")?;
     let mut cfg = (*snapshot_config(&state)).clone();
     if let Some(hidden) = hidden_override {
+        // Mobile map only filters by its own item visibility list (no PC password/elevation filter).
         cfg.hidden_item_ids = hidden;
+        cfg.only_with_password = false;
+        cfg.elevation_filter = "all".to_string();
     }
     let mut progress = ProgressStore::default();
     {
@@ -894,11 +1049,20 @@ pub fn route_action_for_app(
                 if p.remaining.is_empty() {
                     return Err("empty".into());
                 }
+                p.refresh_metrics(&pack, pose_opt.as_ref());
                 p.running = true;
                 nav.preview = None;
                 nav.route = Some(p);
             }
-            "resume" => nav.route.as_mut().ok_or("empty")?.running = true,
+            "resume" => {
+                let r = nav.route.as_mut().ok_or("empty")?;
+                r.sync(&pack, &progress, pose_opt.as_ref());
+                if r.remaining.is_empty() {
+                    return Err("empty".into());
+                }
+                r.refresh_metrics(&pack, pose_opt.as_ref());
+                r.running = true;
+            }
             "pause" => nav.pause_route(),
             "end" => {
                 nav.pause_route();
@@ -1285,5 +1449,200 @@ mod tests {
             }
             println!("{mode:?}: {} stops in {:?}", r.ids.len(), start.elapsed());
         }
+    }
+
+    #[test]
+    fn partial_flag_syncs_metrics_refresh_on_pose_and_multi_sewer_radar_hops() {
+        let mut pack = fixture();
+        // Add a second sewer scene s2 and a marker inside it
+        pack.indoor.scenes.push(crate::pack_loader::IndoorScene {
+            id: "s2".into(),
+            name: "S2".into(),
+            region: Some("B".into()),
+            entries: vec![crate::pack_loader::IndoorEntry {
+                id: "gate2".into(),
+                pos: [50.0, 260.0],
+                img: None,
+            }],
+            floors: vec![crate::pack_loader::IndoorFloor {
+                id: "b1".into(),
+                label: "B1".into(),
+                w: 100,
+                h: 100,
+                img: "./assets/floors/test2.webp".into(),
+                r#box: None,
+            }],
+        });
+        let mut m2: MarkerRecord = serde_json::from_value(json!({
+            "id":"below2","categoryId":"x","itemId":"chest_white","name":"below2",
+            "pos":[50,260],"resolvedRegion":"B","provisional":false,
+            "rewards":[],"passwords":[],
+            "indoor":{"s":"s2","f":"b1","x":40,"y":20}
+        }))
+        .unwrap();
+        m2.crystal.value = Some(30);
+        pack.markers.push(m2);
+        pack.total_markers = pack.markers.len();
+        pack.rebuild_runtime_index();
+
+        let cfg = AppConfig::default();
+        let mut progress = ProgressStore::default();
+        let cur_pose = pose();
+        let mut opt = opts(Mode::Shortest);
+        opt.layer = Layer::Both;
+        let mut r = plan(&pack, &cfg, &progress, &cur_pose, opt, None).unwrap();
+        assert!(r.partial, "Mixed surface + indoor route must start with partial=true");
+        let meters_with_sewers = r.meters;
+
+        // Collect both indoor stops -> remaining is pure surface, so partial MUST clear to false
+        progress.set_collected(&["below".into(), "below2".into()], true, None);
+        assert!(r.sync(&pack, &progress, Some(&cur_pose)));
+        assert!(!r.partial, "Removing all indoor stops must clear partial flag");
+        let meters_near = r.meters;
+        assert!(meters_near > 0);
+        assert!(meters_with_sewers >= meters_near);
+
+        // Moving player pose far away and refreshing metrics updates meters accurately
+        let mut far_pose = cur_pose.clone();
+        far_pose.lng = 450.0;
+        r.refresh_metrics(&pack, Some(&far_pose));
+        assert!(
+            r.meters > meters_near,
+            "refresh_metrics must recompute meters from updated pose ({} vs {})",
+            r.meters,
+            meters_near
+        );
+
+        // Surface pose with stale scene_id must still be treated as surface
+        let mut stale_surface_pose = cur_pose.clone();
+        stale_surface_pose.scene_id = Some("s".into());
+        stale_surface_pose.floor_id = Some("b1".into());
+        let mut surf_opt = opts(Mode::Shortest);
+        surf_opt.current = true;
+        surf_opt.layer = Layer::Surface;
+        let surf_plan = plan(&pack, &cfg, &ProgressStore::default(), &stale_surface_pose, surf_opt, None).unwrap();
+        assert_eq!(surf_plan.ids, ["near", "next"]);
+
+        // Multi-sewer consecutive indoor route emits surface entrance hops for BOTH sewers even without pose
+        let mut indoor_only = Plan {
+            options: opts(Mode::Shortest),
+            ids: vec!["below".into(), "below2".into()],
+            remaining: vec!["below".into(), "below2".into()],
+            running: true,
+            meters: 100,
+            partial: true,
+            token: 99,
+            generation: pack.runtime_index.generation,
+        };
+        let radar_no_pose = build_radar_route_payload(Some(&indoor_only), &pack, None);
+        let entry_stops: Vec<_> = radar_no_pose.stops.iter().filter(|s| s.is_entry).collect();
+        assert_eq!(
+            entry_stops.len(),
+            2,
+            "Expected surface entrance hops for both s and s2 even with pose=None, got {:?}",
+            entry_stops
+        );
+        assert_eq!(entry_stops[0].num, 1);
+        assert_eq!(entry_stops[1].num, 2);
+
+        // Unnormalized elevation_filter in Filter::Visible still filters cleanly
+        let mut cfg_unnorm = AppConfig::default();
+        cfg_unnorm.elevation_filter = "  GROUND ".into();
+        let mut prog_elev = ProgressStore::default();
+        prog_elev
+            .elevation_overrides
+            .insert("near".into(), "ground".into());
+        let mut vis_opt = opts(Mode::Shortest);
+        vis_opt.filter = Filter::Visible;
+        let vis_plan = plan(&pack, &cfg_unnorm, &prog_elev, &cur_pose, vis_opt, None).unwrap();
+        assert_eq!(vis_plan.ids, ["near"]);
+        indoor_only.remaining.clear();
+        assert!(!build_radar_route_payload(Some(&indoor_only), &pack, Some(&cur_pose)).active);
+    }
+
+    #[test]
+    fn restore_token_gen_recompute_skip_last_undo_and_reorder_edge_cases() {
+        let mut pack = fixture();
+        let cfg = AppConfig::default();
+        let mut progress = ProgressStore::default();
+        let cur_pose = pose();
+
+        // 1. Trimmed district names and outside-district error
+        let mut opt = opts(Mode::Shortest);
+        opt.districts = vec!["  B  ".into()];
+        let b_plan = plan(&pack, &cfg, &progress, &cur_pose, opt, None).unwrap();
+        assert_eq!(b_plan.ids, ["far"]);
+
+        let mut outside_pose = cur_pose.clone();
+        outside_pose.lat = 450.0;
+        outside_pose.lng = 450.0;
+        let mut cur_opt = opts(Mode::Shortest);
+        cur_opt.current = true;
+        assert_eq!(
+            plan(&pack, &cfg, &progress, &outside_pose, cur_opt, None).unwrap_err(),
+            "district"
+        );
+
+        // 2. Skip the last remaining stop completes route cleanly
+        let mut single = b_plan.clone();
+        single.running = true;
+        let mut nav = NavigationEngine::new();
+        nav.route = Some(single);
+        nav.advance_route_with_pose(&pack, &progress, Some(&cur_pose));
+        assert_eq!(nav.pinned_id(), Some("far"));
+        let next_after_skip = nav.skip_current(Some(&cur_pose), &pack, &progress, &cfg);
+        assert_eq!(next_after_skip, None);
+        assert!(!nav.route.as_ref().unwrap().running);
+        assert!(nav.route.as_ref().unwrap().remaining.is_empty());
+
+        // 3. Collect last stop -> completes; undo last stop -> restores remaining while staying paused
+        let mut single2 = b_plan.clone();
+        single2.running = true;
+        nav.route = Some(single2);
+        nav.advance_route_with_pose(&pack, &progress, Some(&cur_pose));
+        progress.set_collected(&["far".into()], true, None);
+        nav.on_progress_mutated_with_context(Some(&cur_pose), &pack, &progress, &cfg, None);
+        assert!(!nav.route.as_ref().unwrap().running);
+        assert!(nav.route.as_ref().unwrap().remaining.is_empty());
+
+        progress.set_collected(&["far".into()], false, None);
+        nav.on_progress_mutated_with_context(Some(&cur_pose), &pack, &progress, &cfg, None);
+        assert!(!nav.route.as_ref().unwrap().running);
+        assert_eq!(nav.route.as_ref().unwrap().remaining, ["far"]);
+
+        // 4. Restored route gets non-zero token and recomputes meters on pack generation change
+        let dir = std::env::temp_dir().join(format!(
+            "sp_route_restore_{}_{}",
+            std::process::id(),
+            now_epoch_ms()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let file = dir.join("route.json");
+        let two_stop = plan(&pack, &cfg, &progress, &cur_pose, opts(Mode::Shortest), None).unwrap();
+        atomic_write_json(&file, &serde_json::to_vec(&two_stop).unwrap(), "test", false).unwrap();
+        // Shift marker "far" farther away and bump generation
+        if let Some(m) = pack.markers.iter_mut().find(|m| m.id == "far") {
+            m.pos = [50.0, 480.0];
+        }
+        pack.rebuild_runtime_index();
+        let mut restored = NavigationEngine::new();
+        restored.restore_route(&dir, Some(&pack), &progress);
+        let r = restored.route.as_ref().expect("restored route");
+        assert!(r.token > 0, "restored route must receive a non-zero token");
+        assert_eq!(r.generation, pack.runtime_index.generation);
+        assert!(r.meters > 0);
+        std::fs::remove_file(file).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+
+        // 5. Reorder from far side reorders remaining stops ignoring current visibility filter
+        let mut cfg_hide = AppConfig::default();
+        cfg_hide.hidden_item_ids = vec!["chest_white".into()];
+        let restrict: HashSet<String> = ["near".into(), "next".into(), "far".into()].into_iter().collect();
+        let mut far_pose = cur_pose.clone();
+        far_pose.lng = 470.0;
+        let mut vis_opt = opts(Mode::Shortest);
+        vis_opt.filter = Filter::Visible;
+        let reordered = plan(&pack, &cfg_hide, &progress, &far_pose, vis_opt, Some(&restrict)).unwrap();
+        assert_eq!(reordered.ids, ["far", "next", "near"]);
     }
 }

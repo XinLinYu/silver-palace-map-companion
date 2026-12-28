@@ -233,20 +233,20 @@ pub fn relaunch_self_as_admin(resume_game: Option<&str>) -> Result<(), String> {
     }
 }
 
-pub fn is_window_foreground(game_hwnd: isize) -> bool {
-    if game_hwnd == 0 {
-        return false;
-    }
+pub fn foreground_hwnd() -> isize {
     #[cfg(windows)]
     unsafe {
         use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
-        GetForegroundWindow() as isize == game_hwnd
+        GetForegroundWindow() as isize
     }
     #[cfg(not(windows))]
     {
-        let _ = game_hwnd;
-        false
+        0
     }
+}
+
+pub fn is_window_foreground(game_hwnd: isize) -> bool {
+    game_hwnd != 0 && foreground_hwnd() == game_hwnd
 }
 
 pub fn focus_game_window(game_hwnd: isize) {
@@ -279,8 +279,10 @@ pub struct SafetyGuard {
     pub emergency_flag: Arc<AtomicBool>,
     pub game_hwnd: isize,
     pub enforce_foreground: bool,
+    pub enforce_mouse: bool,
     pub expected_cursor: Option<(i32, i32)>,
     pub mouse_abort_px: i32,
+    pub recenter_tol_px: i32,
     // The game can snap its cursor to the centre after Next. Accept only that one warp.
     recenter: Option<((i32, i32), Instant)>,
 }
@@ -297,17 +299,20 @@ impl SafetyGuard {
             emergency_flag,
             game_hwnd,
             enforce_foreground,
+            enforce_mouse: enforce_foreground,
             expected_cursor: None,
             mouse_abort_px: MANUAL_MOUSE_ABORT_PX,
+            recenter_tol_px: 6,
             recenter: None,
         }
     }
 
-    /// Scales manual mouse-takeover deadzone proportionally on high-DPI / 4K displays
-    /// (48px at 1080p up to 84px at 4K) so tiny finger tremor releasing `Alt+G` never false-aborts.
+    /// Scales manual mouse-takeover deadzone proportionally on high-DPI / 4K / 8K displays
+    /// (48px at 1080p up to 128px on 5K/8K) so tiny finger tremor releasing `Alt+G` never false-aborts.
     pub fn with_client_width(mut self, client_w: u32) -> Self {
-        let scaled = ((client_w as f32 * 0.022).round() as i32).clamp(MANUAL_MOUSE_ABORT_PX, 96);
+        let scaled = ((client_w as f32 * 0.022).round() as i32).clamp(MANUAL_MOUSE_ABORT_PX, 128);
         self.mouse_abort_px = scaled;
+        self.recenter_tol_px = ((client_w as f32 * 0.003).round() as i32).clamp(4, 12);
         self
     }
 
@@ -335,14 +340,17 @@ impl SafetyGuard {
             if fg_hwnd != Some(self.game_hwnd) {
                 return Err(StopReason::FocusLost);
             }
+        }
+        if self.enforce_mouse {
             let (cx, cy) = cursor_pos.ok_or(StopReason::ManualMouseTakeover)?;
             if let Some((ex, ey)) = self.expected_cursor {
                 let dx = (cx - ex) as i64;
                 let dy = (cy - ey) as i64;
                 let limit = self.mouse_abort_px.max(12) as i64;
                 if dx * dx + dy * dy > limit * limit {
+                    let tol = self.recenter_tol_px.max(4);
                     let at_center = self.recenter.take().is_some_and(|((x, y), until)| {
-                        Instant::now() <= until && (cx - x).abs() <= 4 && (cy - y).abs() <= 4
+                        Instant::now() <= until && (cx - x).abs() <= tol && (cy - y).abs() <= tol
                     });
                     if !at_center {
                         return Err(StopReason::ManualMouseTakeover);
@@ -360,7 +368,7 @@ impl SafetyGuard {
         self.check_stop_only()?;
         #[cfg(windows)]
         {
-            if self.enforce_foreground {
+            if self.enforce_foreground || self.enforce_mouse {
                 use windows_sys::Win32::Foundation::{HWND, POINT};
                 use windows_sys::Win32::UI::WindowsAndMessaging::{
                     GetCursorPos, GetForegroundWindow, IsIconic, IsWindow,
@@ -372,8 +380,12 @@ impl SafetyGuard {
                     }
                     let fg = GetForegroundWindow() as isize;
                     let mut pt = POINT { x: 0, y: 0 };
-                    let cur = if GetCursorPos(&mut pt) != 0 {
-                        Some((pt.x, pt.y))
+                    let cur = if self.enforce_mouse {
+                        if GetCursorPos(&mut pt) != 0 {
+                            Some((pt.x, pt.y))
+                        } else {
+                            None
+                        }
                     } else {
                         None
                     };
@@ -397,10 +409,41 @@ impl SafetyGuard {
     }
 }
 
+/// Resolves a user-configured Coffee action key name (`"Space"`, `"F"`, `"E"`, `"Enter"`,
+/// `"J"`, `"K"`, `"L"`, `"A"-"Z"`, `"0"-"9"`, `"F1"-"F12"`) into a Windows virtual-key code.
+pub fn parse_action_key_vk(name: &str) -> u16 {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("space") {
+        return 0x20; // VK_SPACE
+    }
+    if trimmed.eq_ignore_ascii_case("enter") || trimmed.eq_ignore_ascii_case("return") {
+        return 0x0D; // VK_RETURN
+    }
+    if trimmed.eq_ignore_ascii_case("tab") {
+        return 0x09; // VK_TAB
+    }
+    let upper = trimmed.to_ascii_uppercase();
+    if upper.len() == 1 {
+        let b = upper.as_bytes()[0];
+        if b.is_ascii_alphanumeric() {
+            return b as u16;
+        }
+    }
+    if let Some(rest) = upper.strip_prefix('F') {
+        if let Ok(num) = rest.parse::<u16>() {
+            if (1..=12).contains(&num) {
+                return 0x6F + num;
+            }
+        }
+    }
+    0x20
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Button {
     Left,
     Space,
+    Key(u16),
 }
 
 fn send_button(button: Button, down: bool) -> Result<(), StopReason> {
@@ -411,7 +454,11 @@ fn send_button(button: Button, down: bool) -> Result<(), StopReason> {
             KEYBDINPUT, KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
             MOUSEINPUT, VK_LBUTTON, VK_SPACE,
         };
-        let vk = if button == Button::Space { VK_SPACE } else { VK_LBUTTON };
+        let vk = match button {
+            Button::Left => VK_LBUTTON,
+            Button::Space => VK_SPACE,
+            Button::Key(k) => k,
+        };
         if down && (any_modifier_key_down() || GetAsyncKeyState(vk as i32) < 0) {
             return Err(StopReason::InputFailed);
         }
@@ -425,12 +472,12 @@ fn send_button(button: Button, down: bool) -> Result<(), StopReason> {
                     },
                 },
             },
-            Button::Space => INPUT {
+            Button::Space | Button::Key(_) => INPUT {
                 r#type: INPUT_KEYBOARD,
                 Anonymous: INPUT_0 {
                     ki: KEYBDINPUT {
-                        wVk: VK_SPACE,
-                        wScan: MapVirtualKeyW(VK_SPACE as u32, MAPVK_VK_TO_VSC) as u16,
+                        wVk: vk,
+                        wScan: MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) as u16,
                         dwFlags: if down { 0 } else { KEYEVENTF_KEYUP },
                         time: 0,
                         dwExtraInfo: 0,
@@ -450,6 +497,7 @@ fn send_button(button: Button, down: bool) -> Result<(), StopReason> {
 pub struct InputExecutor {
     jitter_seed: u64,
     held: Option<Button>,
+    action_vk: u16,
     send: fn(Button, bool) -> Result<(), StopReason>,
 }
 
@@ -473,7 +521,21 @@ impl InputExecutor {
         Self {
             jitter_seed: 0xC0FF_EE20_2612_2701,
             held: None,
+            action_vk: 0x20,
             send: send_button,
+        }
+    }
+
+    pub fn with_action_key(mut self, key_name: &str) -> Self {
+        self.action_vk = parse_action_key_vk(key_name);
+        self
+    }
+
+    fn action_button(&self) -> Button {
+        if self.action_vk == 0x20 {
+            Button::Space
+        } else {
+            Button::Key(self.action_vk)
         }
     }
 
@@ -575,14 +637,19 @@ impl InputExecutor {
                 return Err(StopReason::InputFailed);
             }
             guard.recenter = None;
-            guard.expected_cursor = Some((tx, ty));
-            // Let the posted cursor movement settle before measuring displacement,
-            // exiting early as soon as Windows reports the cursor at the target.
+            // Let the posted cursor movement settle before measuring displacement.
+            // On Windows mixed-DPI multi-monitor setups, the first absolute SendInput across
+            // monitors can be DPI-clamped short of the target; issue one corrective hop before
+            // applying the manual-takeover distance check.
             let settle_start = Instant::now();
             let mut pt = POINT { x: 0, y: 0 };
+            let mut retried_cross_dpi = false;
             loop {
                 std::thread::sleep(Duration::from_millis(2));
-                guard.check()?;
+                guard.check_stop_only()?;
+                if guard.enforce_foreground && !is_window_foreground(guard.game_hwnd) {
+                    return Err(StopReason::FocusLost);
+                }
                 if GetCursorPos(&mut pt) != 0
                     && (pt.x - tx).abs() <= 4
                     && (pt.y - ty).abs() <= 4
@@ -590,13 +657,18 @@ impl InputExecutor {
                 {
                     break;
                 }
-                if settle_start.elapsed() >= Duration::from_millis(18) {
+                if !retried_cross_dpi && settle_start.elapsed() >= Duration::from_millis(12) {
+                    retried_cross_dpi = true;
+                    let _ = SendInput(1, &move_in, std::mem::size_of::<INPUT>() as i32);
+                }
+                if settle_start.elapsed() >= Duration::from_millis(26) {
                     break;
                 }
             }
             if GetCursorPos(&mut pt) == 0 || (pt.x - tx).abs() > 16 || (pt.y - ty).abs() > 16 {
                 return Err(StopReason::ManualMouseTakeover);
             }
+            guard.expected_cursor = Some((pt.x, pt.y));
         }
         #[cfg(not(windows))]
         let _ = (tx, ty);
@@ -609,12 +681,14 @@ impl InputExecutor {
 
     pub fn hold_space(&mut self, guard: &mut SafetyGuard) -> Result<(), StopReason> {
         guard.check()?;
-        self.down(Button::Space)
+        let btn = self.action_button();
+        self.down(btn)
     }
 
     pub fn press_space(&mut self, guard: &mut SafetyGuard, hold_ms: u64) -> Result<(), StopReason> {
         guard.check()?;
-        self.tap(Button::Space, || guard.interruptible_sleep(Duration::from_millis(hold_ms)))
+        let btn = self.action_button();
+        self.tap(btn, || guard.interruptible_sleep(Duration::from_millis(hold_ms)))
     }
 
     /// Smooth vertical drag primitive (prepared for Phase 2 vertical Informant reordering).
@@ -832,5 +906,55 @@ mod tests {
             "UIPI probe must never use WM_NULL (0x0000); got 0x{:X}",
             id
         );
+    }
+
+    #[test]
+    fn parse_action_key_vk_maps_common_keys_and_falls_back_to_space() {
+        assert_eq!(parse_action_key_vk("Space"), 0x20);
+        assert_eq!(parse_action_key_vk("Enter"), 0x0D);
+        assert_eq!(parse_action_key_vk("f"), b'F' as u16);
+        assert_eq!(parse_action_key_vk("E"), b'E' as u16);
+        assert_eq!(parse_action_key_vk("F5"), 0x74);
+        assert_eq!(parse_action_key_vk("unknown_key"), 0x20);
+    }
+
+    #[test]
+    fn hybrid_stage_safety_guard_separates_foreground_and_mouse_and_custom_key_releases() {
+        // Manual select + auto QTE: enforce_foreground=true, enforce_mouse=false
+        let mut guard = SafetyGuard::new(Arc::default(), Arc::default(), 42, true).with_client_width(5120);
+        assert_eq!(guard.mouse_abort_px, 113);
+        guard.enforce_mouse = false;
+        guard.expected_cursor = Some((100, 100));
+        // Free mouse movement must NOT abort when enforce_mouse is false
+        assert_eq!(guard.check_with_cursor_and_focus(Some(42), Some((1800, 900))), Ok(()));
+        // Losing foreground MUST still abort immediately!
+        assert_eq!(
+            guard.check_with_cursor_and_focus(Some(99), Some((100, 100))),
+            Err(StopReason::FocusLost)
+        );
+        // 8K clamp caps deadzone at 128px
+        let guard8k = SafetyGuard::new(Arc::default(), Arc::default(), 42, true).with_client_width(7680);
+        assert_eq!(guard8k.mouse_abort_px, 128);
+        assert_eq!(guard8k.recenter_tol_px, 12);
+
+        // Custom action key "F" dispatches Button::Key(b'F') and always releases on Drop
+        thread_local! {
+            static CUSTOM_EDGES: std::cell::RefCell<Vec<(Button, bool)>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        let mut exec = InputExecutor::new().with_action_key("f");
+        exec.send = |button, down| {
+            CUSTOM_EDGES.with(|e| e.borrow_mut().push((button, down)));
+            Ok(())
+        };
+        let btn = exec.action_button();
+        assert_eq!(btn, Button::Key(b'F' as u16));
+        exec.down(btn).unwrap();
+        drop(exec);
+        CUSTOM_EDGES.with(|e| {
+            assert_eq!(
+                *e.borrow(),
+                [(Button::Key(b'F' as u16), true), (Button::Key(b'F' as u16), false)]
+            );
+        });
     }
 }

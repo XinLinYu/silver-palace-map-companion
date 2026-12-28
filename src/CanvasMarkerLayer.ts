@@ -77,6 +77,7 @@ export class CanvasMarkerLayer {
 
   private stacks: MarkerStack[] = [];
   private selectedId: string | null = null;
+  private selectedStackKey: string | null = null;
   private showElevationBadges = true;
   private hoveredKey: string | null = null;
   private hoverAnimStart = 0;
@@ -90,6 +91,7 @@ export class CanvasMarkerLayer {
 
   private grid = new Map<number, ScreenEntry[]>();
   private screenEntries: ScreenEntry[] = [];
+  private entryPool: ScreenEntry[] = [];
   private gridDirty = true;
   private rafId: number | null = null;
   private lastRenderMs = 0;
@@ -266,10 +268,27 @@ export class CanvasMarkerLayer {
     }
   }
 
+  private recomputeSelectedStackKey(): void {
+    const id = this.selectedId;
+    if (id === null) {
+      this.selectedStackKey = null;
+      return;
+    }
+    for (let i = 0; i < this.stacks.length; i++) {
+      const st = this.stacks[i];
+      if (st.rep.id === id || (st.items.length > 1 && st.items.some((x) => x.id === id))) {
+        this.selectedStackKey = st.key;
+        return;
+      }
+    }
+    this.selectedStackKey = null;
+  }
+
   /** O(1) selection highlight update without re-filtering or re-clustering 1,629 markers. */
   public setSelectedId(selectedId: string | null): void {
     if (this.selectedId === selectedId) return;
     this.selectedId = selectedId;
+    this.recomputeSelectedStackKey();
     if (!this.paused) {
       this.renderNow();
     }
@@ -291,7 +310,11 @@ export class CanvasMarkerLayer {
     // Sort once by z-priority so higher-priority items (safes/gold chests/selected) render on top
     this.stacks = stacks.sort((a, b) => a.priority - b.priority);
     this.selectedId = selectedId;
+    this.recomputeSelectedStackKey();
     this.showElevationBadges = showElevationBadges;
+    if (this.entryPool.length > this.stacks.length + 256) {
+      this.entryPool.length = this.stacks.length;
+    }
     this.renderNow();
   }
 
@@ -629,6 +652,11 @@ export class CanvasMarkerLayer {
     const minY = -margin;
     const maxY = size.y + margin;
 
+    let entryIdx = 0;
+    const pool = this.entryPool;
+    const selKey = this.selectedStackKey;
+    const hovKey = this.hoveredKey;
+
     for (let i = 0; i < this.stacks.length; i++) {
       const st = this.stacks[i];
       const px = ox + st.latLng.lng * sx;
@@ -638,17 +666,25 @@ export class CanvasMarkerLayer {
       }
 
       const baseSize = st.baseSize ?? getVisualSpec(st.rep.itemId).baseSize;
-      const isSelected =
-        this.selectedId !== null &&
-        (st.rep.id === this.selectedId ||
-          (st.items.length > 1 && st.items.some((x) => x.id === this.selectedId)));
-      const isHovered = this.hoveredKey !== null && st.key === this.hoveredKey;
+      const isSelected = selKey !== null && st.key === selKey;
+      const isHovered = hovKey !== null && st.key === hovKey;
       const hoverEase = isHovered
         ? easeOutBezier(Math.min(1, (t0 - this.hoverAnimStart) / 145))
         : 0;
       const drawSize =
         baseSize * zScale * (isSelected ? 1.15 : isHovered ? 1.0 + 0.12 * hoverEase : 1.0);
-      const entry: ScreenEntry = { stack: st, x: px, y: py, radius: Math.max(14, drawSize * 0.54) };
+      const radius = Math.max(14, drawSize * 0.54);
+      let entry = pool[entryIdx];
+      if (entry) {
+        entry.stack = st;
+        entry.x = px;
+        entry.y = py;
+        entry.radius = radius;
+      } else {
+        entry = { stack: st, x: px, y: py, radius };
+        pool[entryIdx] = entry;
+      }
+      entryIdx++;
       this.screenEntries.push(entry);
 
       if (isSelected) {

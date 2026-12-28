@@ -100,6 +100,7 @@ export class MapCanvas {
   private routeStopBuf: number[] = [];
   private routeArrowBuf: number[] = [];
   private routeOccupiedSet = new Set<number>();
+  private routePillCache = new Map<string, { canvas: HTMLCanvasElement; w: number; h: number }>();
   private paused = false;
 
   private activeImgW = 6144;
@@ -226,6 +227,7 @@ export class MapCanvas {
       this.trackCanvas.width = 0;
       this.trackCanvas.height = 0;
       this.trackCanvasDirty = false;
+      this.routePillCache.clear();
     });
     this.trackCanvas.addEventListener('contextrestored', () => {
       this.scheduleTrackRedraw();
@@ -1643,6 +1645,41 @@ export class MapCanvas {
     this.markerCanvas.setData(stacks, this.selectedId, this.showElevationBadges);
   }
 
+  private getOrBakeRoutePill(
+    num: number,
+    bgColor: string,
+    dpr: number,
+  ): { canvas: HTMLCanvasElement; w: number; h: number } {
+    const scaleKey = dpr >= 1.5 ? 2 : 1;
+    const key = `${num}:${bgColor}:${scaleKey}`;
+    const cached = this.routePillCache.get(key);
+    if (cached) return cached;
+    if (this.routePillCache.size >= 256) {
+      const oldest = this.routePillCache.keys().next().value;
+      if (oldest !== undefined) this.routePillCache.delete(oldest);
+    }
+    const label = String(num);
+    const w = Math.max(21, label.length * 7 + 10);
+    const h = 17;
+    const off = document.createElement('canvas');
+    off.width = Math.ceil(w * scaleKey);
+    off.height = Math.ceil(h * scaleKey);
+    const c = off.getContext('2d')!;
+    c.scale(scaleKey, scaleKey);
+    c.fillStyle = bgColor;
+    c.beginPath();
+    c.roundRect(0, 0, w, h, 6);
+    c.fill();
+    c.font = 'bold 11px "Segoe UI Variable", "Segoe UI", system-ui, sans-serif';
+    c.textAlign = 'center';
+    c.textBaseline = 'middle';
+    c.fillStyle = '#101921';
+    c.fillText(label, w * 0.5, 9);
+    const entry = { canvas: off, w, h };
+    this.routePillCache.set(key, entry);
+    return entry;
+  }
+
   private scheduleTrackRedraw = (): void => {
     if (this.paused || this.trackRafId !== null) return;
     this.trackRafId = requestAnimationFrame(() => {
@@ -1748,36 +1785,56 @@ export class MapCanvas {
         this.cachedRouteViewKey = viewKey;
         const staticStops: Array<{ lat: number; lng: number; num: number; entry?: boolean }> = [];
         let hasPoseDependentFirst = false;
+        let lastSurfacePos: [number, number] | null = null;
         for (const [id, num] of this.routeNumbers) {
           const marker = this.routeById.get(id);
           if (!marker) continue;
           const indoor = marker.indoor;
           if (indoor && isSurfaceView) {
             const previous = num >= 2 ? this.routeById.get(this.routeIds[num - 2]) : undefined;
-            const from = previous?.indoor ? null : previous?.pos ?? null;
+            if (previous?.indoor && previous.indoor.s === indoor.s) {
+              continue;
+            }
+            const from =
+              lastSurfacePos ??
+              (previous
+                ? previous.indoor
+                  ? (this.indoorEntriesByScene.get(previous.indoor.s)?.[0]?.pos ?? null)
+                  : previous.pos
+                : null);
             if (!from && num === 1) {
               hasPoseDependentFirst = true;
+              const firstEntries = this.indoorEntriesByScene.get(indoor.s);
+              if (firstEntries && firstEntries.length > 0) {
+                lastSurfacePos = firstEntries[0].pos;
+              }
               continue;
             }
             const entries = this.indoorEntriesByScene.get(indoor.s);
-            if (from && entries && entries.length > 0) {
+            if (entries && entries.length > 0) {
               let bestPos = entries[0].pos;
-              let bestDistSq =
-                (from[0] - bestPos[0]) * (from[0] - bestPos[0]) +
-                (from[1] - bestPos[1]) * (from[1] - bestPos[1]);
-              for (let ei = 1; ei < entries.length; ei++) {
-                const ep = entries[ei].pos;
-                const dLat = from[0] - ep[0];
-                const dLng = from[1] - ep[1];
-                const dSq = dLat * dLat + dLng * dLng;
-                if (dSq < bestDistSq) {
-                  bestDistSq = dSq;
-                  bestPos = ep;
+              if (from) {
+                let bestDistSq =
+                  (from[0] - bestPos[0]) * (from[0] - bestPos[0]) +
+                  (from[1] - bestPos[1]) * (from[1] - bestPos[1]);
+                for (let ei = 1; ei < entries.length; ei++) {
+                  const ep = entries[ei].pos;
+                  const dLat = from[0] - ep[0];
+                  const dLng = from[1] - ep[1];
+                  const dSq = dLat * dLat + dLng * dLng;
+                  if (dSq < bestDistSq) {
+                    bestDistSq = dSq;
+                    bestPos = ep;
+                  }
                 }
               }
               staticStops.push({ lat: bestPos[0], lng: bestPos[1], num, entry: true });
+              lastSurfacePos = bestPos;
             }
             continue;
+          }
+          if (!indoor && isSurfaceView) {
+            lastSurfacePos = marker.pos;
           }
           if (!this.segmentMatchesActiveView(indoor ? 'indoor' : 'surface', indoor?.s ?? null, indoor?.f ?? null)) continue;
           const ll = this.markerLatLngById.get(id);
@@ -1791,14 +1848,16 @@ export class MapCanvas {
       buf.length = 0;
       if (poseOnActiveView && pose?.latLng) {
         buf.push(ox + pose.latLng[1] * sx, oy + pose.latLng[0] * sy, 0, 0);
-        if (this.cachedRouteHasPoseDependentFirst) {
-          const firstMarker = this.routeById.get(this.routeIds[0]);
-          const entries = firstMarker?.indoor
-            ? this.indoorEntriesByScene.get(firstMarker.indoor.s)
-            : undefined;
-          if (entries && entries.length > 0) {
-            const from = pose.latLng;
-            let bestPos = entries[0].pos;
+      }
+      if (this.cachedRouteHasPoseDependentFirst) {
+        const firstMarker = this.routeById.get(this.routeIds[0]);
+        const entries = firstMarker?.indoor
+          ? this.indoorEntriesByScene.get(firstMarker.indoor.s)
+          : undefined;
+        if (entries && entries.length > 0) {
+          const from = poseOnActiveView && pose?.latLng ? pose.latLng : null;
+          let bestPos = entries[0].pos;
+          if (from) {
             let bestDistSq =
               (from[0] - bestPos[0]) * (from[0] - bestPos[0]) +
               (from[1] - bestPos[1]) * (from[1] - bestPos[1]);
@@ -1812,8 +1871,8 @@ export class MapCanvas {
                 bestPos = ep;
               }
             }
-            buf.push(ox + bestPos[1] * sx, oy + bestPos[0] * sy, 1, 1);
           }
+          buf.push(ox + bestPos[1] * sx, oy + bestPos[0] * sy, 1, 1);
         }
       }
       for (let i = 0; i < this.cachedRouteStaticStops.length; i++) {
@@ -1883,9 +1942,6 @@ export class MapCanvas {
         ctx.fill();
       }
 
-      ctx.font = 'bold 11px "Segoe UI Variable", "Segoe UI", system-ui, sans-serif';
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'middle';
       const occupied = this.routeOccupiedSet;
       occupied.clear();
       for (let i = 0; i < buf.length; i += 4) {
@@ -1898,14 +1954,9 @@ export class MapCanvas {
         const key = (gx << 14) | (gy & 0x3fff);
         if (occupied.has(key) || (num > 5 && sx < 0.65 && num % 10 !== 0)) continue;
         occupied.add(key);
-        const label = String(num);
-        const w = Math.max(21, label.length * 7 + 10);
-        ctx.fillStyle = num === 1 ? '#fff' : color;
-        ctx.beginPath();
-        ctx.roundRect(x - w / 2, y - 42, w, 17, 6);
-        ctx.fill();
-        ctx.fillStyle = '#101921';
-        ctx.fillText(label, x, y - 33);
+        const pillColor = num === 1 ? '#fff' : color;
+        const pill = this.getOrBakeRoutePill(num, pillColor, dpr);
+        ctx.drawImage(pill.canvas, x - pill.w / 2, y - 42, pill.w, pill.h);
       }
       ctx.restore();
     }

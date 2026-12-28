@@ -18,6 +18,10 @@ pub struct Advice {
     pub cards: String,
     pub alternative: String,
     pub order: Vec<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub card_order: Vec<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub card_order_points: Option<u64>,
     pub reason: &'static str,
     pub learned: usize,
     pub shop: bool,
@@ -41,12 +45,13 @@ fn describe(cards: &[Card], mask: u32) -> String {
         .join(" ")
 }
 
-fn best_play(g: &Game) -> (u32, Score) {
-    let mut best = (0u32, Score::default());
+fn best_play_with_ctx(g: &Game, ctx: &ScoreContext) -> (u32, FastScore) {
+    let mut best_mask = 0u32;
+    let mut best_fast = FastScore::default();
     let goal = g.gap();
     let mut value = (false, 0, 0, 0u64, 0i32, 0i32);
     for m in subsets(g.cards.len(), 5) {
-        let s = score(g, m, true);
+        let s = score_fast(g, ctx, m, true);
         let win = s.points >= goal;
         let risk = if win {
             indices(m).filter(|&i| g.cards[i].mark == 4).count() as i32
@@ -58,15 +63,27 @@ fn best_play(g: &Game) -> (u32, Score) {
             -risk,
             if win { s.coins as i32 } else { 0 },
             s.points,
-            -(s.order.len() as i32),
+            -(s.order_len as i32),
             -(m.count_ones() as i32),
         );
         if v > value {
             value = v;
-            best = (m, s)
+            best_mask = m;
+            best_fast = s;
         }
     }
-    best
+    (best_mask, best_fast)
+}
+
+fn best_play(g: &Game) -> (u32, Score) {
+    let ctx = ScoreContext::new(g, true);
+    let (m, _) = best_play_with_ctx(g, &ctx);
+    let full = if m == 0 {
+        Score::default()
+    } else {
+        score_with_ctx(g, &ctx, m, true)
+    };
+    (m, full)
 }
 
 pub fn seal_targets(name: &str, n: usize) -> Vec<u32> {
@@ -80,7 +97,7 @@ pub fn seal_targets(name: &str, n: usize) -> Vec<u32> {
     if max == 0 {
         return vec![0];
     }
-    subsets(n, max).filter(|m| m.count_ones() >= min).collect()
+    subsets_range(n, min, max).collect()
 }
 
 pub fn change(g: &mut Game, seal: &str, mask: u32) {
@@ -147,19 +164,26 @@ pub fn change(g: &mut Game, seal: &str, mask: u32) {
     }
 }
 
-fn draw(deck: &[Card], count: usize, mut seed: u64) -> Vec<Card> {
-    let mut deck = deck.to_vec();
-    for i in 0..count.min(deck.len()) {
+fn draw_into(deck: &[Card], count: usize, mut seed: u64, out: &mut Vec<Card>) {
+    out.clear();
+    out.extend_from_slice(deck);
+    let take = count.min(out.len());
+    for i in 0..take {
         seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
-        let j = i + (seed >> 32) as usize % (deck.len() - i);
-        deck.swap(i, j);
+        let j = i + (seed >> 32) as usize % (out.len() - i);
+        out.swap(i, j);
     }
-    deck.truncate(count);
-    deck
+    out.truncate(take);
 }
 
 pub fn play(g: &Game, selected: u32, using: Option<usize>) -> Advice {
     let started = Instant::now();
+    let hand_mask = if g.cards.is_empty() {
+        0
+    } else {
+        (1u32 << g.cards.len().min(16)) - 1
+    };
+    let selected = selected & hand_mask;
     let mut a = Advice {
         action: "play",
         target: g.gap(),
@@ -188,13 +212,69 @@ pub fn play(g: &Game, selected: u32, using: Option<usize>) -> Advice {
             base = current;
         }
     }
+    // When this play cannot clear the round yet and no discards remain, pad harmless
+    // non-scoring junk cards into the play (up to 5 cards) to cycle the deck faster,
+    // without breaking kept pairs or 3+ flush draws for the next hand.
+    if using.is_none()
+        && selected == 0
+        && base.points < g.gap()
+        && g.hands > 1
+        && g.discards == 0
+        && g.left.len() >= 2
+        && m.count_ones() < 5
+        && !g.has("二进之冠")
+        && !g.has("稳定结构")
+    {
+        let mut unplayed_ranks = [0u8; 15];
+        let mut unplayed_suits = [0u8; 4];
+        for i in 0..g.cards.len().min(16) {
+            if m & (1 << i) == 0 && g.cards[i].mark != 8 {
+                let c = g.cards[i];
+                if (c.rank as usize) < unplayed_ranks.len() {
+                    unplayed_ranks[c.rank as usize] += 1;
+                }
+                if c.mark != 3 && (c.suit as usize) < unplayed_suits.len() {
+                    unplayed_suits[c.suit as usize] += 1;
+                }
+            }
+        }
+        let mut padded = m;
+        let mut junk: Vec<usize> = (0..g.cards.len().min(16))
+            .filter(|&i| {
+                let c = g.cards[i];
+                padded & (1 << i) == 0
+                    && c.mark == 0
+                    && c.extra == 0
+                    && c.rank <= 9
+                    && unplayed_ranks.get(c.rank as usize).copied().unwrap_or(0) < 2
+                    && unplayed_suits.get(c.suit as usize).copied().unwrap_or(0) < 3
+            })
+            .collect();
+        junk.sort_by_key(|&i| g.cards[i].rank);
+        for idx in junk {
+            if padded.count_ones() >= 5 {
+                break;
+            }
+            let cand = padded | (1 << idx);
+            let sc = score(g, cand, true);
+            if sc.scoring == base.scoring && sc.points >= base.points && sc.coins >= base.coins {
+                padded = cand;
+                base = sc;
+            }
+        }
+        m = padded;
+    }
     a.mask = m;
     a.cards = describe(&g.cards, m);
     a.order = base.order.clone();
+    a.card_order = base.card_order.clone();
+    a.card_order_points = base.card_order_points;
     a.score = Some(base.clone());
     if using.is_none() && g.pending_levels[base.kind] {
         a.action = "checkLevel";
         a.order.clear();
+        a.card_order.clear();
+        a.card_order_points = None;
         return a;
     }
     if selected != 0 && selected != m && using.is_none() {
@@ -206,15 +286,33 @@ pub fn play(g: &Game, selected: u32, using: Option<usize>) -> Advice {
             s.points
         );
     }
-    if let Some(slot) = g.seals.iter().position(|&s| s == "溢流" && g.money >= 20) {
-        if using.is_none() {
-            a.action = "seal";
+    let overflow_worth = g.money >= 20
+        || (g.money >= 10
+            && ((g.rounds > 0 && g.round >= g.rounds.saturating_sub(1))
+                || g.has("火漆收藏家")
+                || g.seals.len() >= g.seal_capacity));
+    if overflow_worth {
+        let chosen_slot = using
+            .filter(|&s| g.seals.get(s) == Some(&"溢流"))
+            .or_else(|| {
+                using
+                    .is_none()
+                    .then(|| g.seals.iter().position(|&s| s == "溢流"))
+                    .flatten()
+            });
+        if let Some(slot) = chosen_slot {
+            a.action = if using.is_some() { "target" } else { "seal" };
             a.item = g.seals[slot].into();
             a.mask = 0;
             a.slot = slot;
             a.cards.clear();
             a.score = None;
             a.order.clear();
+            a.card_order.clear();
+            a.card_order_points = None;
+            if using.is_some() {
+                a.reason = "boost";
+            }
             return a;
         }
     }
@@ -228,6 +326,8 @@ pub fn play(g: &Game, selected: u32, using: Option<usize>) -> Advice {
             a.action = "cancel";
             a.mask = 0;
             a.order.clear();
+            a.card_order.clear();
+            a.card_order_points = None;
             return a;
         }
     } else {
@@ -251,7 +351,7 @@ pub fn play(g: &Game, selected: u32, using: Option<usize>) -> Advice {
                 {
                     best_seal = Some((slot, targets, s));
                 }
-                if g.seals.len() == 2 {
+                if g.seals.len() >= 2 {
                     candidates.push((value, slot, targets, next));
                 }
                 if started.elapsed() > Duration::from_millis(290) {
@@ -259,25 +359,30 @@ pub fn play(g: &Game, selected: u32, using: Option<usize>) -> Advice {
                 }
             }
         }
-        if g.seals.len() == 2
+        if g.seals.len() >= 2
             && best_seal
                 .as_ref()
                 .is_some_and(|(_, _, s)| s.points < g.gap())
         {
             candidates.sort_by_key(|x| std::cmp::Reverse(x.0));
             'chain: for (_, slot, first, next) in candidates.into_iter().take(6) {
-                let seal = g.seals[1 - slot];
-                for targets in seal_targets(seal, next.cards.len()) {
-                    let mut after = next.clone();
-                    change(&mut after, seal, targets);
-                    let (_, s) = best_play(&after);
-                    if s.points >= g.gap() {
-                        best_seal = Some((slot, first, s));
-                        a.reason = "chain";
-                        break 'chain;
+                for second_slot in 0..g.seals.len() {
+                    if second_slot == slot {
+                        continue;
                     }
-                    if started.elapsed() > Duration::from_millis(390) {
-                        break 'chain;
+                    let seal = g.seals[second_slot];
+                    for targets in seal_targets(seal, next.cards.len()) {
+                        let mut after = next.clone();
+                        change(&mut after, seal, targets);
+                        let (_, s) = best_play(&after);
+                        if s.points >= g.gap() {
+                            best_seal = Some((slot, first, s));
+                            a.reason = "chain";
+                            break 'chain;
+                        }
+                        if started.elapsed() > Duration::from_millis(390) {
+                            break 'chain;
+                        }
                     }
                 }
             }
@@ -290,6 +395,8 @@ pub fn play(g: &Game, selected: u32, using: Option<usize>) -> Advice {
                 a.mask = targets;
                 a.cards = describe(&g.cards, targets);
                 a.order.clear();
+                a.card_order.clear();
+                a.card_order_points = None;
                 if a.reason.is_empty() {
                     a.reason = "boost"
                 }
@@ -301,21 +408,30 @@ pub fn play(g: &Game, selected: u32, using: Option<usize>) -> Advice {
             a.action = "cancel";
             a.mask = 0;
             a.order.clear();
+            a.card_order.clear();
+            a.card_order_points = None;
             return a;
         }
         if g.discards > 0 && !g.left.is_empty() {
             // Preserve useful partial hands, then compare draws from the same shuffled decks.
             let mut choices = Vec::new();
-            for mask in
-                subsets(g.cards.len(), 5).filter(|m| m.count_ones() as usize <= g.left.len())
-            {
-                let kept = ((1 << g.cards.len()) - 1) ^ mask;
+            let max_discard = 5u32.min(g.left.len() as u32);
+            for mask in subsets_range(g.cards.len(), 1, max_discard) {
+                let kept = hand_mask ^ mask;
                 let mut ranks = [0u8; 15];
                 let mut suits = [0u8; 4];
+                let mut wild = 0u32;
                 for i in indices(kept) {
                     let c = g.cards[i];
+                    if c.mark == 8 {
+                        continue;
+                    }
                     ranks[c.rank as usize] += 1;
-                    suits[c.suit as usize] += 1;
+                    if c.mark == 3 {
+                        wild += 1;
+                    } else if (c.suit as usize) < suits.len() {
+                        suits[c.suit as usize] += 1;
+                    }
                 }
                 ranks[1] = ranks[14];
                 let pairs = ranks[2..]
@@ -327,7 +443,7 @@ pub fn play(g: &Game, selected: u32, using: Option<usize>) -> Advice {
                     .map(|w| w.iter().filter(|&&c| c > 0).count() as u32)
                     .max()
                     .unwrap();
-                let same = *suits.iter().max().unwrap() as u32;
+                let same = *suits.iter().max().unwrap() as u32 + wild;
                 let priority = (5 * pairs).max(same * same).max(run * run)
                     + mask.count_ones()
                     + 3 * (kept & base.scoring).count_ones();
@@ -345,6 +461,7 @@ pub fn play(g: &Game, selected: u32, using: Option<usize>) -> Advice {
                 );
             }
             let mut top = (0f64, 0u32, 0u32);
+            let mut draw_buf = Vec::with_capacity(g.left.len());
             for discard in shortlist {
                 let mut next = g.clone();
                 next.discards -= 1;
@@ -355,15 +472,16 @@ pub fn play(g: &Game, selected: u32, using: Option<usize>) -> Advice {
                         j.growth += faces
                     }
                 }
+                let next_ctx = ScoreContext::new(&next, true);
                 let mut value = 0.;
                 let mut wins = 0;
                 for sample in 1..=24 {
-                    let drawn = draw(&g.left, discard.count_ones() as usize, sample * 721);
-                    for (i, c) in indices(discard).zip(drawn) {
+                    draw_into(&g.left, discard.count_ones() as usize, sample * 721, &mut draw_buf);
+                    for (i, &c) in indices(discard).zip(draw_buf.iter()) {
                         next.cards[i] = c
                     }
                     next.cards.sort_by_key(|c| std::cmp::Reverse(c.rank));
-                    let s = best_play(&next).1;
+                    let s = best_play_with_ctx(&next, &next_ctx).1;
                     next.cards.clone_from(&g.cards);
                     wins += u32::from(s.points >= g.gap());
                     value += s.points.min(g.gap()) as f64 / g.gap().max(1) as f64;
@@ -406,26 +524,34 @@ pub fn play(g: &Game, selected: u32, using: Option<usize>) -> Advice {
     }
     if !a.order.is_empty() {
         a.action = "sort";
-        a.reason = "order"
+        a.reason = "order";
+    }
+    if a.action != "play" {
+        a.card_order.clear();
+        a.card_order_points = None;
     }
     a
 }
 
-fn forecast(g: &Game, samples: u64) -> (f64, Vec<usize>) {
+fn forecast(g: &Game, samples: u64, need_order: bool) -> (f64, Vec<usize>) {
     let mut next = g.clone();
+    let ctx = ScoreContext::new(&next, true);
     let mut total = 0.;
     let mut best_order = vec![];
     let mut gain = 0.;
     let hands = g.hand_size().min(12);
+    let mut pool = Vec::with_capacity(g.pack.len());
+    let mut replace = Vec::with_capacity(hands);
     for sample in 1..=samples {
         let attempts = g.discards.min(3);
-        let mut pool = draw(&g.pack, hands + 5 * attempts as usize, sample * 811);
-        let draws = pool.split_off(hands.min(pool.len()));
-        next.cards = pool;
+        draw_into(&g.pack, hands + 5 * attempts as usize, sample * 811, &mut pool);
+        let split_at = hands.min(pool.len());
+        next.cards.clear();
+        next.cards.extend_from_slice(&pool[..split_at]);
+        let draws = &pool[split_at..];
         next.discards = g.discards;
         next.cards.sort_by_key(|c| std::cmp::Reverse(c.rank));
-        let (mask, mut s) = best_play(&next);
-        let mut original = score(&next, mask, false).points;
+        let (mut final_mask, mut s) = best_play_with_ctx(&next, &ctx);
         // Compare a reachable redraw with the dealt hand. The same draws are used for each offer.
         let mut groups = [0; 4];
         let mut ranks = [0; 15];
@@ -455,7 +581,7 @@ fn forecast(g: &Game, samples: u64) -> (f64, Vec<usize>) {
             };
             let mut cursor = 0;
             for _ in 0..attempts {
-                let mut replace = Vec::new();
+                replace.clear();
                 for (i, c) in next.cards.iter().enumerate() {
                     if !wanted(c) {
                         replace.push(i)
@@ -483,9 +609,9 @@ fn forecast(g: &Game, samples: u64) -> (f64, Vec<usize>) {
                     }
                 }
                 if target.count_ones() == 5 {
-                    let candidate = score(&next, target, true);
+                    let candidate = score_fast(&next, &ctx, target, true);
                     if candidate.points > s.points {
-                        original = score(&next, target, false).points;
+                        final_mask = target;
                         s = candidate;
                     }
                     break;
@@ -494,11 +620,12 @@ fn forecast(g: &Game, samples: u64) -> (f64, Vec<usize>) {
         }
         let value = (s.points as f64 + 1.).ln();
         total += value;
-        if !s.order.is_empty() {
+        if need_order && s.order_len > 0 {
+            let original = score_fast(&next, &ctx, final_mask, false).points;
             let delta = value - (original as f64 + 1.).ln();
             if delta > gain {
                 gain = delta;
-                best_order = s.order
+                best_order = score_with_ctx(&next, &ctx, final_mask, true).order;
             }
         }
     }
@@ -508,6 +635,8 @@ fn forecast(g: &Game, samples: u64) -> (f64, Vec<usize>) {
     } else {
         1.
     };
+    let marked_ratio =
+        g.pack.iter().filter(|c| c.mark != 0).count() as f64 / g.pack.len().max(1) as f64;
     let growth =
         g.contacts
             .iter()
@@ -515,8 +644,10 @@ fn forecast(g: &Game, samples: u64) -> (f64, Vec<usize>) {
                 "苦修" | "两面派" | "节律之冠" | "双射之冠" | "博爱" | "火漆收藏家"
                 | "幸运之冠" | "吞噬之冠" | "好事之徒" | "孤行之冠" | "偏爱之冠" | "独角之冠"
                 | "混沌召唤" | "饱和集" | "笼络" => 0.15,
-                "挑剔" | "交易" | "衔尾之冠" => 0.09,
-                "守财奴" => -0.12,
+                "挑剔" | "交易" => 0.11,
+                "衔尾之冠" => 0.10,
+                "平民史观" => 0.06 + 0.25 * marked_ratio,
+                "守财奴" => -0.10,
                 _ => 0.,
             })
             .sum::<f64>();
@@ -551,6 +682,60 @@ fn forecast(g: &Game, samples: u64) -> (f64, Vec<usize>) {
     )
 }
 
+fn evaluate_seal_value(g: &Game, name: &str) -> f64 {
+    if name == "溢流" {
+        return g.money.min(20) as f64 * 0.04;
+    }
+    let mut bonus = 0.0;
+    let mut state = g.clone();
+    let mut changed = g.clone();
+    let base_ctx = ScoreContext::new(&state, true);
+    let mut draw_buf = Vec::with_capacity(state.pack.len());
+    let hand_sz = state.hand_size();
+    let seal_changes_ctx = matches!(name, "裂变" | "衰变")
+        || g.contacts.iter().any(|j| {
+            matches!(
+                j.name,
+                "混沌之冠" | "蛰伏者" | "全成就者" | "火漆收藏家" | "博爱" | "强盗" | "奸细"
+            )
+        });
+    for sample in 1..=3 {
+        draw_into(&g.pack, hand_sz, sample * 811, &mut draw_buf);
+        state.cards.clear();
+        state.cards.extend_from_slice(&draw_buf);
+        let (m, s) = best_play_with_ctx(&state, &base_ctx);
+        let mut best_use = 0.;
+        let targets = seal_targets(name, state.cards.len());
+        for target in targets
+            .into_iter()
+            .filter(|&t| {
+                t & m != 0
+                    || matches!(
+                        name,
+                        "枷锁" | "熄迹" | "衰变" | "结晶" | "趋光" | "振翅" | "生息"
+                    )
+            })
+            .take(12)
+        {
+            changed.clone_from(&state);
+            change(&mut changed, name, target);
+            let candidate = if seal_changes_ctx {
+                let c_ctx = ScoreContext::new(&changed, true);
+                best_play_with_ctx(&changed, &c_ctx).1
+            } else {
+                best_play_with_ctx(&changed, &base_ctx).1
+            };
+            let gain = ((candidate.points + 1) as f64 / (s.points + 1) as f64).ln()
+                + candidate.coins * 0.03;
+            if gain > best_use {
+                best_use = gain
+            }
+        }
+        bonus += best_use / 6.;
+    }
+    bonus
+}
+
 pub fn shop(g: &Game, offers: &[Offer], refresh: u32) -> Advice {
     let mut a = Advice {
         shop: true,
@@ -562,8 +747,16 @@ pub fn shop(g: &Game, offers: &[Offer], refresh: u32) -> Advice {
         ..Default::default()
     };
     let samples = if g.hand_size() > 9 { 12 } else { 32 };
-    let (baseline, order) = forecast(g, samples);
+    let (baseline, order) = forecast(g, samples, true);
     let mut best = 0.055;
+    let held_seal_values: Vec<f64> = if g.seals.len() >= g.seal_capacity && !g.seals.is_empty() {
+        g.seals
+            .iter()
+            .map(|&s| if s.is_empty() { f64::MAX } else { evaluate_seal_value(g, s) })
+            .collect()
+    } else {
+        Vec::new()
+    };
     for (index, o) in offers.iter().enumerate() {
         if offers[..index]
             .iter()
@@ -577,6 +770,7 @@ pub fn shop(g: &Game, offers: &[Offer], refresh: u32) -> Advice {
         for i in 0..choices {
             let mut next = g.clone();
             let mut sell = None;
+            let mut sell_seal = None;
             if full {
                 if g.contacts[i].extra == 5 || g.contacts[i].sell == 0 {
                     continue;
@@ -615,65 +809,58 @@ pub fn shop(g: &Game, offers: &[Offer], refresh: u32) -> Advice {
                 next.levels[k] += 1;
                 next.sodas += 1;
             } else if SEALS.contains(&o.name) && g.seals.len() < g.seal_capacity {
-                if o.name == "溢流" {
-                    bonus = next.money.min(20) as f64 * 0.04
-                } else {
-                    for sample in 1..=3 {
-                        let mut state = next.clone();
-                        state.cards = draw(&state.pack, state.hand_size(), sample * 811);
-                        let (m, s) = best_play(&state);
-                        let mut best_use = 0.;
-                        let targets = seal_targets(o.name, state.cards.len());
-                        for target in targets
-                            .into_iter()
-                            .filter(|&t| {
-                                t & m != 0
-                                    || matches!(
-                                        o.name,
-                                        "枷锁"
-                                            | "熄迹"
-                                            | "衰变"
-                                            | "结晶"
-                                            | "趋光"
-                                            | "振翅"
-                                            | "生息"
-                                    )
-                            })
-                            .take(12)
-                        {
-                            let mut changed = state.clone();
-                            change(&mut changed, o.name, target);
-                            let candidate = best_play(&changed).1;
-                            let gain = ((candidate.points + 1) as f64 / (s.points + 1) as f64).ln()
-                                + candidate.coins * 0.03;
-                            if gain > best_use {
-                                best_use = gain
-                            }
-                        }
-                        bonus += best_use / 6.;
+                bonus = evaluate_seal_value(&next, o.name);
+            } else if SEALS.contains(&o.name)
+                && g.seals.len() >= g.seal_capacity
+                && !held_seal_values.is_empty()
+                && !g.seals.contains(&o.name)
+            {
+                if let Some((weak_idx, &weak_val)) = held_seal_values
+                    .iter()
+                    .enumerate()
+                    .min_by(|a, b| a.1.total_cmp(b.1))
+                {
+                    let cand_val = evaluate_seal_value(&next, o.name);
+                    if cand_val > weak_val + 0.14 {
+                        bonus = cand_val - weak_val;
+                        sell_seal = Some(weak_idx);
+                    } else {
+                        continue;
                     }
+                } else {
+                    continue;
                 }
             } else {
                 continue;
             }
-            let gain = forecast(&next, samples).0 - baseline + bonus - o.price as f64 * 0.013;
+            let gain = forecast(&next, samples, false).0 - baseline + bonus - o.price as f64 * 0.013;
             if gain > best {
                 best = gain;
-                a.action = if sell.is_some() { "sell" } else { "buy" };
+                a.action = if sell.is_some() {
+                    "sell"
+                } else if sell_seal.is_some() {
+                    "sellSeal"
+                } else {
+                    "buy"
+                };
                 a.item = o.name.into();
-                a.slot = sell.unwrap_or(o.slot);
+                a.slot = sell.or(sell_seal).unwrap_or(o.slot);
                 a.cost = Some(o.price);
                 a.balance = Some(next.money);
-                a.reason = if sell.is_some() {
+                a.reason = if sell.is_some() || sell_seal.is_some() {
                     "replace"
                 } else if o.name == "亲与爱" {
                     "flush"
                 } else {
                     "build"
                 };
-                a.alternative = sell
-                    .map(|k| g.contacts[k].name.to_owned())
-                    .unwrap_or_default();
+                a.alternative = if let Some(k) = sell {
+                    g.contacts[k].name.to_owned()
+                } else if let Some(k) = sell_seal {
+                    g.seals[k].to_owned()
+                } else {
+                    String::new()
+                };
             }
         }
     }
@@ -683,8 +870,19 @@ pub fn shop(g: &Game, offers: &[Offer], refresh: u32) -> Advice {
             a.order = order;
             a.reason = "order"
         } else if refresh > 0
-            && g.money >= refresh + if g.deck == 3 { 8 } else { 25 }
-            && g.contacts.len() < g.capacity
+            && (g.rounds == 0 || g.round < g.rounds)
+            && ((g.contacts.len() < g.capacity
+                && g.money >= refresh + if g.deck == 3 { 8 } else { 25 })
+                || (g.contacts.len() >= g.capacity
+                    && g.money
+                        >= refresh
+                            + if g.deck == 3 {
+                                18
+                            } else if g.has("好事之徒") {
+                                25
+                            } else {
+                                35
+                            }))
         {
             a.action = "refresh";
             a.cost = Some(refresh);

@@ -90,10 +90,15 @@ impl MediaCache {
         }
     }
 
-    fn get(&self, gen: u64, name: &str) -> Option<(Bytes, &'static str)> {
-        self.entries
-            .get(&(gen, name.to_owned()))
-            .map(|(b, m)| (b.clone(), *m))
+    fn get(&mut self, gen: u64, name: &str) -> Option<(Bytes, &'static str)> {
+        let key = (gen, name.to_owned());
+        let val = self.entries.get(&key).map(|(b, m)| (b.clone(), *m))?;
+        // Promote accessed entry to MRU so assets/map.webp stays hot even after viewing many screenshots
+        if self.order.back() != Some(&key) {
+            self.order.retain(|k| k != &key);
+            self.order.push_back(key);
+        }
+        Some(val)
     }
 
     fn insert(&mut self, gen: u64, name: String, bytes: Bytes, mime: &'static str) {
@@ -125,7 +130,7 @@ struct PhoneCaches {
     snapshot: Mutex<Option<SnapshotCache>>,
     asset_gzip: Mutex<HashMap<String, Bytes>>,
     media: Mutex<MediaCache>,
-    canonical_roots: Mutex<Option<((PathBuf, PathBuf), (PathBuf, PathBuf))>>,
+    canonical_roots: Mutex<Option<((PathBuf, PathBuf), Vec<PathBuf>)>>,
 }
 
 impl PhoneCaches {
@@ -205,22 +210,68 @@ fn etag_matches(headers: &HeaderMap, etag: &str) -> bool {
         })
 }
 
+fn is_virtual_adapter_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    [
+        "vethernet",
+        "wsl",
+        "hyper-v",
+        "vmware",
+        "virtualbox",
+        "vbox",
+        "docker",
+        "loopback",
+        "tailscale",
+        "zerotier",
+        "wintun",
+        "tap-",
+        "tun",
+        "bluetooth",
+        "npcap",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+}
+
+fn lan_ip_priority(iface_name: &str, ip: Ipv4Addr) -> (u8, u8, [u8; 4]) {
+    let oct = ip.octets();
+    let virtual_penalty = u8::from(is_virtual_adapter_name(iface_name));
+    // Prefer standard home/office LAN ranges (192.168.x.x -> 10.x.x.x -> 172.16-31.x.x),
+    // deprioritizing common VirtualBox host-only (192.168.56.x) and WSL/Hyper-V (172.x).
+    let subnet_rank = if oct[0] == 192 && oct[1] == 168 {
+        if oct[2] == 56 {
+            2
+        } else {
+            0
+        }
+    } else if oct[0] == 10 {
+        1
+    } else {
+        3
+    };
+    (virtual_penalty, subnet_rank, oct)
+}
+
 fn addresses() -> Vec<String> {
-    let mut result = if_addrs::get_if_addrs()
+    let mut ranked: Vec<((u8, u8, [u8; 4]), String)> = if_addrs::get_if_addrs()
         .unwrap_or_default()
-        .iter()
+        .into_iter()
         .filter_map(|iface| {
             if let std::net::IpAddr::V4(ip) = iface.ip() {
                 if ip.is_private() {
-                    return Some(ip.to_string());
+                    let key = lan_ip_priority(&iface.name, ip);
+                    return Some((key, ip.to_string()));
                 }
             }
             None
         })
-        .collect::<Vec<_>>();
-    result.sort();
-    result.dedup();
-    result
+        .collect();
+    ranked.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut seen = HashSet::with_capacity(ranked.len());
+    ranked
+        .into_iter()
+        .filter_map(|(_, ip)| seen.insert(ip.clone()).then_some(ip))
+        .collect()
 }
 
 fn secret() -> Result<String, String> {
@@ -590,10 +641,22 @@ pub async fn selftest_phone(app: AppHandle) -> Result<bool, String> {
             .unwrap_or("BC1220")
             .to_string();
 
-        // 1. Mobile mark collected -> SSE collectedAdd
+        // 0. Trust boundary checks: invalid marker ID must fail with 400; whitespace-padded valid ID normalizes cleanly
+        let bad_id_status = post_api(
+            "api/marker/collected",
+            json!({"id": "NON_EXISTENT_ID_9999", "collected": true}),
+        )
+        .send()
+        .await?
+        .status();
+        if bad_id_status != Code::BAD_REQUEST {
+            return Ok(false);
+        }
+
+        // 1. Mobile mark collected (with surrounding whitespace) -> SSE collectedAdd with canonical trimmed ID
         let c_res = post_api(
             "api/marker/collected",
-            json!({"id": &first_marker_id, "collected": true}),
+            json!({"id": format!("  {first_marker_id}  "), "collected": true}),
         )
         .send()
         .await?;
@@ -941,32 +1004,32 @@ struct RouteActionReq {
     token: Option<u64>,
 }
 
-fn valid_marker_id(app: &AppHandle, id: &str) -> bool {
+fn normalize_valid_marker_id(app: &AppHandle, id: &str) -> Option<String> {
     let trimmed = id.trim();
     if trimmed.is_empty() || trimmed.len() > 64 {
-        return false;
+        return None;
     }
-    app.state::<AppState>()
+    let exists = app
+        .state::<AppState>()
         .pack
         .lock()
         .ok()
         .and_then(|g| g.as_ref().map(|pk| pk.marker_by_id(trimmed).is_some()))
-        .unwrap_or(false)
+        .unwrap_or(false);
+    exists.then(|| trimmed.to_string())
 }
 
 async fn api_marker_collected(
     State(p): State<Phone>,
     Json(req): Json<CollectedReq>,
 ) -> Result<Response, Code> {
-    if !valid_marker_id(&p.app, &req.id) {
-        return Err(Code::BAD_REQUEST);
-    }
+    let id = normalize_valid_marker_id(&p.app, &req.id).ok_or(Code::BAD_REQUEST)?;
     let restore_map = req.restore_deferred_reason.map(|reason| {
         let mut m = BTreeMap::new();
-        m.insert(req.id.clone(), reason);
+        m.insert(id.clone(), reason.chars().take(64).collect());
         m
     });
-    mutate_markers_collected_internal(&p.app, vec![req.id], req.collected, None, restore_map)
+    mutate_markers_collected_internal(&p.app, vec![id], req.collected, None, restore_map)
         .map_err(|_| Code::INTERNAL_SERVER_ERROR)?;
     Ok(Json(json!({ "ok": true })).into_response())
 }
@@ -975,10 +1038,11 @@ async fn api_marker_deferred(
     State(p): State<Phone>,
     Json(req): Json<DeferredReq>,
 ) -> Result<Response, Code> {
-    if !valid_marker_id(&p.app, &req.id) {
-        return Err(Code::BAD_REQUEST);
-    }
-    mutate_marker_deferred_internal(&p.app, req.id, req.deferred, req.reason)
+    let id = normalize_valid_marker_id(&p.app, &req.id).ok_or(Code::BAD_REQUEST)?;
+    let clean_reason = req
+        .reason
+        .map(|r| r.chars().take(64).collect::<String>());
+    mutate_marker_deferred_internal(&p.app, id, req.deferred, clean_reason)
         .map_err(|_| Code::INTERNAL_SERVER_ERROR)?;
     Ok(Json(json!({ "ok": true })).into_response())
 }
@@ -987,11 +1051,9 @@ async fn api_marker_note(
     State(p): State<Phone>,
     Json(req): Json<NoteReq>,
 ) -> Result<Response, Code> {
-    if !valid_marker_id(&p.app, &req.id) {
-        return Err(Code::BAD_REQUEST);
-    }
+    let id = normalize_valid_marker_id(&p.app, &req.id).ok_or(Code::BAD_REQUEST)?;
     let clean_note: String = req.note.chars().take(500).collect();
-    mutate_marker_note_internal(&p.app, req.id, clean_note)
+    mutate_marker_note_internal(&p.app, id, clean_note)
         .map_err(|_| Code::INTERNAL_SERVER_ERROR)?;
     Ok(Json(json!({ "ok": true })).into_response())
 }
@@ -1000,10 +1062,8 @@ async fn api_marker_elevation(
     State(p): State<Phone>,
     Json(req): Json<ElevationReq>,
 ) -> Result<Response, Code> {
-    if !valid_marker_id(&p.app, &req.id) {
-        return Err(Code::BAD_REQUEST);
-    }
-    mutate_marker_elevation_internal(&p.app, req.id, req.level)
+    let id = normalize_valid_marker_id(&p.app, &req.id).ok_or(Code::BAD_REQUEST)?;
+    mutate_marker_elevation_internal(&p.app, id, req.level)
         .map_err(|_| Code::BAD_REQUEST)?;
     Ok(Json(json!({ "ok": true })).into_response())
 }
@@ -1012,10 +1072,8 @@ async fn api_navigation_pin(
     State(p): State<Phone>,
     Json(req): Json<PinNavReq>,
 ) -> Result<Response, Code> {
-    if !valid_marker_id(&p.app, &req.marker_id) {
-        return Err(Code::BAD_REQUEST);
-    }
-    let nav = pin_navigation_target_internal(&p.app, req.marker_id)
+    let marker_id = normalize_valid_marker_id(&p.app, &req.marker_id).ok_or(Code::BAD_REQUEST)?;
+    let nav = pin_navigation_target_internal(&p.app, marker_id)
         .map_err(|_| Code::INTERNAL_SERVER_ERROR)?;
     Ok(Json(nav).into_response())
 }
@@ -1271,7 +1329,7 @@ async fn media(
     }
 
     if let Some((cached_bytes, cached_mime)) =
-        p.caches.media.lock().ok().and_then(|m| m.get(gen, &name))
+        p.caches.media.lock().ok().and_then(|mut m| m.get(gen, &name))
     {
         let mut res = ([(header::CONTENT_TYPE, cached_mime)], cached_bytes).into_response();
         let h = res.headers_mut();
@@ -1291,7 +1349,7 @@ async fn media(
     let active_dir = route.active_dir.clone();
     let cache_dir = route.cache_dir.clone();
     let path_check = tokio::task::spawn_blocking(move || -> Result<(), Code> {
-        let (base_active, base_cache) = {
+        let roots = {
             let cached = caches.canonical_roots.lock().ok().and_then(|g| {
                 g.as_ref()
                     .filter(|((a, c), _)| a == &active_dir && c == &cache_dir)
@@ -1300,15 +1358,25 @@ async fn media(
             if let Some(canon) = cached {
                 canon
             } else {
-                let ca = active_dir.canonicalize().map_err(|_| Code::NOT_FOUND)?;
-                let cc = cache_dir.canonicalize().map_err(|_| Code::NOT_FOUND)?;
-                if let Ok(mut g) = caches.canonical_roots.lock() {
-                    *g = Some(((active_dir, cache_dir), (ca.clone(), cc.clone())));
+                let mut canon = Vec::with_capacity(2);
+                if let Ok(ca) = active_dir.canonicalize() {
+                    canon.push(ca);
                 }
-                (ca, cc)
+                if let Ok(cc) = cache_dir.canonicalize() {
+                    if !canon.contains(&cc) {
+                        canon.push(cc);
+                    }
+                }
+                if canon.is_empty() {
+                    return Err(Code::NOT_FOUND);
+                }
+                if let Ok(mut g) = caches.canonical_roots.lock() {
+                    *g = Some(((active_dir, cache_dir), canon.clone()));
+                }
+                canon
             }
         };
-        for base in [&base_active, &base_cache] {
+        for base in &roots {
             let mut path = base.clone();
             for part in &rel {
                 path.push(part);
@@ -1606,8 +1674,21 @@ async fn events(State(p): State<Phone>) -> Response {
         let mut last_route_json: Option<Value> = None;
         let mut seen_nav_rev = 0u64;
         let mut last_nav_json: Option<Value> = None;
+        let mut seen_ui_rev = app.state::<AppState>().mobile_ui_rev.load(Ordering::Acquire);
+        let init_cfg = snapshot_config(&app.state::<AppState>());
+        let mut last_ui_sig = (
+            init_cfg.theme_mode.clone(),
+            init_cfg.accent_preset.clone(),
+            init_cfg.locale.clone(),
+        );
 
         while !closed.load(Ordering::Acquire) && !tx.is_closed() {
+            // Register wakeup listener BEFORE sampling state revisions so notifications arriving
+            // mid-iteration are never missed (avoids 900ms fallback poll stalls).
+            let notified = wake.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
             let st = app.state::<AppState>();
             let mut map = Map::new();
 
@@ -1690,6 +1771,25 @@ async fn events(State(p): State<Phone>) -> Response {
                 }
             }
 
+            // 4.5. Live PC theme / accent / locale changes (zero lock when unchanged)
+            let ui_rev = st.mobile_ui_rev.load(Ordering::Acquire);
+            if ui_rev != seen_ui_rev {
+                seen_ui_rev = ui_rev;
+                let cfg = snapshot_config(&st);
+                if cfg.theme_mode != last_ui_sig.0 {
+                    map.insert("theme".into(), Value::String(cfg.theme_mode.clone()));
+                    last_ui_sig.0.clone_from(&cfg.theme_mode);
+                }
+                if cfg.accent_preset != last_ui_sig.1 {
+                    map.insert("accent".into(), Value::String(cfg.accent_preset.clone()));
+                    last_ui_sig.1.clone_from(&cfg.accent_preset);
+                }
+                if cfg.locale != last_ui_sig.2 {
+                    map.insert("locale".into(), Value::String(cfg.locale.clone()));
+                    last_ui_sig.2.clone_from(&cfg.locale);
+                }
+            }
+
             // 5. Live pose (quantized to 0.1px/0.1deg + 80ms coalescing for pose-only updates)
             let status = st
                 .availability
@@ -1756,7 +1856,7 @@ async fn events(State(p): State<Phone>) -> Response {
             tokio::select! {
                 biased;
                 _ = tx.closed() => break,
-                _ = wake.notified() => {},
+                _ = notified => {},
                 _ = tokio::time::sleep(wait_dur) => {},
             }
         }
@@ -1858,5 +1958,38 @@ mod tests {
         diff_string_map_for_sse(&mut seen_map, &cur_map, false, "deferred", "deferredSet", "deferredRemove", &mut out);
         assert_eq!(out.get("deferredSet"), Some(&json!({"M2": "打不过"})));
         assert_eq!(out.get("deferredRemove"), Some(&json!(["M1"])));
+    }
+
+    #[test]
+    fn lan_ip_priority_prefers_physical_lan_over_virtual_adapters() {
+        let mut candidates = vec![
+            ("vEthernet (WSL (Hyper-V firewall))", Ipv4Addr::new(172, 24, 16, 1)),
+            ("VMware Network Adapter VMnet8", Ipv4Addr::new(192, 168, 128, 1)),
+            ("VirtualBox Host-Only Network", Ipv4Addr::new(192, 168, 56, 1)),
+            ("Ethernet", Ipv4Addr::new(10, 0, 0, 12)),
+            ("Wi-Fi", Ipv4Addr::new(192, 168, 1, 100)),
+            ("Wi-Fi 2", Ipv4Addr::new(192, 168, 1, 5)),
+        ];
+        candidates.sort_by(|a, b| lan_ip_priority(a.0, a.1).cmp(&lan_ip_priority(b.0, b.1)));
+        let ordered: Vec<String> = candidates.iter().map(|(_, ip)| ip.to_string()).collect();
+        assert_eq!(ordered[0], "192.168.1.5");
+        assert_eq!(ordered[1], "192.168.1.100");
+        assert_eq!(ordered[2], "10.0.0.12");
+        assert_eq!(ordered[3], "192.168.128.1");
+        assert_eq!(ordered[4], "192.168.56.1");
+        assert_eq!(ordered[5], "172.24.16.1");
+    }
+
+    #[tokio::test]
+    async fn pre_registered_notify_never_misses_mid_iteration_wakeup() {
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let notified = notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        // Notification fired BEFORE reaching .await must still wake immediately
+        notify.notify_waiters();
+        tokio::time::timeout(Duration::from_millis(50), notified)
+            .await
+            .expect("pre-enabled Notify future must resolve immediately without fallback stall");
     }
 }

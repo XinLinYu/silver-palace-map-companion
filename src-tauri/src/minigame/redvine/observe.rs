@@ -62,7 +62,7 @@ impl Board {
 }
 
 fn trim_bright_x(img: &image::RgbaImage, [x, y, w, h]: Rect) -> Rect {
-    if w < 16 || h < 8 || x + w > img.width() || y + h > img.height() {
+    if w < 8 || h < 6 || x + w > img.width() || y + h > img.height() {
         return [x, y, w, h];
     }
     let mut lo = None;
@@ -84,10 +84,10 @@ fn trim_bright_x(img: &image::RgbaImage, [x, y, w, h]: Rect) -> Rect {
     let Some(left) = lo else {
         return [x, y, w, h];
     };
-    let pad = (h / 3).max(8);
+    let pad = (h / 3).max(4);
     let nx = x + left.saturating_sub(pad);
     let right = (x + hi + 1 + pad).min(x + w);
-    let nw = right.saturating_sub(nx).max(16).min(w);
+    let nw = right.saturating_sub(nx).max(10).min(w);
     [nx, y, nw, h]
 }
 
@@ -113,6 +113,8 @@ fn num(s: &str) -> Option<u64> {
     numbers(s).first().copied()
 }
 pub(super) fn edition(s: &str) -> u8 {
+    let norm = normalize_zh(s);
+    let s = norm.as_str();
     if let Some(i) = (1..EXTRAS.len()).find(|&i| s.contains(EXTRAS[i])) {
         return i as u8;
     }
@@ -164,7 +166,9 @@ fn read_money(view: &mut View<'_>, rect: Rect) -> Option<u32> {
             }
         }
     }
-    if white < 8 || tinted > white * 2 {
+    let s = view.scale();
+    let min_white = ((8.0 * s * s).round() as u32).max(3);
+    if white < min_white || tinted > white * 2 {
         return None;
     }
     let text = view.ocr.line(view.img, r);
@@ -175,6 +179,8 @@ fn read_money(view: &mut View<'_>, rect: Rect) -> Option<u32> {
 }
 
 fn from_description(text: &str) -> Option<&'static str> {
+    let norm = normalize_zh(text);
+    let text = norm.as_str();
     if let Some(k) = TYPES
         .iter()
         .position(|&n| text.contains(&format!("提升{n}等级")))
@@ -188,6 +194,8 @@ fn from_description(text: &str) -> Option<&'static str> {
 }
 
 fn seal_from_text(text: &str) -> Option<&'static str> {
+    let norm = normalize_zh(text);
+    let text = norm.as_str();
     for (i, &name) in MARKS.iter().enumerate().skip(1) {
         if text.contains(name) {
             return Some(
@@ -214,6 +222,32 @@ fn seal_from_text(text: &str) -> Option<&'static str> {
     .map(|(_, n)| n)
 }
 
+fn has_round_kw(text: &str) -> bool {
+    let norm = normalize_zh(text);
+    norm.contains("回合") || text.to_ascii_lowercase().contains("round")
+}
+
+fn has_shop_kw(text: &str) -> bool {
+    let norm = normalize_zh(text);
+    let lower = text.to_ascii_lowercase();
+    norm.contains("桌边服务") || lower.contains("table") || lower.contains("service") || lower.contains("shop")
+}
+
+fn has_sell_kw(text: &str) -> bool {
+    let norm = normalize_zh(text);
+    norm.contains("出售") || text.to_ascii_lowercase().contains("sell")
+}
+
+fn has_buy_kw(text: &str) -> bool {
+    let norm = normalize_zh(text);
+    norm.contains("购") || text.to_ascii_lowercase().contains("buy")
+}
+
+fn has_cancel_kw(text: &str) -> bool {
+    let norm = normalize_zh(text);
+    norm.contains("取消") || text.to_ascii_lowercase().contains("cancel")
+}
+
 impl View<'_> {
     pub fn observe(
         &mut self,
@@ -221,7 +255,7 @@ impl View<'_> {
         previous: &Board,
         prev_ui: &Layout,
     ) -> Option<(Board, Layout)> {
-        if self.img.width() < 800 || self.img.height() < 450 {
+        if self.viewport[2] < 640 || self.viewport[3] < 360 {
             return None;
         }
         let mut b = Board::default();
@@ -229,7 +263,7 @@ impl View<'_> {
         let round = self.line([2170, 88, 186, 50]);
         let seal_menu;
         let inventory =
-            if let Some((r, total)) = pair(&round).filter(|_| round.contains("回合")) {
+            if let Some((r, total)) = pair(&round).filter(|_| has_round_kw(&round)) {
                 b.round = r as u32;
                 b.rounds = total as u32;
                 b.target = num(&self.line([2320, 190, 210, 33]))?;
@@ -245,7 +279,7 @@ impl View<'_> {
                 b.money = read_money(self, [480, 55, 101, 45])
                     .or_else(|| read_money(self, [494, 55, 77, 45]))?;
                 let (count, cap) = pair(&self.line([1230, 1483, 100, 33]))?;
-                if count == 0 || cap > 14 {
+                if count == 0 || cap > 16 {
                     return None;
                 }
                 (b.remaining, b.total) = pair(&self.line([2030, 1496, 220, 43]))?;
@@ -254,7 +288,7 @@ impl View<'_> {
                     return None;
                 }
                 if b.selected != 0 {
-                    let preview = self.line([1150, 116, 250, 56]);
+                    let preview = normalize_zh(&self.line([1150, 116, 250, 56]));
                     if let Some(kind) = TYPES.iter().position(|&n| preview.contains(n)) {
                         b.level = num(&preview)
                             .filter(|v| *v > 0 && *v < 10000)
@@ -263,17 +297,13 @@ impl View<'_> {
                 }
                 let counts = self.line([340, 166, 192, 46]);
                 let wax = self.ocr.line(self.img, self.top([2034, 436, 226, 46]));
-                seal_menu = wax.contains("出售");
+                seal_menu = has_sell_kw(&wax);
                 let seals = pair(&wax).or_else(|| {
                     (seal_menu && !previous.seals.is_empty())
                         .then_some((previous.seals.len(), previous.seal_capacity))
                 })?;
                 (pair(&counts)?, seals)
-            } else if self
-                .ocr
-                .line(self.img, self.mid([550, 369, 260, 78]))
-                .contains("桌边服务")
-            {
+            } else if has_shop_kw(&self.ocr.line(self.img, self.mid([550, 369, 260, 78]))) {
                 b.shop = true;
                 b.round = previous.round;
                 b.rounds = previous.rounds;
@@ -286,7 +316,7 @@ impl View<'_> {
                     .unwrap_or(0) as u32;
                 let counts = self.ocr.line(self.img, self.mid([340, 366, 192, 45]));
                 let wax = self.ocr.line(self.img, self.mid([2020, 632, 238, 47]));
-                seal_menu = wax.contains("出售");
+                seal_menu = has_sell_kw(&wax);
                 let seals = pair(&wax).or_else(|| {
                     (seal_menu && !previous.seals.is_empty())
                         .then_some((previous.seals.len(), previous.seal_capacity))
@@ -303,11 +333,11 @@ impl View<'_> {
                     let icon = self.feature(self.mid([625 + x, 508 + y, 122, 148]));
                     let mut detail = String::new();
                     let mut name = named(&label);
-                    if name.is_none() && price.contains("购") {
+                    if name.is_none() && has_buy_kw(&price) {
                         let tight = self.mid([798 + x, 471 + y, 172, 42]);
                         name = named(&self.ocr.line(self.img, tight));
                     }
-                    if price.contains("购") || name.is_some() || num(&price).is_some() {
+                    if has_buy_kw(&price) || name.is_some() || num(&price).is_some() {
                         // Detect actual bright text rows across the full description + edition block
                         // so wrapped lines and paragraph-spaced edition lines (恐惧/狡猾/愉悦/狂热/宿命)
                         // are read cleanly without slicing adjacent lines.
@@ -443,7 +473,7 @@ impl View<'_> {
                 }
                 if b.offers.is_empty()
                     && b.unread == 0
-                    && !self.line([1430, 1415, 345, 69]).contains("回合")
+                    && !has_round_kw(&self.line([1430, 1415, 345, 69]))
                 {
                     return None;
                 }
@@ -453,7 +483,7 @@ impl View<'_> {
                     return None;
                 }
                 let text = self.line([740, 1430, 385, 90]);
-                if !text.contains("取消") {
+                if !has_cancel_kw(&text) {
                     return None;
                 }
                 let (cards, rects, selected) = self.cards(previous.cards.len(), true)?;
@@ -484,13 +514,14 @@ impl View<'_> {
                 return Some((b, ui));
             };
         let ((nc, cap), (ns, sc)) = inventory;
-        if cap > 14 || sc > 5 || cap == 0 {
+        if cap > 16 || sc > 6 || cap == 0 {
             return None;
         }
         b.capacity = cap;
         b.seal_capacity = sc;
+        let contact_step: u32 = if nc <= 6 { 85 } else { (510 / nc.max(1) as u32).clamp(60, 85) };
         for i in 0..nc {
-            let y = 250 + i as u32 * 85 + if b.shop { 200 } else { 0 };
+            let y = 250 + i as u32 * contact_step + if b.shop { 200 } else { 0 };
             let area = |v: &View<'_>, r| if b.shop { v.mid(r) } else { v.top(r) };
             let rim = self.feature(area(self, [331, y - 26, 12, 52]));
             let rim_red = !rim.is_empty()
@@ -519,20 +550,20 @@ impl View<'_> {
                 // Verify an actual detail popup is open (出售 button or rarity badge), so
                 // unclicked hover highlights or red "已满" overlays never misread shop slot 0.
                 let sell = self.ocr.line(self.img, area(self, [547, y - 27, 195, 58]));
-                let popup_open = sell.contains("出售")
+                let popup_open = has_sell_kw(&sell)
                     || {
                         let rar_rect = trim_bright_x(self.img, area(self, [620, y + 76, 165, 34]));
-                        let rar = self.ocr.line(self.img, rar_rect);
+                        let rar = normalize_zh(&self.ocr.line(self.img, rar_rect));
                         ["普通", "罕见", "稀有", "传说"]
                             .iter()
                             .any(|r| rar.contains(r))
                     };
                 if popup_open {
                     let tight_label = trim_bright_x(self.img, area(self, [548, y + 37, 290, 47]));
-                    let label = self.ocr.line(self.img, tight_label);
+                    let label = normalize_zh(&self.ocr.line(self.img, tight_label));
                     let mut info = CONTACTS.iter().copied().find(|&n| label.contains(n));
                     if info.is_none() {
-                        let wide = self.ocr.line(self.img, area(self, [548, y + 37, 340, 47]));
+                        let wide = normalize_zh(&self.ocr.line(self.img, area(self, [548, y + 37, 340, 47])));
                         info = CONTACTS.iter().copied().find(|&n| wide.contains(n));
                     }
                     if let Some(n) = info {
@@ -577,7 +608,7 @@ impl View<'_> {
                         if let Some(g_val) = parse_growth(resolved, &txt) {
                             c.growth = g_val;
                         }
-                        if sell.contains("出售") {
+                        if has_sell_kw(&sell) {
                             c.sell = num(&sell).filter(|&v| v <= 99).unwrap_or(0) as u32;
                         }
                         b.hover = Some((i, txt));
@@ -641,14 +672,18 @@ impl View<'_> {
                 }
             }
             if name.is_none_or(|s| s.is_empty()) {
-                let label = self
-                    .ocr
-                    .line(self.img, area(self, [(x - 270) as u32, y + 111, 366, 48]));
-                let left = self
-                    .ocr
-                    .line(self.img, area(self, [(x - 485) as u32, y + 103, 378, 52]));
+                let label = normalize_zh(
+                    &self
+                        .ocr
+                        .line(self.img, area(self, [(x - 270) as u32, y + 111, 366, 48])),
+                );
+                let left = normalize_zh(
+                    &self
+                        .ocr
+                        .line(self.img, area(self, [(x - 485) as u32, y + 103, 378, 52])),
+                );
                 let popup = if seal_menu {
-                    self.ocr.line(self.img, area(self, [1680, y + 125, 320, 62]))
+                    normalize_zh(&self.ocr.line(self.img, area(self, [1680, y + 125, 320, 62])))
                 } else {
                     String::new()
                 };
@@ -743,6 +778,20 @@ pub(super) fn reconcile_seals(
             }
         }
     } else if ns + 1 == previous.seals.len() {
+        if let Some(used_slot) = previous.using.filter(|&u| u < previous.seals.len()) {
+            let mut remaining = previous
+                .seals
+                .iter()
+                .enumerate()
+                .filter(|&(i, _)| i != used_slot)
+                .map(|(_, &s)| s);
+            for (dst, prev_s) in b.seals.iter_mut().zip(&mut remaining) {
+                if dst.is_empty() && !prev_s.is_empty() {
+                    *dst = prev_s;
+                }
+            }
+            return;
+        }
         let first = previous.seals[0];
         if !first.is_empty() && previous.seals.iter().all(|&s| s == first) {
             for s in &mut b.seals {

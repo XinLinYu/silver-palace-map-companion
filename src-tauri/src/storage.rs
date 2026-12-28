@@ -38,6 +38,7 @@ pub const VALID_QUICK_PEEK_MODES: &[&str] = &["hold", "toggle"];
 pub const VALID_MINIGAME_KINDS: &[&str] = &["coffee", "redvine"];
 pub const VALID_MINIGAME_MODES: &[&str] = &["visualHint", "autoExecute"];
 pub const DEFAULT_COFFEE_QTE_LEAD_MS: u32 = 28;
+pub const DEFAULT_COFFEE_ACTION_KEY: &str = "Space";
 pub const MAX_CUSTOM_FILTER_PRESETS: usize = 8;
 pub const HUD_RADIUS_FRAC_MIN: f32 = 0.20;
 pub const HUD_RADIUS_FRAC_MAX: f32 = 0.80;
@@ -194,6 +195,35 @@ fn default_minigame_mode() -> String {
 
 fn default_coffee_qte_lead_ms() -> u32 {
     DEFAULT_COFFEE_QTE_LEAD_MS
+}
+
+fn default_coffee_action_key() -> String {
+    DEFAULT_COFFEE_ACTION_KEY.to_string()
+}
+
+pub fn normalize_coffee_action_key(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("space") {
+        return "Space".to_string();
+    }
+    if trimmed.eq_ignore_ascii_case("enter") || trimmed.eq_ignore_ascii_case("return") {
+        return "Enter".to_string();
+    }
+    if trimmed.eq_ignore_ascii_case("tab") {
+        return "Tab".to_string();
+    }
+    let upper = trimmed.to_ascii_uppercase();
+    if upper.len() == 1 && upper.as_bytes()[0].is_ascii_alphanumeric() {
+        return upper;
+    }
+    if let Some(rest) = upper.strip_prefix('F') {
+        if let Ok(n) = rest.parse::<u32>() {
+            if (1..=12).contains(&n) {
+                return format!("F{}", n);
+            }
+        }
+    }
+    default_coffee_action_key()
 }
 
 pub fn normalize_minigame_selected(raw: &str) -> String {
@@ -565,6 +595,14 @@ pub struct AppConfig {
     pub minigame_auto_risk_accepted: bool,
     #[serde(default = "default_coffee_qte_lead_ms")]
     pub coffee_qte_lead_ms: u32,
+    #[serde(default = "default_coffee_action_key")]
+    pub coffee_action_key: String,
+    #[serde(default = "default_true_bool")]
+    pub coffee_auto_select: bool,
+    #[serde(default = "default_true_bool")]
+    pub coffee_auto_heat: bool,
+    #[serde(default = "default_true_bool")]
+    pub coffee_auto_froth: bool,
     #[serde(default)]
     pub redvine_deck: usize,
 }
@@ -629,6 +667,10 @@ impl Default for AppConfig {
             minigame_mode: default_minigame_mode(),
             minigame_auto_risk_accepted: true,
             coffee_qte_lead_ms: default_coffee_qte_lead_ms(),
+            coffee_action_key: default_coffee_action_key(),
+            coffee_auto_select: true,
+            coffee_auto_heat: true,
+            coffee_auto_froth: true,
             redvine_deck: 0,
         }
     }
@@ -692,6 +734,10 @@ pub struct ConfigPatch {
     pub minigame_mode: Option<String>,
     pub minigame_auto_risk_accepted: Option<bool>,
     pub coffee_qte_lead_ms: Option<u32>,
+    pub coffee_action_key: Option<String>,
+    pub coffee_auto_select: Option<bool>,
+    pub coffee_auto_heat: Option<bool>,
+    pub coffee_auto_froth: Option<bool>,
     pub redvine_deck: Option<usize>,
 }
 
@@ -881,6 +927,18 @@ impl AppConfig {
         }
         if let Some(v) = patch.coffee_qte_lead_ms {
             self.coffee_qte_lead_ms = normalize_coffee_qte_lead_ms(v);
+        }
+        if let Some(v) = patch.coffee_action_key {
+            self.coffee_action_key = normalize_coffee_action_key(&v);
+        }
+        if let Some(v) = patch.coffee_auto_select {
+            self.coffee_auto_select = v;
+        }
+        if let Some(v) = patch.coffee_auto_heat {
+            self.coffee_auto_heat = v;
+        }
+        if let Some(v) = patch.coffee_auto_froth {
+            self.coffee_auto_froth = v;
         }
         if let Some(v) = patch.redvine_deck {
             self.redvine_deck = v.min(5);
@@ -2164,6 +2222,69 @@ mod tests {
         save_config(&tmp_dir, &cfg).unwrap();
         let reloaded = load_config(&tmp_dir);
         assert_eq!(reloaded.last_seen_app_version.as_deref(), Some("1.4.0"));
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn minigame_coffee_stage_and_key_config_migration_and_roundtrip() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "sp_coffee_cfg_mig_test_{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::create_dir_all(&tmp_dir);
+
+        // Legacy v3 config missing all new Coffee fields must deserialize with safe enabled defaults
+        let legacy_json = r#"{
+            "configVersion": 3,
+            "hotkeyToggle": "Alt+M",
+            "hotkeySync": "Alt+S",
+            "autoSyncViewport": true,
+            "hideCollected": true,
+            "alwaysOnTop": true,
+            "windowOpacity": 0.96,
+            "onlineCacheMode": true,
+            "minigameSelected": "coffee",
+            "minigameMode": "autoExecute",
+            "minigameAutoRiskAccepted": true,
+            "coffeeQteLeadMs": 32
+        }"#;
+        fs::write(tmp_dir.join("config.json"), legacy_json).unwrap();
+        let mut cfg = load_config(&tmp_dir);
+        assert_eq!(cfg.coffee_action_key, "Space");
+        assert!(cfg.coffee_auto_select);
+        assert!(cfg.coffee_auto_heat);
+        assert!(cfg.coffee_auto_froth);
+
+        // Patch normalization & persistence roundtrip
+        cfg.apply_patch(ConfigPatch {
+            coffee_action_key: Some(" f ".to_string()),
+            coffee_auto_select: Some(false),
+            coffee_auto_heat: Some(true),
+            coffee_auto_froth: Some(false),
+            ..Default::default()
+        });
+        assert_eq!(cfg.coffee_action_key, "F");
+        assert!(!cfg.coffee_auto_select);
+        assert!(cfg.coffee_auto_heat);
+        assert!(!cfg.coffee_auto_froth);
+
+        save_config(&tmp_dir, &cfg).unwrap();
+        let reloaded = load_config(&tmp_dir);
+        assert_eq!(reloaded.coffee_action_key, "F");
+        assert!(!reloaded.coffee_auto_select);
+        assert!(reloaded.coffee_auto_heat);
+        assert!(!reloaded.coffee_auto_froth);
+
+        // Invalid key falls back cleanly to Space
+        cfg.apply_patch(ConfigPatch {
+            coffee_action_key: Some("Ctrl+Alt+Del".to_string()),
+            ..Default::default()
+        });
+        assert_eq!(cfg.coffee_action_key, "Space");
 
         let _ = fs::remove_dir_all(&tmp_dir);
     }

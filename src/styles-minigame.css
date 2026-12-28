@@ -27,21 +27,21 @@ body.minigame-window-mode #app,
 
 .mg-status-bar {
   position: fixed;
-  top: 12px;
+  top: clamp(6px, 1.1vh, 12px);
   left: 50%;
   transform: translateX(-50%);
   display: inline-flex;
   align-items: center;
-  gap: 10px;
-  max-width: min(860px, calc(100vw - 32px));
+  gap: clamp(6px, 0.8vw, 10px);
+  max-width: min(860px, calc(100vw - 24px));
   overflow: hidden;
-  padding: 7px 14px;
+  padding: clamp(4px, 0.6vh, 7px) clamp(9px, 1.1vw, 14px);
   border-radius: 999px;
   background: rgba(15, 20, 30, 0.86);
   border: 1px solid rgba(255, 255, 255, 0.16);
   box-shadow: 0 8px 28px rgba(0, 0, 0, 0.42);
   color: #f4f7fb;
-  font-size: 13px;
+  font-size: clamp(11px, 1.05vw, 13px);
   line-height: 1.3;
   backdrop-filter: blur(8px);
 }
@@ -170,15 +170,34 @@ body.minigame-window-mode #app,
   left: 50%;
   top: -13px;
   transform: translateX(-50%);
-  padding: 2px 8px;
+  padding: 1.5px clamp(5px, 0.6vw, 8px);
   border-radius: 999px;
   background: rgba(15, 20, 30, 0.92);
   border: 1px solid currentColor;
   color: #f8fafc;
-  font-size: 12px;
+  font-size: clamp(10px, 0.95vw, 12px);
   font-weight: 650;
   white-space: nowrap;
   box-shadow: 0 2px 8px rgba(0, 0, 0, 0.45);
+}
+
+.mg-overlay-root.is-compact .mg-status-bar:not(.is-alert) .mg-stop-hint {
+  display: none;
+}
+
+.mg-overlay-root.is-compact .mg-ann-box {
+  border-width: 2px;
+}
+
+.mg-overlay-root.is-compact .mg-ann-badge {
+  top: -11px;
+  font-size: 10px;
+  padding: 1px 5px;
+}
+
+.mg-overlay-root.is-compact .mg-ann-box.kind-order_slot.slot-odd .mg-ann-badge {
+  top: auto;
+  bottom: -14px;
 }
 
 .mg-ann-box.tone-primary .mg-ann-badge {

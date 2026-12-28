@@ -6,6 +6,7 @@ use std::path::Path;
 pub struct Entry {
     name: String,
     confirmed: bool,
+    blocked: bool,
     detail: String,
     uses: u32,
 }
@@ -20,11 +21,35 @@ pub fn entries(dir: &Path) -> Result<Vec<Entry>, String> {
     load_entries(&db).map_err(|e| e.to_string())
 }
 
+pub fn clear_blocked(dir: &Path) -> Result<usize, String> {
+    let path = dir.join("redvine.sqlite3");
+    if !path.exists() {
+        return Ok(0);
+    }
+    let db = Connection::open(path).map_err(|e| e.to_string())?;
+    let removed = db
+        .execute("DELETE FROM patterns WHERE blocked = 1", [])
+        .map_err(|e| e.to_string())?;
+    Ok(removed)
+}
+
+pub fn reset_library(dir: &Path) -> Result<(), String> {
+    let path = dir.join("redvine.sqlite3");
+    if !path.exists() {
+        return Ok(());
+    }
+    let db = Connection::open(path).map_err(|e| e.to_string())?;
+    db.execute_batch(
+        "DELETE FROM patterns; DELETE FROM observations; DELETE FROM unlabelled;",
+    )
+    .map_err(|e| e.to_string())
+}
+
 const PATTERN_VERSION: i64 = 2;
 
 fn load_entries(db: &Connection) -> rusqlite::Result<Vec<Entry>> {
     let mut query = db.prepare(
-        "SELECT name, MAX(votes>=2 AND blocked=0),
+        "SELECT name, MAX(votes>=2 AND blocked=0), MAX(blocked=1),
         COALESCE((SELECT details FROM observations WHERE item=name AND action IN ('shop','details')
             AND length(details)>0 ORDER BY rowid DESC LIMIT 1),''),
         (SELECT COUNT(*) FROM observations WHERE item=name AND action IN ('use','trigger-context'))
@@ -34,8 +59,9 @@ fn load_entries(db: &Connection) -> rusqlite::Result<Vec<Entry>> {
         Ok(Entry {
             name: r.get(0)?,
             confirmed: r.get(1)?,
-            detail: r.get(2)?,
-            uses: r.get(3)?,
+            blocked: r.get(2)?,
+            detail: r.get(3)?,
+            uses: r.get(4)?,
         })
     })?;
     rows.collect()
@@ -127,18 +153,28 @@ impl Library {
             return Ok(());
         }
         let evidence = format!("{}:{round}", self.session);
+        let mut has_conflict = false;
+        for p in &self.patterns {
+            if p.kind == kind && distance(&p.feature, feature) <= 13. && p.name != name {
+                has_conflict = true;
+                break;
+            }
+        }
         let mut found = false;
-        let mut blocked = false;
         for p in &mut self.patterns {
             if p.kind != kind || distance(&p.feature, feature) > 13. {
                 continue;
             }
-            if p.name != name {
-                blocked = true;
-                p.blocked = true;
-                self.db
-                    .execute("UPDATE patterns SET blocked=1 WHERE id=?", [p.id])?;
-            } else if !found {
+            if has_conflict {
+                if !p.blocked {
+                    p.blocked = true;
+                    self.db
+                        .execute("UPDATE patterns SET blocked=1 WHERE id=?", [p.id])?;
+                }
+                if p.name == name {
+                    found = true;
+                }
+            } else if p.name == name && !found {
                 if p.evidence == evidence {
                     return Ok(());
                 }
@@ -154,7 +190,7 @@ impl Library {
         if !found {
             self.db.execute(
                 "INSERT INTO patterns(kind,name,feature,votes,blocked,evidence,version) VALUES(?,?,?,?,?,?,?)",
-                params![kind, name, feature, 1i64, blocked, evidence, PATTERN_VERSION],
+                params![kind, name, feature, 1i64, has_conflict, evidence, PATTERN_VERSION],
             )?;
             self.patterns.push(Pattern {
                 id: self.db.last_insert_rowid(),
@@ -162,7 +198,7 @@ impl Library {
                 name,
                 feature: feature.into(),
                 votes: 1,
-                blocked,
+                blocked: has_conflict,
                 evidence,
             });
         }
@@ -276,4 +312,41 @@ fn independent_evidence_persists_and_conflict_quarantines() {
     lib.remember("contact", "安可", &f, 2, "").unwrap();
     assert_eq!(lib.identify("contact", &f), None);
     assert_eq!(lib.learned(), 0);
+    // Re-recording the first name on the same evidence after conflict must NEVER un-quarantine
+    lib.remember("contact", "特权", &f, 1, "").unwrap();
+    assert_eq!(lib.identify("contact", &f), None);
+    assert!(lib.patterns.iter().all(|p| p.blocked));
+    let entries = load_entries(&lib.db).unwrap();
+    assert!(entries[0].blocked);
+}
+
+#[test]
+fn clear_blocked_and_reset_library_manage_sqlite_file() {
+    let dir = std::env::temp_dir().join(format!(
+        "sp_redvine_mem_test_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    {
+        let mut lib = Library::open(&dir).unwrap();
+        let f1 = [10u8, 50, 90, 130, 170, 210];
+        let f2 = [250u8, 10, 250, 10, 250, 10];
+        lib.remember("contact", "特权", &f1, 1, "").unwrap();
+        lib.remember("contact", "安可", &f1, 1, "").unwrap(); // creates conflict -> blocked
+        lib.remember("contact", "辐射", &f2, 1, "").unwrap();
+    }
+    let before = entries(&dir).unwrap();
+    assert!(before.iter().any(|e| e.blocked));
+    let removed = clear_blocked(&dir).unwrap();
+    assert!(removed >= 1);
+    let after_unblock = entries(&dir).unwrap();
+    assert!(!after_unblock.iter().any(|e| e.blocked));
+    assert!(after_unblock.iter().any(|e| e.name == "辐射"));
+    reset_library(&dir).unwrap();
+    assert!(entries(&dir).unwrap().is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
 }

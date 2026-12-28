@@ -1,23 +1,124 @@
+use super::super::{detect_inner_content_bounds, HorizontalAnchor};
 use super::{
     memory::{distance, Library},
     ocr::Ocr,
     rules::*,
 };
 use image::RgbaImage;
+use std::sync::OnceLock;
 
 pub type Rect = [u32; 4];
+
+fn decoded_glyphs() -> &'static [(u8, f32, [f32; 80]); 13] {
+    static CACHE: OnceLock<[(u8, f32, [f32; 80]); 13]> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        std::array::from_fn(|idx| {
+            let (rank, rw, pattern) = GLYPHS[idx];
+            let mut vals = [0f32; 80];
+            for (dst, ch) in vals.iter_mut().zip(pattern.chars()) {
+                *dst = ch.to_digit(16).unwrap_or(0) as f32;
+            }
+            (rank, rw as f32, vals)
+        })
+    })
+}
+
+fn decoded_known() -> &'static [(&'static str, bool, [u8; 96]); 7] {
+    static CACHE: OnceLock<[(&'static str, bool, [u8; 96]); 7]> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        std::array::from_fn(|idx| {
+            let (name, pattern) = KNOWN[idx];
+            let mut vals = [0u8; 96];
+            for (dst, ch) in vals.iter_mut().zip(pattern.chars()) {
+                *dst = ch.to_digit(16).unwrap_or(0) as u8 * 16;
+            }
+            (name, SEALS.contains(&name), vals)
+        })
+    })
+}
+
+#[inline]
+fn match_glyph_rank(feature: &[f32; 80], width: u32, std_w: u32) -> (f32, f32, u8) {
+    let mut best = (f32::MAX, 0u8);
+    let mut second = f32::MAX;
+    let norm_w = width as f32 * 57. / std_w.max(1) as f32;
+    for &(rank, rw, ref pattern) in decoded_glyphs() {
+        let mut sum = 0f32;
+        for i in 0..80 {
+            sum += (pattern[i] - feature[i]).abs();
+        }
+        let error = sum * (1.0 / 80.0) + (norm_w - rw).abs() * 0.19;
+        if error < best.0 {
+            second = best.0;
+            best = (error, rank);
+        } else if error < second {
+            second = error;
+        }
+    }
+    (best.0, second, best.1)
+}
 
 pub struct View<'a> {
     pub img: &'a RgbaImage,
     pub ocr: &'a mut Ocr,
+    pub horiz_anchor: HorizontalAnchor,
+    pub viewport: [u32; 4],
 }
 
-impl View<'_> {
+impl<'a> View<'a> {
+    pub fn new(img: &'a RgbaImage, ocr: &'a mut Ocr) -> Self {
+        let (vx, vy, vw, vh) = detect_inner_content_bounds(img);
+        Self {
+            img,
+            ocr,
+            horiz_anchor: HorizontalAnchor::Pillarbox,
+            viewport: [vx, vy, vw, vh],
+        }
+    }
+
+    pub fn with_anchor(mut self, anchor: HorizontalAnchor) -> Self {
+        self.horiz_anchor = anchor;
+        self
+    }
+
+    #[inline]
+    pub fn scale(&self) -> f32 {
+        let cw = self.viewport[2].max(1) as f32;
+        let ch = self.viewport[3].max(1) as f32;
+        (cw / 2560.).min(ch / 1440.)
+    }
+
+    #[inline]
+    pub fn is_ultrawide(&self) -> bool {
+        let cw = self.viewport[2] as f32;
+        let s = self.scale();
+        cw > 2560. * s + 16.
+    }
+
+    #[inline]
+    fn resolve_x(&self, x: u32, s: f32) -> f32 {
+        let vx = self.viewport[0] as f32;
+        let cw = self.viewport[2] as f32;
+        let ox = (cw - 2560. * s) / 2.;
+        match self.horiz_anchor {
+            HorizontalAnchor::Pillarbox => vx + x as f32 * s + ox,
+            HorizontalAnchor::EdgePinned => {
+                if x < 900 {
+                    vx + x as f32 * s
+                } else if x > 1660 {
+                    vx + cw - (2560. - x as f32) * s
+                } else {
+                    vx + x as f32 * s + ox
+                }
+            }
+        }
+    }
+
     // The game pins the table to the bottom, inventory to the top and store to the centre.
     pub fn rect(&self, [x, y, w, h]: Rect) -> Rect {
-        let (cw, ch) = (self.img.width() as f32, self.img.height() as f32);
-        let s = (cw / 2560.).min(ch / 1440.);
-        let ox = (cw - 2560. * s) / 2.;
+        let vy = self.viewport[1] as f32;
+        let ch = self.viewport[3] as f32;
+        let s = self.scale();
         let oy = (ch - 1600. * s)
             * if y < 410 {
                 0.
@@ -27,30 +128,35 @@ impl View<'_> {
                 0.5
             };
         [
-            (x as f32 * s + ox).round() as u32,
-            (y as f32 * s + oy).round() as u32,
-            (w as f32 * s).round() as u32,
-            (h as f32 * s).round() as u32,
+            self.resolve_x(x, s).round().max(0.0) as u32,
+            (vy + y as f32 * s + oy).round().max(0.0) as u32,
+            (w as f32 * s).round().max(1.0) as u32,
+            (h as f32 * s).round().max(1.0) as u32,
         ]
     }
     pub fn line(&mut self, area: Rect) -> String {
         self.ocr.line(self.img, self.rect(area))
     }
     pub fn top(&self, [x, y, w, h]: Rect) -> Rect {
+        let s = self.scale();
         let mut r = self.rect([x, 0, w, h]);
-        r[1] = (y as f32 * (self.img.width() as f32 / 2560.).min(self.img.height() as f32 / 1440.))
-            .round() as u32;
+        r[1] = (self.viewport[1] as f32 + y as f32 * s).round().max(0.0) as u32;
         r
     }
     pub fn bottom(&self, [x, y, w, h]: Rect) -> Rect {
-        let mut r = self.top([x, 1600 - y, w, h]);
-        r[1] = self.img.height() - r[1];
+        let s = self.scale();
+        let mut r = self.rect([x, 0, w, h]);
+        let bottom_edge = self.viewport[1].saturating_add(self.viewport[3]);
+        let from_bottom = (1600u32.saturating_sub(y) as f32 * s).round() as u32;
+        r[1] = bottom_edge.saturating_sub(from_bottom);
         r
     }
     pub fn mid(&self, [x, y, w, h]: Rect) -> Rect {
+        let s = self.scale();
         let mut r = self.top([x, y, w, h]);
-        r[1] = (r[1] as i32 + (self.img.height() as i32 - self.top([0, 1600, 1, 1])[1] as i32) / 2)
-            .max(0) as u32;
+        let ch = self.viewport[3] as i32;
+        let ref_h = (1600. * s).round() as i32;
+        r[1] = (r[1] as i32 + (ch - ref_h) / 2).max(0) as u32;
         r
     }
 
@@ -95,37 +201,40 @@ impl View<'_> {
         let mut start = 1290.5 - 76. - step * (n - 1) as f32 / 2.;
         // Spacing changes when the deck or a contact changes hand capacity.
         let [x0, y0, w, h] = self.bottom([432, y + 7, 1710, 138]);
-        let is_card = |x: u32| {
-            (y0..y0 + h)
-                .step_by(3)
-                .filter(|&yy| {
-                    let p = self.img.get_pixel(x, yy);
-                    p[0].min(p[1]).min(p[2]) > 183
-                })
-                .count() as u32
-                * 5
-                > h
-        };
-        if let (Some(left), Some(right)) = (
-            (x0..x0 + w).find(|&x| is_card(x)),
-            (x0..x0 + w).rev().find(|&x| is_card(x)),
-        ) {
-            let unit = 1710. / w as f32;
-            let first = 432. + (left - x0) as f32 * unit;
-            let width = (right + 1 - left) as f32 * unit;
-            if (first + width / 2. - 1290.).abs() < 24. && (first - start).abs() > 4. {
-                let spacing = (width - 152.) / (n.max(2) - 1) as f32;
-                if (78.0..=178.).contains(&spacing) && (spacing - step).abs() < 22. {
-                    start = first;
-                    step = spacing;
+        if w > 0 && h > 0 && x0 + w <= self.img.width() && y0 + h <= self.img.height() {
+            let is_card = |x: u32| {
+                (y0..y0 + h)
+                    .step_by(3)
+                    .filter(|&yy| {
+                        let p = self.img.get_pixel(x, yy);
+                        p[0].min(p[1]).min(p[2]) > 183
+                    })
+                    .count() as u32
+                    * 5
+                    > h
+            };
+            if let (Some(left), Some(right)) = (
+                (x0..x0 + w).find(|&x| is_card(x)),
+                (x0..x0 + w).rev().find(|&x| is_card(x)),
+            ) {
+                let unit = 1710. / w as f32;
+                let first = 432. + (left - x0) as f32 * unit;
+                let width = (right + 1 - left) as f32 * unit;
+                if (first + width / 2. - 1290.).abs() < 24. && (first - start).abs() > 4. {
+                    let spacing = (width - 152.) / (n.max(2) - 1) as f32;
+                    if (78.0..=178.).contains(&spacing) && (spacing - step).abs() < 22. {
+                        start = first;
+                        step = spacing;
+                    }
                 }
             }
         }
+        let mut dark: Vec<(u32, u32)> = Vec::with_capacity(256);
         for i in 0..n {
-            let x = (start + i as f32 * step).round() as u32;
+            let x = (start + i as f32 * step).round().max(0.0) as u32;
             let mut found = None;
             for dy in [90, 0, 23] {
-                let cx = if dy > 0 { x - 9 } else { x };
+                let cx = if dy > 0 { x.saturating_sub(9) } else { x };
                 let cy = y - dy;
                 let region = self.bottom([cx + 1, cy + 4, 62, 48]);
                 let [px, py, w, h] = region;
@@ -170,7 +279,7 @@ impl View<'_> {
                 if eh * 2 < h {
                     continue;
                 }
-                let mut dark = vec![];
+                dark.clear();
                 let mut bright = 0;
                 for a in x_start..x_start + ew {
                     for b in y_start..h {
@@ -194,34 +303,18 @@ impl View<'_> {
                     continue;
                 }
                 let mut feature = [0f32; 80];
-                for (a, b) in dark {
+                for &(a, b) in &dark {
                     let col = ((a - xmin + 1) * 8 - 1) / width;
                     let row = ((b - ymin + 1) * 10 - 1) / height;
                     let size = ((col + 1) * width / 8 - col * width / 8)
                         * ((row + 1) * height / 10 - row * height / 10);
                     feature[(row * 8 + col) as usize] += 16. / size.max(1) as f32;
                 }
-                let mut best = (f32::MAX, 0u8);
-                let mut second = f32::MAX;
-                for (rank, rw, pattern) in GLYPHS {
-                    let error = pattern
-                        .chars()
-                        .zip(feature)
-                        .map(|(a, b)| (a.to_digit(16).unwrap() as f32 - b).abs())
-                        .sum::<f32>()
-                        / 80.
-                        + (width as f32 * 57. / std_w.max(1) as f32 - rw as f32).abs() * 0.19;
-                    if error < best.0 {
-                        second = best.0;
-                        best = (error, rank)
-                    } else {
-                        second = second.min(error)
-                    }
-                }
-                let rank = if width * 100 < ew * 27 && best.1 == 11 {
+                let (best_err, second, best_rank) = match_glyph_rank(&feature, width, std_w);
+                let rank = if width * 100 < ew * 27 && best_rank == 11 {
                     11
-                } else if best.0 < 3.3 && second - best.0 > 0.4 {
-                    best.1
+                } else if best_err < 3.3 && second - best_err > 0.4 {
+                    best_rank
                 } else {
                     let ocr_rect = [px + x_start, py + y_start, ew, eh];
                     let label = self.ocr.line(self.img, ocr_rect);
@@ -237,6 +330,9 @@ impl View<'_> {
                     continue;
                 }
                 let [xx, yy, ww, hh] = self.bottom([cx + 40, cy + 76, 72, 78]);
+                if ww == 0 || hh == 0 || xx + ww > self.img.width() || yy + hh > self.img.height() {
+                    continue;
+                }
                 let mut votes = [0u32; 4];
                 for a in xx..xx + ww {
                     for b in yy..yy + hh {
@@ -273,7 +369,7 @@ impl View<'_> {
             }
             if found.is_none() {
                 for dy in [90, 23, 0] {
-                    let cx = if dy > 0 { x - 9 } else { x };
+                    let cx = if dy > 0 { x.saturating_sub(9) } else { x };
                     let cy = y - dy;
                     let mut card = if self.is_stone_card(cx, cy) {
                         Card {
@@ -501,27 +597,11 @@ impl View<'_> {
                 * ((row + 1) * height / 10 - row * height / 10);
             feature[(row * 8 + col) as usize] += 16. / size.max(1) as f32;
         }
-        let mut best = (f32::MAX, 0u8);
-        let mut second = f32::MAX;
-        for (rank, rw, pattern) in GLYPHS {
-            let error = pattern
-                .chars()
-                .zip(feature)
-                .map(|(a, b)| (a.to_digit(16).unwrap() as f32 - b).abs())
-                .sum::<f32>()
-                / 80.
-                + (width as f32 * 57. / std_w.max(1) as f32 - rw as f32).abs() * 0.19;
-            if error < best.0 {
-                second = best.0;
-                best = (error, rank);
-            } else {
-                second = second.min(error);
-            }
-        }
-        let rank = if width * 100 < ew * 27 && best.1 == 11 {
+        let (best_err, second, best_rank) = match_glyph_rank(&feature, width, std_w);
+        let rank = if width * 100 < ew * 27 && best_rank == 11 {
             11
-        } else if best.0 < 3.3 && second - best.0 > 0.4 {
-            best.1
+        } else if best_err < 3.3 && second - best_err > 0.4 {
+            best_rank
         } else {
             let ocr_rect = [px + x_start, py + y_start, ew, eh];
             let label = self.ocr.line(self.img, ocr_rect);
@@ -590,27 +670,23 @@ pub fn identify(lib: &Library, kind: &str, f: &[u8]) -> Option<&'static str> {
     if let Some(n) = lib.identify(kind, f) {
         return Some(n);
     }
-    let gray_buf: Vec<u8>;
-    let gray = if f.len() == 288 {
-        gray_buf = f
-            .chunks_exact(3)
-            .map(|c| ((c[0] as u16 + c[1] as u16 + c[2] as u16) / 3) as u8)
-            .collect();
-        gray_buf.as_slice()
+    let mut gray_buf = [0u8; 96];
+    let gray: &[u8] = if f.len() == 288 {
+        for (dst, c) in gray_buf.iter_mut().zip(f.chunks_exact(3)) {
+            *dst = ((c[0] as u16 + c[1] as u16 + c[2] as u16) / 3) as u8;
+        }
+        &gray_buf
     } else {
         f
     };
+    let want_seal = kind == "seal";
     let mut best = (f32::MAX, "");
     let mut second = f32::MAX;
-    for (n, s) in KNOWN {
-        if (kind == "seal") != SEALS.contains(&n) {
+    for &(n, is_seal, ref template) in decoded_known() {
+        if want_seal != is_seal {
             continue;
         }
-        let template: Vec<_> = s
-            .chars()
-            .map(|c| c.to_digit(16).unwrap() as u8 * 16)
-            .collect();
-        let d = distance(&template, gray);
+        let d = distance(template, gray);
         if d < best.0 {
             if best.1 != n {
                 second = best.0

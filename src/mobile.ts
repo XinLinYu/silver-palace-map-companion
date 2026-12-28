@@ -25,8 +25,12 @@ import {
   renderNativeMedallionHtml,
   setPackAssetRevision,
 } from './markerVisuals';
-import { getElevationShortLabel } from './elevation';
-import { buildMarkerStaticHaystack } from './searchMatch';
+import { getElevationShortLabel, resolveMarkerElevation } from './elevation';
+import {
+  buildMarkerSearchIndex,
+  queryMarkerSearchIndex,
+  type MarkerSearchIndexEntry,
+} from './searchMatch';
 import type {
   ActiveMapView,
   ElevationLevel,
@@ -55,6 +59,9 @@ interface LiveUpdate {
   notesRemove?: string[];
   route?: RoutePlan | null;
   navigation?: NavigationStatePayload;
+  theme?: string;
+  accent?: string;
+  locale?: string;
 }
 
 function pointInPolygon(lat: number, lng: number, poly: [number, number][]): boolean {
@@ -90,8 +97,11 @@ let pack: PackData;
 let generation = 0;
 let lookup = new Map<string, MarkerRecord>();
 let itemLabelById = new Map<string, string>();
+let itemTotalById = new Map<string, number>();
+let orderedCategories: PackData['categories'] = [];
 let districtNames: string[] = [];
-let haystackById = new Map<string, string>();
+let searchIndex: MarkerSearchIndexEntry[] = [];
+let searchMatches: MarkerRecord[] = [];
 let collected = new Set<string>();
 let remainingCrystalTotal = 0;
 let deferred: Record<string, string> = {};
@@ -134,6 +144,7 @@ let sheetSelects: CustomSelect[] = [];
 let routeDistrictsSelect: CustomSelect | null = null;
 let lastToolsKey = '';
 let searchTimer: number | null = null;
+let reconnectTimer: number | null = null;
 let sheetAnimTimer: number | null = null;
 let toastTimer: number | null = null;
 let lightboxCloseTimer: number | null = null;
@@ -384,11 +395,17 @@ async function toggleMarkerCollected(marker: MarkerRecord, allowUndo: boolean) {
           ? t('toast.markedCollected', { name: displayName })
           : t('toast.markedUncollected', { name: displayName }),
         async () => {
-          await postApi('/api/marker/collected', {
-            id: marker.id,
-            collected: !nextState,
-            restoreDeferredReason: nextState && prevReason !== undefined ? prevReason : null,
-          });
+          try {
+            await postApi('/api/marker/collected', {
+              id: marker.id,
+              collected: !nextState,
+              restoreDeferredReason: nextState && prevReason !== undefined ? prevReason : null,
+            });
+          } catch (undoErr) {
+            if (String(undoErr) !== 'Error: unauthorized') {
+              showPhoneToast(t('run.error'));
+            }
+          }
         },
       );
     }
@@ -570,24 +587,23 @@ function replaySheetEnter() {
   }, 240);
 }
 
-function renderMobileFilterContent(): string {
-  const loc = getResolvedLocale();
-  const itemTotal = new Map<string, number>();
+function computeItemCollectedCounts(): Map<string, number> {
   const itemCollected = new Map<string, number>();
-  for (const m of pack.markers) {
-    itemTotal.set(m.itemId, (itemTotal.get(m.itemId) ?? 0) + 1);
-    if (collected.has(m.id)) {
+  for (const id of collected) {
+    const m = lookup.get(id);
+    if (m) {
       itemCollected.set(m.itemId, (itemCollected.get(m.itemId) ?? 0) + 1);
     }
   }
+  return itemCollected;
+}
 
-  const orderedCats = [...pack.categories].sort((a, b) => {
-    const ia = CATEGORY_DISPLAY_ORDER.indexOf(a.id as (typeof CATEGORY_DISPLAY_ORDER)[number]);
-    const ib = CATEGORY_DISPLAY_ORDER.indexOf(b.id as (typeof CATEGORY_DISPLAY_ORDER)[number]);
-    return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
-  });
+function renderMobileFilterContent(): string {
+  const loc = getResolvedLocale();
+  const itemTotal = itemTotalById;
+  const itemCollected = computeItemCollectedCounts();
 
-  const groupsHtml = orderedCats
+  const groupsHtml = orderedCategories
     .map((cat) => {
       const activeItems = cat.items.filter((it) => (itemTotal.get(it.id) ?? 0) > 0);
       if (activeItems.length === 0) return '';
@@ -679,15 +695,8 @@ function patchMobileFilterInPlace(): boolean {
   if (hideInput) hideInput.checked = hideCollected;
 
   const loc = getResolvedLocale();
-  const itemTotal = new Map<string, number>();
-  const itemCollected = new Map<string, number>();
-  for (let i = 0; i < pack.markers.length; i++) {
-    const m = pack.markers[i];
-    itemTotal.set(m.itemId, (itemTotal.get(m.itemId) ?? 0) + 1);
-    if (collected.has(m.id)) {
-      itemCollected.set(m.itemId, (itemCollected.get(m.itemId) ?? 0) + 1);
-    }
-  }
+  const itemTotal = itemTotalById;
+  const itemCollected = computeItemCollectedCounts();
 
   const escAttr = (val: string) =>
     typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
@@ -829,13 +838,15 @@ function renderMobileRouteContent(): { html: string; isForm: boolean } {
     return { html: body, isForm: false };
   }
 
-  const leftMarkers = pack.markers.filter((m) => !collected.has(m.id));
+  const hasPendingLeft =
+    routeOptions.mode !== 'shortest' &&
+    pack.markers.some((m) => !collected.has(m.id) && m.crystal?.status === 'pending');
   const body = `
     ${errHtml}
     <div class="sp-select" data-sp-select="mode"></div>
     ${routeOptions.mode === 'shortest' ? '' : `<label class="phone-route-limit">${html(t('run.limit'))}<input type="number" name="limit" min="0" value="${routeOptions.limit}"></label>`}
     ${
-      routeOptions.mode !== 'shortest' && leftMarkers.some((m) => m.crystal?.status === 'pending')
+      hasPendingLeft
         ? `<label class="phone-route-check"><input type="checkbox" name="exclude" ${routeOptions.excludePending ? 'checked' : ''}>${html(t('run.exclude'))}</label>`
         : ''
     }
@@ -945,6 +956,10 @@ function mountMobileRouteSelects() {
 
 async function runMobileRouteAction(action: string) {
   if (routeBusy) return;
+  const limitInput = sheet.querySelector<HTMLInputElement>('input[name="limit"]');
+  if (limitInput && pack) {
+    routeOptions.limit = Math.max(0, Math.min(pack.markers.length, Math.trunc(Number(limitInput.value) || 0)));
+  }
   const opts: RouteOptions = {
     ...routeOptions,
     current: routeScope === 'current',
@@ -1005,7 +1020,7 @@ async function runMobileRouteAction(action: string) {
   if (page === 'route') showSheet('route');
 }
 
-function showSheet(next: string) {
+function showSheet(next: string, opts?: { keepRoutePreview?: boolean }) {
   const prevPage = page;
   const samePage = prevPage === next;
   const savedScroll = samePage ? sheet.scrollTop : 0;
@@ -1014,6 +1029,10 @@ function showSheet(next: string) {
     routeRequestSeq++;
     routeBusy = '';
     routeError = '';
+    if (!opts?.keepRoutePreview && routePreview) {
+      routePreview = null;
+      syncMapRoute();
+    }
   }
   page = next;
   sheet.hidden = !page;
@@ -1047,8 +1066,8 @@ function showSheet(next: string) {
   } else if (page === 'search') {
     heading = t('toolbar.searchPlaceholder');
     content =
-      pack.markers
-        .filter((m) => querySet?.has(m.id) && (!hideCollected || !collected.has(m.id)))
+      searchMatches
+        .filter((m) => !hideCollected || !collected.has(m.id))
         .slice(0, 50)
         .map((m) => `<button type="button" data-jump="${html(m.id)}">${title(m)} · ${html(m.id)}</button>`)
         .join('') || `<p>${html(t('run.empty'))}</p>`;
@@ -1150,8 +1169,124 @@ function renderTools() {
 
 document.addEventListener('visibilitychange', () => {
   if (!map) return;
-  map.setPaused(document.visibilityState === 'hidden');
+  const hiddenDoc = document.visibilityState === 'hidden';
+  map.setPaused(hiddenDoc);
+  if (!hiddenDoc && (!connected || !stream || stream.readyState === EventSource.CLOSED)) {
+    void boot();
+  }
 });
+
+window.addEventListener('pagehide', () => {
+  if (reconnectTimer !== null) {
+    window.clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
+  stream?.close();
+  stream = undefined;
+});
+
+function scheduleReconnect(delayMs: number) {
+  if (reconnectTimer !== null) return;
+  reconnectTimer = window.setTimeout(() => {
+    reconnectTimer = null;
+    void boot();
+  }, delayMs);
+}
+
+function runMobileSearch(rawVal: string) {
+  search = rawVal.trim().toLowerCase();
+  if (search) {
+    const res = queryMarkerSearchIndex(searchIndex, search, collected, notes, (m) =>
+      resolveMarkerElevation(m, elevations),
+    );
+    searchMatches = res.matches;
+    querySet = res.matchIdSet;
+  } else {
+    searchMatches = [];
+    querySet = null;
+  }
+}
+
+function rebuildTopBar(preserveSearchValue = false) {
+  const loc = getResolvedLocale();
+  const prevInputVal = preserveSearchValue
+    ? (bar.querySelector<HTMLInputElement>('input')?.value ?? '')
+    : '';
+  const undergroundOpts: Array<{ value: string; label: string; tone: 'underground' }> = [];
+  views = [{ kind: 'surface' }];
+  for (const sc of pack.indoor.scenes) {
+    for (const fl of sc.floors) {
+      const idx = views.length;
+      views.push({ kind: 'indoor', sceneId: sc.id, floorId: fl.id });
+      undergroundOpts.push({
+        value: String(idx),
+        label: localizeDistrict(sc.name, loc) + ' · ' + localizeFloor(fl.label, loc),
+        tone: 'underground',
+      });
+    }
+  }
+  const groups: CustomSelectGroup[] = [
+    {
+      label: t('toolbar.surfaceGroup'),
+      options: [{ value: '0', label: t('toolbar.surfaceMap') }],
+    },
+  ];
+  if (undergroundOpts.length > 0) {
+    groups.push({
+      label: t('toolbar.undergroundGroup'),
+      tone: 'underground',
+      options: undergroundOpts,
+    });
+  }
+
+  viewSelect?.destroy();
+  viewSelect = null;
+  bar.innerHTML = `<input type="search" placeholder="${html(t('toolbar.searchPlaceholder'))}"><div class="sp-select phone-view-select" id="phoneViewSelect"></div>`;
+  const inputEl = bar.querySelector<HTMLInputElement>('input')!;
+  if (prevInputVal) inputEl.value = prevInputVal;
+  const viewHost = bar.querySelector<HTMLElement>('#phoneViewSelect')!;
+  viewSelect = new CustomSelect(viewHost, {
+    ariaLabel: t('toolbar.layerAria'),
+    title: t('toolbar.layerAria'),
+    portal: true,
+    align: 'end',
+    matchTriggerWidth: true,
+    menuMinWidth: 210,
+    onSelect: (val) => {
+      const idx = Number(val);
+      if (Number.isFinite(idx) && views[idx]) {
+        map.setView(views[idx], true, true);
+        showSheet('');
+        closeDetailSheet(true);
+      }
+    },
+  });
+  viewSelect.setOptions(groups, `${generation}:${loc}:${views.length}`);
+  if (map) {
+    displayView(map.getView());
+  } else {
+    viewSelect.setValue('0');
+  }
+
+  inputEl.oninput = (e) => {
+    const rawVal = (e.target as HTMLInputElement).value;
+    if (searchTimer !== null) window.clearTimeout(searchTimer);
+    searchTimer = window.setTimeout(() => {
+      searchTimer = null;
+      runMobileSearch(rawVal);
+      showSheet(search ? 'search' : '');
+      updateMap(false);
+    }, 100);
+  };
+}
+
+function invalidateVisibleRoutePreviewIfNeeded() {
+  if (routePreview && routePreview.options.filter === 'visible') {
+    routePreview = null;
+    routeError = t('run.expired');
+    syncMapRoute();
+  }
+}
 
 document.addEventListener('click', (e) => {
   if (!map) return;
@@ -1170,6 +1305,7 @@ document.addEventListener('click', (e) => {
       if (showAll) hidden.delete(id);
       else hidden.add(id);
     }
+    invalidateVisibleRoutePreviewIfNeeded();
     updateMap();
     return;
   }
@@ -1195,6 +1331,7 @@ document.addEventListener('click', (e) => {
     if (!id) return;
     if (hidden.has(id)) hidden.delete(id);
     else hidden.add(id);
+    invalidateVisibleRoutePreviewIfNeeded();
     updateMap();
     return;
   }
@@ -1244,7 +1381,7 @@ document.addEventListener('click', (e) => {
   if (!btn) return;
   const jump = lookup.get(btn.dataset.jump ?? '');
   if (jump) {
-    showSheet('');
+    showSheet('', { keepRoutePreview: page === 'route' && Boolean(routePreview) });
     map.flyToMarker(jump);
     return;
   }
@@ -1268,6 +1405,7 @@ document.addEventListener('click', (e) => {
     renderTools();
   } else if (a === 'all' || a === 'none') {
     hidden = new Set(a === 'all' ? [] : pack.markers.map((m) => m.itemId));
+    invalidateVisibleRoutePreviewIfNeeded();
     updateMap();
   } else if (a === 'group' || a === 'filterStats') {
     if (a === 'group') grouped = !grouped;
@@ -1387,7 +1525,14 @@ function ingest(data: LiveUpdate) {
   if (data.elevations) elevations = data.elevations;
 
   if (data.route !== undefined) {
+    const prevToken = route?.token;
+    const prevRunning = Boolean(route?.running);
     route = data.route;
+    if (route?.running && routePreview && (route.token !== prevToken || !prevRunning)) {
+      routePreview = null;
+      routeEditing = false;
+      routeError = '';
+    }
     if (route && !routeEditing) {
       routeOptions = { ...route.options };
       routeScope = route.options.current
@@ -1416,7 +1561,27 @@ function ingest(data: LiveUpdate) {
     map.setNavigationState(nav);
   }
 
+  if (data.theme && document.documentElement.dataset.theme !== data.theme) {
+    document.documentElement.dataset.theme = data.theme;
+  }
+  if (data.accent && document.documentElement.dataset.accent !== data.accent) {
+    document.documentElement.dataset.accent = data.accent;
+  }
+  if (data.locale) {
+    const prevLoc = getResolvedLocale();
+    void loadLocalePreference(data.locale).then(() => {
+      if (!pack || getResolvedLocale() === prevLoc) return;
+      rebuildTopBar(true);
+      status.textContent = t(activePose ? 'run.live' : 'run.lost');
+      lastToolsKey = '';
+      renderTools();
+      if (selected) renderDetailSheet();
+      if (page) showSheet(page);
+    });
+  }
+
   if (collectedChanged || deferredChanged || notesChanged || data.elevations) {
+    if (search) runMobileSearch(search);
     updateMap(true);
   }
   if (collectedChanged || deferredChanged || notesChanged || data.elevations || navChanged) {
@@ -1431,6 +1596,10 @@ function ingest(data: LiveUpdate) {
 
 async function boot() {
   if (booting) return;
+  if (reconnectTimer !== null) {
+    window.clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
   booting = true;
   stream?.close();
   connected = false;
@@ -1452,98 +1621,44 @@ async function boot() {
     }
     if (!res.ok) throw Error();
     const data = await res.json();
+    const sameGenerationReconnect = Boolean(map && pack && generation === data.generation);
+    const prevLoc = getResolvedLocale();
     await loadLocalePreference(data.locale);
-    const loc = getResolvedLocale();
+    const locChanged = getResolvedLocale() !== prevLoc;
     document.documentElement.dataset.theme = data.theme;
     document.documentElement.dataset.accent = data.accent;
-    pack = data.pack;
-    generation = data.generation;
-    setPackAssetRevision(String(generation));
-    lookup = new Map(pack.markers.map((m) => [m.id, m]));
-    itemLabelById = new Map();
-    for (const c of pack.categories) {
-      for (const it of c.items) itemLabelById.set(it.id, it.name);
-    }
-    districtNames = [
-      ...new Set([
-        ...pack.regions.map((r) => r.name),
-        ...pack.markers.filter((m) => !m.indoor).map((m) => m.resolvedRegion),
-      ]),
-    ];
-    haystackById = new Map(pack.markers.map((m) => [m.id, buildMarkerStaticHaystack(m)]));
-    recomputeRemainingCrystals();
-    views = [{ kind: 'surface' }];
-    const undergroundOpts: Array<{ value: string; label: string; tone: 'underground' }> = [];
-    for (const sc of pack.indoor.scenes) {
-      for (const fl of sc.floors) {
-        const idx = views.length;
-        views.push({ kind: 'indoor', sceneId: sc.id, floorId: fl.id });
-        undergroundOpts.push({
-          value: String(idx),
-          label: localizeDistrict(sc.name, loc) + ' · ' + localizeFloor(fl.label, loc),
-          tone: 'underground',
-        });
+
+    if (!sameGenerationReconnect) {
+      pack = data.pack;
+      generation = data.generation;
+      setPackAssetRevision(String(generation));
+      lookup = new Map(pack.markers.map((m) => [m.id, m]));
+      itemLabelById = new Map();
+      for (const c of pack.categories) {
+        for (const it of c.items) itemLabelById.set(it.id, it.name);
       }
-    }
-    const groups: CustomSelectGroup[] = [
-      {
-        label: t('toolbar.surfaceGroup'),
-        options: [{ value: '0', label: t('toolbar.surfaceMap') }],
-      },
-    ];
-    if (undergroundOpts.length > 0) {
-      groups.push({
-        label: t('toolbar.undergroundGroup'),
-        tone: 'underground',
-        options: undergroundOpts,
+      itemTotalById = new Map();
+      for (let i = 0; i < pack.markers.length; i++) {
+        const itemId = pack.markers[i].itemId;
+        itemTotalById.set(itemId, (itemTotalById.get(itemId) ?? 0) + 1);
+      }
+      orderedCategories = [...pack.categories].sort((a, b) => {
+        const ia = CATEGORY_DISPLAY_ORDER.indexOf(a.id as (typeof CATEGORY_DISPLAY_ORDER)[number]);
+        const ib = CATEGORY_DISPLAY_ORDER.indexOf(b.id as (typeof CATEGORY_DISPLAY_ORDER)[number]);
+        return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
       });
+      districtNames = [
+        ...new Set([
+          ...pack.regions.map((r) => r.name),
+          ...pack.markers.filter((m) => !m.indoor).map((m) => m.resolvedRegion),
+        ]),
+      ];
+      searchIndex = buildMarkerSearchIndex(pack.markers);
+      recomputeRemainingCrystals();
+      rebuildTopBar(false);
+    } else if (locChanged) {
+      rebuildTopBar(true);
     }
-
-    viewSelect?.destroy();
-    viewSelect = null;
-    bar.innerHTML = `<input type="search" placeholder="${html(t('toolbar.searchPlaceholder'))}"><div class="sp-select phone-view-select" id="phoneViewSelect"></div>`;
-    const viewHost = bar.querySelector<HTMLElement>('#phoneViewSelect')!;
-    viewSelect = new CustomSelect(viewHost, {
-      ariaLabel: t('toolbar.layerAria'),
-      title: t('toolbar.layerAria'),
-      portal: true,
-      align: 'end',
-      matchTriggerWidth: true,
-      menuMinWidth: 210,
-      onSelect: (val) => {
-        const idx = Number(val);
-        if (Number.isFinite(idx) && views[idx]) {
-          map.setView(views[idx], true, true);
-          showSheet('');
-          closeDetailSheet(true);
-        }
-      },
-    });
-    viewSelect.setOptions(groups, `${generation}:${loc}:${views.length}`);
-    viewSelect.setValue('0');
-
-    bar.querySelector('input')!.oninput = (e) => {
-      const rawVal = (e.target as HTMLInputElement).value;
-      if (searchTimer !== null) window.clearTimeout(searchTimer);
-      searchTimer = window.setTimeout(() => {
-        searchTimer = null;
-        search = rawVal.trim().toLowerCase();
-        if (search) {
-          const matches = new Set<string>();
-          for (const [id, hay] of haystackById) {
-            const customNote = notes[id]?.toLowerCase() ?? '';
-            if (hay.includes(search) || (customNote && customNote.includes(search))) {
-              matches.add(id);
-            }
-          }
-          querySet = matches;
-        } else {
-          querySet = null;
-        }
-        showSheet(search ? 'search' : '');
-        updateMap(false);
-      }, 100);
-    };
 
     if (!map) {
       hidden = new Set(data.hidden);
@@ -1583,25 +1698,42 @@ async function boot() {
       map.setFollowLocked(true);
     }
 
-    showSheet('');
-    closeDetailSheet(true);
-    querySet = null;
-    search = '';
-    map.setPack(pack);
+    if (!sameGenerationReconnect) {
+      showSheet('');
+      closeDetailSheet(true);
+      routePreview = null;
+      routeBusy = '';
+      routeError = '';
+      routeRequestSeq++;
+      querySet = null;
+      searchMatches = [];
+      search = '';
+      map.setPack(pack);
+      syncMapRoute();
+    } else if (locChanged) {
+      if (selected) renderDetailSheet();
+      if (page) showSheet(page);
+    }
     map.setPoseUnavailable(true);
     renderTools();
     stream = new EventSource('/events');
-    stream.onmessage = (e) => ingest(JSON.parse(e.data));
+    stream.onmessage = (e) => {
+      try {
+        ingest(JSON.parse(e.data));
+      } catch {
+        // Ignore malformed SSE chunks
+      }
+    };
     stream.onerror = () => {
       connected = false;
       status.textContent = t('run.offline');
       status.classList.remove('live');
       map.setPoseUnavailable(true);
-      if (stream?.readyState === EventSource.CLOSED) window.setTimeout(boot, 2000);
+      if (stream?.readyState === EventSource.CLOSED) scheduleReconnect(2000);
     };
   } catch {
     status.textContent = t('run.offline');
-    window.setTimeout(boot, 2500);
+    scheduleReconnect(2500);
   } finally {
     booting = false;
   }

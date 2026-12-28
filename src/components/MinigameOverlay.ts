@@ -25,6 +25,11 @@ export class MinigameOverlay {
   private rootEl!: HTMLElement;
   private statusBarEl!: HTMLElement;
   private annLayerEl!: HTMLElement;
+  private lastCompact: boolean | null = null;
+  private lastStatusHtml = '';
+  private lastAnnHtml = '';
+  private lastIsAlert: boolean | null = null;
+  private lastStatusHidden: boolean | null = null;
   private payload: MinigameOverlayPayload = {
     active: false,
     game: 'coffee',
@@ -44,7 +49,21 @@ export class MinigameOverlay {
     document.documentElement.classList.add('minigame-window-mode');
     document.body.classList.add('minigame-window-mode');
     this.mountShell();
+    window.addEventListener('resize', () => this.updateCompactClass());
     void this.init();
+  }
+
+  private updateCompactClass(): void {
+    const [, , cw, ch] = this.payload.clientRect;
+    const compact =
+      window.innerWidth < 960 ||
+      window.innerHeight < 560 ||
+      (cw > 0 && cw < 1100) ||
+      (ch > 0 && ch < 620);
+    if (compact !== this.lastCompact) {
+      this.lastCompact = compact;
+      this.rootEl?.classList.toggle('is-compact', compact);
+    }
   }
 
   private mountShell(): void {
@@ -101,51 +120,79 @@ export class MinigameOverlay {
   private render(): void {
     const p = this.payload;
     if (!p.active) {
-      this.rootEl.hidden = true;
-      this.annLayerEl.innerHTML = '';
+      if (!this.rootEl.hidden) this.rootEl.hidden = true;
+      if (this.lastAnnHtml !== '') {
+        this.annLayerEl.innerHTML = '';
+        this.lastAnnHtml = '';
+      }
       return;
     }
 
-    this.rootEl.hidden = false;
+    if (this.rootEl.hidden) this.rootEl.hidden = false;
+    this.updateCompactClass();
     const isAlert = Boolean(p.stopReason);
-    this.statusBarEl.hidden = p.game === 'redvine' && !isAlert;
-    const isAuto = p.mode === 'autoExecute';
-    const paused = isAlert && p.phaseLabel === '已暂停';
-    const modeLabel = isAlert
-      ? t(paused ? 'minigame.coffee.paused' : 'minigame.overlayAlertBadge')
-      : isAuto
-        ? t('minigame.modeAutoShort')
-        : t('minigame.modeHintShort');
-    const summaryText = isAlert ? (p.stopReason ?? p.summary) : p.summary;
-    const stopHint = isAlert
-      ? t('minigame.overlayAlertDismiss')
-      : isAuto
-        ? t('minigame.overlayStopHintAuto', {
-            toggle: p.hotkeyToggle,
-            stop: p.hotkeyStop,
-          })
-        : t('minigame.overlayStopHintVisual', { toggle: p.hotkeyToggle });
+    const statusHidden = p.game === 'redvine' && !isAlert;
+    if (statusHidden !== this.lastStatusHidden) {
+      this.lastStatusHidden = statusHidden;
+      this.statusBarEl.hidden = statusHidden;
+    }
+    if (!statusHidden) {
+      const isAuto = p.mode === 'autoExecute';
+      const paused = isAlert && p.phaseLabel === '已暂停';
+      const modeLabel = isAlert
+        ? t(paused ? 'minigame.coffee.paused' : 'minigame.overlayAlertBadge')
+        : isAuto
+          ? t('minigame.modeAutoShort')
+          : t('minigame.modeHintShort');
+      const summaryText = isAlert ? (p.stopReason ?? p.summary) : p.summary;
+      const stopHint = isAlert
+        ? t('minigame.overlayAlertDismiss')
+        : isAuto
+          ? t('minigame.overlayStopHintAuto', {
+              toggle: p.hotkeyToggle,
+              stop: p.hotkeyStop,
+            })
+          : t('minigame.overlayStopHintVisual', { toggle: p.hotkeyToggle });
 
-    this.statusBarEl.classList.toggle('is-alert', isAlert);
-    this.statusBarEl.innerHTML = `
+      if (isAlert !== this.lastIsAlert) {
+        this.lastIsAlert = isAlert;
+        this.statusBarEl.classList.toggle('is-alert', isAlert);
+      }
+      const nextStatusHtml = `
       <span class="mg-mode-pill ${isAlert ? 'is-alert' : isAuto ? 'is-auto' : 'is-hint'}">${escapeHtml(modeLabel)}</span>
       <span class="mg-phase-text">${escapeHtml(paused ? t('minigame.gameCoffee') : coffeeText(p.phaseLabel))}</span>
       <span class="mg-summary-text">${escapeHtml(coffeeText(summaryText))}</span>
       <span class="mg-stop-hint">${escapeHtml(stopHint)}</span>
     `;
+      if (nextStatusHtml !== this.lastStatusHtml) {
+        this.lastStatusHtml = nextStatusHtml;
+        this.statusBarEl.innerHTML = nextStatusHtml;
+      }
+    }
 
-    this.annLayerEl.innerHTML = p.annotations
+    let orderSlotIdx = 0;
+    const nextAnnHtml = p.annotations
       .map((ann) => {
         const [x, y, w, h] = ann.normRect;
         const left = `${(x * 100).toFixed(3)}%`;
         const top = `${(y * 100).toFixed(3)}%`;
         const width = `${(w * 100).toFixed(3)}%`;
         const height = `${(h * 100).toFixed(3)}%`;
+        const slotParity =
+          ann.kind === 'order_slot'
+            ? orderSlotIdx++ % 2 === 1
+              ? ' slot-odd'
+              : ' slot-even'
+            : '';
         const badgeHtml = ann.badge
           ? `<span class="mg-ann-badge">${escapeHtml(coffeeText(ann.badge))}</span>`
           : '';
-        return `<div class="mg-ann-box kind-${escapeHtml(ann.kind)} tone-${escapeHtml(ann.tone)}" style="left:${left};top:${top};width:${width};height:${height};">${badgeHtml}</div>`;
+        return `<div class="mg-ann-box kind-${escapeHtml(ann.kind)} tone-${escapeHtml(ann.tone)}${slotParity}" style="left:${left};top:${top};width:${width};height:${height};">${badgeHtml}</div>`;
       })
       .join('');
+    if (nextAnnHtml !== this.lastAnnHtml) {
+      this.lastAnnHtml = nextAnnHtml;
+      this.annLayerEl.innerHTML = nextAnnHtml;
+    }
   }
 }

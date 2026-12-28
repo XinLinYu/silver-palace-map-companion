@@ -335,6 +335,7 @@ Turn your phone or tablet into a dedicated interactive second screen for Silver 
 | `Alt + S` | After opening the in-game map with `M`, align the view and recalibrate your position |
 | `Alt + N` | Find the nearest uncollected item (current district first) and start tracking |
 | `Alt + Q` | Hold to Quick Peek the location photo and passcode for your tracked or nearby item; hides on release (switchable to toggle in Settings) |
+| `Alt + G` / `Alt + F10` | Manually start/stop Minigame Assist (Phase 1: Coffee Workshop; read-only Visual Hint by default, opt-in Auto Execute) / Emergency Stop |
 | `Alt + 1~5` / `Alt + X` | Mark the matching Proximity HUD item collected / undo within 5 seconds |
 | **Hover / click sewer badge** | Hover to preview the entrance photo · Left-click to enter the sewer layer · Right-click to open full size |
 | **Left-click marker** | View notes, 4-digit passcode (one-click copy), crystal rewards, track target, and location photo |
@@ -352,7 +353,9 @@ Turn your phone or tablet into a dedicated interactive second screen for Silver 
 <details>
 <summary><strong>Is this safe for my game account?</strong></summary>
 
-Yes. It strictly follows **0 injection, 0 memory access, 0 decompilation** — it only reads the screen to recognize your minimap, never injects DLLs, never reads game memory, never modifies game files, never opens the game process, and requires no admin rights. All source code is open in this repository.
+This tool strictly follows **0 injection, 0 memory access, 0 decompilation, and 0 target-process handles**, with all source code open for inspection:
+- **Map tracking, Floating Minimap, Proximity HUD, and Minigame "Visual Hint" mode (default)**: 100% read-only screen recognition and overlay hints — zero simulated input, no admin rights required.
+- **Minigame "Auto Execute" mode (off by default, requires explicit risk confirmation)**: uses standard Win32 `SendInput` only, which may still violate online game Terms of Service or trigger anti-cheat heuristics — use strictly at your own discretion. If the game runs elevated, Windows UIPI blocks input automatically (this companion never attempts to bypass OS privilege boundaries).
 </details>
 
 <details>

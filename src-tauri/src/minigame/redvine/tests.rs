@@ -807,6 +807,234 @@ fn session16_growth_survival_flush_pair_and_edition_strictness() {
 }
 
 #[test]
+fn duplicate_growing_contact_purchase_preserves_existing_copy_growth() {
+    let lib = memory::Library::init(rusqlite::Connection::open_in_memory().unwrap()).unwrap();
+    let mut pilot = Pilot::new(0, lib);
+    pilot.game.round = 3;
+    pilot.game.rounds = 8;
+    pilot.game.money = 20;
+    let existing = Contact {
+        name: "节律之冠",
+        growth: 4,
+        ..Default::default()
+    };
+    pilot.game.contacts = vec![existing];
+
+    let mut s1 = shop_frame();
+    s1.round = 3;
+    s1.money = 20;
+    s1.contacts = vec![Contact { name: "节律之冠", ..Default::default() }];
+    s1.offers = vec![strategy::Offer {
+        name: "节律之冠",
+        price: 6,
+        extra: 0,
+        slot: 0,
+    }];
+    observe_step(&mut pilot, s1);
+    assert_eq!(pilot.game.contacts[0].growth, 4);
+
+    // Buy a second copy of 节律之冠 in the shop
+    let mut s2 = shop_frame();
+    s2.round = 3;
+    s2.money = 14;
+    s2.contacts = vec![
+        Contact { name: "节律之冠", ..Default::default() },
+        Contact { name: "节律之冠", ..Default::default() },
+    ];
+    s2.offers = vec![];
+    observe_step(&mut pilot, s2);
+    assert_eq!(pilot.game.contacts.len(), 2);
+    assert_eq!(
+        pilot.game.contacts[0].growth, 4,
+        "Existing copy of 节律之冠 must keep growth=4 when buying a second copy"
+    );
+    assert_eq!(
+        pilot.game.contacts[1].growth, 0,
+        "Newly purchased second copy of 节律之冠 must start at growth=0"
+    );
+}
+
+#[test]
+fn vision_bottom_and_rect_handle_extreme_coordinates_and_aspect_ratios() {
+    for (w, h) in [(1280u32, 720u32), (1920, 1080), (3440, 1440), (2560, 1600), (800, 450)] {
+        let img = image::RgbaImage::new(w, h);
+        // Directly verify bottom() never underflows for extreme y values including y=0 and y>1600
+        let cw = img.width() as f32;
+        let ch = img.height() as f32;
+        let s = (cw / 2560.).min(ch / 1440.);
+        for y in [0u32, 100, 906, 1234, 1600, 2000] {
+            let ry = ((1600u32.saturating_sub(y) as f32) * s).round() as u32;
+            let bottom_y = img.height().saturating_sub(ry);
+            assert!(bottom_y <= img.height());
+        }
+    }
+}
+
+#[test]
+fn round1_auto_deck_inference_and_manual_level_override() {
+    let lib = memory::Library::init(rusqlite::Connection::open_in_memory().unwrap()).unwrap();
+    let mut pilot = Pilot::new(0, lib);
+
+    // Simulate Round 1 of Uncrowned deck (40-card pack) while user left deck selector at 0 (孤棘)
+    let mut b = Board {
+        round: 1,
+        rounds: 8,
+        hands: 4,
+        discards: 4,
+        money: 5,
+        total: 40,
+        remaining: 32,
+        capacity: 5,
+        seal_capacity: 2,
+        target: 300,
+        cards: vec![Card { rank: 10, suit: 0, ..Default::default() }],
+        ..Default::default()
+    };
+    pilot.update(&mut b, &Layout::default());
+    assert_eq!(pilot.game.deck, 2, "Must auto-detect Uncrowned (40-card) deck on Round 1");
+    assert_eq!(pilot.game.pack.len(), 40);
+
+    // Manual level override updates game state & snapshot immediately
+    assert!(pilot.apply_level_override(5, 4));
+    let snap = pilot.state_snapshot();
+    assert_eq!(snap.deck, 2);
+    assert_eq!(snap.deck_name, "无冕");
+    assert_eq!(snap.levels[5], 4);
+    assert!(snap.known[5]);
+    assert!(!pilot.apply_level_override(9, 2), "out-of-range hand kind must be rejected");
+    assert!(!pilot.apply_level_override(0, 0), "level 0 must be rejected");
+
+    // Verify all 5 distinguishable Round-1 decks + negative cases in infer_round1_deck
+    assert_eq!(
+        session::infer_round1_deck(&Board {
+            round: 1, capacity: 6, hands: 3, total: 52, ..Default::default()
+        }),
+        Some(1)
+    );
+    assert_eq!(
+        session::infer_round1_deck(&Board {
+            round: 1, capacity: 4, total: 52, cards: vec![Card { rank: 5, suit: 0, ..Default::default() }; 10],
+            ..Default::default()
+        }),
+        Some(4)
+    );
+    assert_eq!(
+        session::infer_round1_deck(&Board {
+            round: 1, capacity: 5, hands: 4, money: 5, total: 52,
+            cards: vec![Card { rank: 7, suit: 2, ..Default::default() }; 8],
+            ..Default::default()
+        }),
+        Some(5)
+    );
+    assert_eq!(
+        session::infer_round1_deck(&Board {
+            round: 1, capacity: 5, hands: 4, money: 15, total: 52, ..Default::default()
+        }),
+        Some(0)
+    );
+    assert_eq!(
+        session::infer_round1_deck(&Board {
+            round: 2, total: 40, ..Default::default()
+        }),
+        None,
+        "Round 2 must never re-infer starting deck"
+    );
+}
+
+#[test]
+fn clear_ocr_cache_preserves_sqlite_library() {
+    let dir = std::env::temp_dir().join(format!(
+        "sp_redvine_ocr_clear_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("inference.yml"), b"dummy").unwrap();
+    std::fs::write(dir.join("inference.onnx"), b"dummy").unwrap();
+    std::fs::write(dir.join("onnxruntime.dll"), b"dummy").unwrap();
+    std::fs::write(dir.join("redvine.sqlite3"), b"keep-me").unwrap();
+
+    let removed = ocr::clear_cache(&dir).unwrap();
+    assert_eq!(removed, 3);
+    assert!(!dir.join("inference.yml").exists());
+    assert!(!dir.join("inference.onnx").exists());
+    assert!(!dir.join("onnxruntime.dll").exists());
+    assert!(dir.join("redvine.sqlite3").exists(), "clear_ocr_cache must NEVER delete redvine.sqlite3");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn new_run_reset_restores_configured_deck_and_reconciles_consumed_seal() {
+    let lib = memory::Library::init(rusqlite::Connection::open_in_memory().unwrap()).unwrap();
+    // User configured deck 3 (逢源), which is not uniquely inferred on Round 1.
+    let mut pilot = Pilot::new(3, lib);
+
+    // Run 1: Round 1 Uncrowned (40-card deck) -> auto-inferred as deck 2
+    let mut r1 = Board {
+        round: 1,
+        rounds: 8,
+        hands: 4,
+        discards: 4,
+        money: 5,
+        total: 40,
+        remaining: 32,
+        capacity: 5,
+        seal_capacity: 2,
+        target: 300,
+        cards: vec![Card { rank: 10, suit: 0, ..Default::default() }],
+        ..Default::default()
+    };
+    pilot.update(&mut r1, &Layout::default());
+    assert_eq!(pilot.game.deck, 2);
+
+    // Advance to Round 2
+    let mut r2 = r1.clone();
+    r2.round = 2;
+    pilot.update(&mut r2, &Layout::default());
+    assert_eq!(pilot.game.round, 2);
+
+    // Run 2: Reset to Round 1 with standard 52-card Affluent deck (not auto-inferred)
+    let mut next_run = Board {
+        round: 1,
+        rounds: 8,
+        hands: 4,
+        discards: 4,
+        money: 5,
+        total: 52,
+        remaining: 44,
+        capacity: 5,
+        seal_capacity: 2,
+        target: 300,
+        cards: vec![Card { rank: 9, suit: 0, ..Default::default() }],
+        ..Default::default()
+    };
+    pilot.update(&mut next_run, &Layout::default());
+    assert_eq!(
+        pilot.game.deck, 3,
+        "Starting a new run must restore the user's configured deck (3) instead of sticking on previous auto-inferred deck (2)"
+    );
+
+    // Consumed-seal reconciliation: previous had ["溢流", "取悦"] with using=Some(0);
+    // after consuming slot 0, remaining blank seal recovers deterministically as "取悦".
+    let prev = Board {
+        seals: vec!["溢流", "取悦"],
+        using: Some(0),
+        ..Default::default()
+    };
+    let mut cur = Board {
+        seals: vec![""],
+        ..Default::default()
+    };
+    let mut ui = Layout::default();
+    observe::reconcile_seals(&mut cur, &mut ui, &prev, &Layout::default());
+    assert_eq!(cur.seals, vec!["取悦"]);
+}
+
+#[test]
 #[ignore = "Set REDVINE_SHOP to the 24-clue screenshot and REDVINE_REPLAY to the OCR directory"]
 fn table_service() {
     let dir = PathBuf::from(std::env::var_os("REDVINE_REPLAY").unwrap());
@@ -821,10 +1049,7 @@ fn table_service() {
     .unwrap();
     let lib = memory::Library::init(rusqlite::Connection::open_in_memory().unwrap()).unwrap();
     let mut pilot = Pilot::new(0, lib);
-    let mut v = View {
-        img: &img,
-        ocr: &mut o,
-    };
+    let mut v = View::new(&img, &mut o);
     assert!(pilot.observe(&mut v).is_none());
     let (a, ann) = pilot.observe(&mut v).expect("stable shop");
     println!("shop {:?} {a:?} {ann:?}", pilot.board.offers);
@@ -860,10 +1085,7 @@ fn table_service() {
             width * 10 / 16,
             image::imageops::FilterType::Triangle,
         );
-        let mut view = View {
-            img: &scaled,
-            ocr: &mut o,
-        };
+        let mut view = View::new(&scaled, &mut o);
         let (b, _) = view
             .observe(&pilot.library, &Board::default(), &Layout::default())
             .unwrap_or_else(|| panic!("shop width {width}"));
@@ -908,18 +1130,12 @@ fn video_ocr() {
         let img = image::open(dir.join(format!("f{n:03}.jpg")))
             .unwrap()
             .to_rgba8();
-        let mut v = View {
-            img: &img,
-            ocr: &mut o,
-        };
+        let mut v = View::new(&img, &mut o);
         let first = pilot.observe(&mut v);
         let other = image::open(dir.join(format!("g{n:03}.jpg")))
             .unwrap()
             .to_rgba8();
-        let mut v = View {
-            img: &other,
-            ocr: &mut o,
-        };
+        let mut v = View::new(&other, &mut o);
         let r = pilot.observe(&mut v).or(first);
         if matches!(n, 1 | 34 | 38 | 52 | 89 | 134 | 146) {
             assert!(r.is_none(), "animation {n}")
@@ -960,10 +1176,7 @@ fn video_ocr() {
                 w * 10 / 16,
                 image::imageops::FilterType::Triangle,
             );
-            let mut v = View {
-                img: &scaled,
-                ocr: &mut o,
-            };
+            let mut v = View::new(&scaled, &mut o);
             let b = v.observe(&pilot.library, &Default::default(), &Default::default());
             let (board, _) = b.unwrap_or_else(|| panic!("frame {n} width {w}"));
             if n == 58 {

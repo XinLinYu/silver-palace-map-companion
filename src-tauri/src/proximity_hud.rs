@@ -106,6 +106,28 @@ pub fn default_elevation_detail_tag(level: &str, is_sewer: bool) -> &'static str
     }
 }
 
+/// Zero-allocation elevation level lookup for hot filter paths (routes / HUD scanning).
+#[inline]
+pub fn resolve_marker_elevation_level<'a>(
+    marker: &MarkerRecord,
+    overrides: &'a BTreeMap<String, String>,
+) -> &'a str {
+    if let Some(ov) = overrides.get(&marker.id) {
+        if VALID_ELEVATION_LEVELS.contains(&ov.as_str()) {
+            return ov.as_str();
+        }
+    }
+    if let Some(b) = builtin_elevation_meta().get(&marker.id) {
+        if VALID_ELEVATION_LEVELS.contains(&b.l.as_str()) {
+            return b.l.as_str();
+        }
+    }
+    if marker.item_id == "chest_sky" {
+        return "air";
+    }
+    "unknown"
+}
+
 pub fn resolve_marker_elevation(
     marker: &MarkerRecord,
     overrides: &BTreeMap<String, String>,
@@ -729,6 +751,7 @@ struct PrecomputedHudMeta {
 
 pub struct ProximityEngine {
     motion_states: HashMap<String, MarkerMotionState>,
+    pinned_motion: Option<(String, MarkerMotionState)>,
     last_displayed_ids: HashSet<String>,
     last_marked: Option<QuickUndoEntry>,
     demoted_ids: HashMap<String, u64>,
@@ -751,6 +774,7 @@ impl ProximityEngine {
     pub fn new() -> Self {
         Self {
             motion_states: HashMap::new(),
+            pinned_motion: None,
             last_displayed_ids: HashSet::new(),
             last_marked: None,
             demoted_ids: HashMap::new(),
@@ -911,6 +935,13 @@ impl ProximityEngine {
         }
         self.motion_states
             .retain(|_, st| now_ms.saturating_sub(st.last_seen_ms) <= 60_000);
+        if self
+            .pinned_motion
+            .as_ref()
+            .is_some_and(|(_, st)| now_ms.saturating_sub(st.last_seen_ms) > 60_000)
+        {
+            self.pinned_motion = None;
+        }
     }
 
     pub fn evaluate_hidden(
@@ -1071,6 +1102,8 @@ impl ProximityEngine {
             return self.evaluate_hidden(config, now_ms);
         }
 
+        self.ensure_meta_cache(pack);
+
         // Build persistent pinned tracking card (active even beyond proximity radius)
         let mut pinned_payload: Option<ProximityHudPinnedItem> = None;
         let mut pinned_marker_id_owned: Option<String> = None;
@@ -1105,8 +1138,11 @@ impl ProximityEngine {
                             let d_px = (t_lat - pose.lat).hypot(t_lng - pose.lng);
                             r_frac_pin = d_px / minimap_r;
                             if can_point {
-                                let motion_key = format!("__pin__:{}", pid);
-                                let prev_st = self.motion_states.get(&motion_key).cloned();
+                                let prev_st = self
+                                    .pinned_motion
+                                    .as_ref()
+                                    .filter(|(id, _)| id == pid)
+                                    .map(|(_, st)| st.clone());
                                 let deadzone = if let Some(ref ps) = prev_st {
                                     if ps.deadzone {
                                         r_frac_pin < DEADZONE_EXIT_FRAC
@@ -1129,15 +1165,16 @@ impl ProximityEngine {
                                     smooth,
                                     prev_st.as_ref().map(|s| s.sector_idx),
                                 );
-                                self.motion_states.insert(
-                                    motion_key,
-                                    MarkerMotionState {
-                                        deadzone,
-                                        smoothed_rel_deg: smooth,
-                                        sector_idx: sec,
-                                        last_seen_ms: now_ms,
-                                    },
-                                );
+                                let next_st = MarkerMotionState {
+                                    deadzone,
+                                    smoothed_rel_deg: smooth,
+                                    sector_idx: sec,
+                                    last_seen_ms: now_ms,
+                                };
+                                match &mut self.pinned_motion {
+                                    Some((id, st)) if id == pid => *st = next_st,
+                                    slot => *slot = Some((pid.clone(), next_st)),
+                                }
                                 show_arrow = !deadzone;
                                 rel_deg = (smooth * 10.0).round() / 10.0;
                                 pin_sector_idx = if deadzone { None } else { Some(sec) };
@@ -1155,8 +1192,12 @@ impl ProximityEngine {
                         nav.distance_meters,
                         if pose.in_room { "室内" } else { "查看大地图" },
                     );
-                    let pinned_marker = pack.marker_by_id(pid);
-                    let pinned_warning = pinned_marker.and_then(extract_warning_text);
+                    let pinned_idx = pack.marker_index_by_id(pid);
+                    let pinned_marker = pinned_idx.map(|idx| &pack.markers[idx]);
+                    let pinned_warning = pinned_idx
+                        .and_then(|idx| self.cached_hud_meta.get(idx))
+                        .and_then(|meta| meta.warning_text.clone())
+                        .or_else(|| pinned_marker.and_then(extract_warning_text));
                     let pinned_note = pinned_marker.and_then(|m| {
                         let user_note = progress.notes.get(&m.id).map(String::as_str);
                         extract_note_excerpt(m, user_note, pinned_warning.as_deref())
@@ -1208,7 +1249,6 @@ impl ProximityEngine {
             .map(|p| p.in_proximity)
             .unwrap_or(false);
 
-        self.ensure_meta_cache(pack);
         let momentum_elev = self
             .last_marked_elevation
             .as_ref()

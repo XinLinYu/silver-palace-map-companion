@@ -253,8 +253,12 @@ const tsFiles = [
   'src/components/MiniPill.ts',
   'src/components/ProximityHud.ts',
   'src/components/CollectionPanel.ts',
+  'src/components/MinigamePanel.ts',
+  'src/components/MinigameOverlay.ts',
   'src/components/AlertModal.ts',
   'src/components/WhatsNewModal.ts',
+  'src/i18n/coffee.ts',
+  'src/crystals.ts',
   'src/releaseNotes.ts',
   'src/mobile.ts',
 ];

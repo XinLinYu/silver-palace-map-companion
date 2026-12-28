@@ -76,6 +76,7 @@ export class ProximityHud {
   private lastPinStructureKey = '';
   private lastStructureKey = '';
   private lastUndoKey = '';
+  private lastRedvineRenderKey = '';
   private resizeObserver: ResizeObserver | null = null;
 
   private geom: HudGeometry = {
@@ -183,6 +184,7 @@ export class ProximityHud {
       this.lastPinStructureKey = '';
       this.lastStructureKey = '';
       this.lastUndoKey = '';
+      this.lastRedvineRenderKey = '';
       this.renderSnapshot();
     });
 
@@ -308,31 +310,66 @@ export class ProximityHud {
     const a = this.redvine;
     this.titleEl.textContent = t(a ? 'minigame.gameRedVine' : 'hud.title');
     if (a) {
+      const s = a.score;
+      const rvKey = [
+        getResolvedLocale(),
+        a.action,
+        a.item,
+        a.slot,
+        a.target,
+        a.money,
+        a.round,
+        a.rounds,
+        a.shop ? 1 : 0,
+        a.reason,
+        a.odds ?? '',
+        a.cards,
+        a.alternative,
+        a.applied,
+        a.cost ?? '',
+        a.balance ?? '',
+        a.learned,
+        a.order.join(','),
+        a.cardOrder?.join(',') ?? '',
+        a.cardOrderPoints ?? '',
+        s ? `${s.kind}:${s.chips}:${s.mult}:${s.points}:${s.estimated ? 1 : 0}` : '',
+      ].join('|');
+      if (rvKey === this.lastRedvineRenderKey) {
+        return;
+      }
+      this.lastRedvineRenderKey = rvKey;
+      this.lastPinStructureKey = this.lastStructureKey = this.lastUndoKey = '';
       this.rootEl.classList.add('is-visible');
       this.cardEl.hidden = false;
       this.pinHostEl.hidden = this.undoHostEl.hidden = this.conflictBannerEl.hidden = this.noticeEl.hidden = true;
       this.regionEl.textContent = a.shop ? t('minigame.rv.shop') : a.round ? `${a.round} / ${a.rounds}` : '';
       this.updateHeaderBadge();
       const label = (key: string) => escapeHtml(t(('minigame.rv.' + key) as MessageKey));
-      const s = a.score;
-      const name = a.action === 'sell' ? a.alternative : a.item;
-      const slot = ['wax','contact','sell'].includes(a.action) ? ` #${a.slot+1}` : '';
-      const num = (n: number) => n.toLocaleString(getResolvedLocale(), {maximumFractionDigits: 3});
+      const isSell = a.action === 'sell' || a.action === 'sellSeal';
+      const name = isSell ? a.alternative : a.item;
+      const slot = ['wax', 'contact', 'sell', 'sellSeal'].includes(a.action) ? ` #${a.slot + 1}` : '';
+      const num = (n: number) => n.toLocaleString(getResolvedLocale(), { maximumFractionDigits: 3 });
+      const cardOrderHtml =
+        a.cardOrder && a.cardOrder.length > 0 && a.cardOrderPoints != null
+          ? `<div class="rv-card-order">${escapeHtml(t('minigame.rv.cardOrderHint', { points: num(a.cardOrderPoints) }))}</div>`
+          : '';
       this.listEl.innerHTML = `<div class="rv-advice">
         <strong>${label(a.action)}${slot} ${escapeHtml(name)}</strong>
         ${a.cost != null && a.balance != null ? `<div>${label('cost')} ${a.cost} · ${label('after')} ${a.balance}</div>` : ''}
         ${a.applied ? `<div>${label('updated')} · ${escapeHtml(a.applied)}</div>` : ''}
         ${a.cards ? `<b>${escapeHtml(a.cards)}</b>` : ''}
-        ${a.order.length ? `<b>${a.order.map(i=>i+1).join(' → ')}</b>` : ''}
+        ${a.order.length ? `<b>${a.order.map((i) => i + 1).join(' → ')}</b>` : ''}
+        ${cardOrderHtml}
         ${s ? `<div class="rv-formula"><span>${escapeHtml(t('minigame.rv.type').split('|')[s.kind])} · ${num(s.chips)} × ${num(s.mult)}</span><strong>${s.estimated ? '≈' : ''}${num(s.points)}</strong></div>` : ''}
         ${a.target ? `<div>${label('remaining')} ${num(a.target)}</div>` : ''}
-        ${a.reason ? `<div>${label(a.reason)} ${a.action==='sell' ? escapeHtml(a.item) : ''}${a.odds !== null ? ` ≈${a.odds}%` : ''}</div>` : ''}
-        ${a.alternative && a.action!=='sell' ? `<small>${label('alt')} · ${escapeHtml(a.alternative)}</small>` : ''}
-        ${a.action!=='wait' ? `<small>${label('money')} ${num(a.money)} · ${label('learned')} ${a.learned}</small>` : ''}
+        ${a.reason ? `<div>${label(a.reason)} ${isSell ? escapeHtml(a.item) : ''}${a.odds != null ? ` ≈${a.odds}%` : ''}</div>` : ''}
+        ${a.alternative && !isSell ? `<small>${label('alt')} · ${escapeHtml(a.alternative)}</small>` : ''}
+        ${a.action !== 'wait' ? `<small>${label('money')} ${num(a.money)} · ${label('learned')} ${a.learned} · ${label('altDragHint')}</small>` : `<small>${label('altDragHint')}</small>`}
       </div>`;
       this.syncNativeVisibleHeight(false);
       return;
     }
+    this.lastRedvineRenderKey = '';
     const { visible, pinned, items, regionLabel, undo } = this.snapshot;
     this.rootEl.classList.toggle('is-visible', visible);
     const hasCardBody = Boolean(pinned) || items.length > 0;
@@ -352,6 +389,7 @@ export class ProximityHud {
       this.syncNativeVisibleHeight(false);
       return;
     }
+    this.lastRedvineRenderKey = '';
 
     const structureKey = buildStructureKey(this.snapshot);
     if (structureKey === this.lastStructureKey) {

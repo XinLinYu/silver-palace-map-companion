@@ -501,10 +501,14 @@ fn rgba_to_luma_and_mask(rgba: &RgbaImage, enhance_contrast: bool) -> (GrayImage
         }
         if p_hi > p_lo.saturating_add(10) {
             let span = (p_hi - p_lo) as f32;
-            for i in 0..luma.len() {
-                if mask[i] {
-                    let norm = ((luma[i].saturating_sub(p_lo) as f32) / span).clamp(0.0, 1.0);
-                    luma[i] = (26.0 + norm * 206.0).round() as u8;
+            let mut lut = [0u8; 256];
+            for (v, dst) in lut.iter_mut().enumerate() {
+                let norm = (((v as u8).saturating_sub(p_lo) as f32) / span).clamp(0.0, 1.0);
+                *dst = (26.0 + norm * 206.0).round() as u8;
+            }
+            for (px, &m) in luma.iter_mut().zip(mask.iter()) {
+                if m {
+                    *px = lut[*px as usize];
                 }
             }
         }

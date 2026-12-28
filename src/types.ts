@@ -66,8 +66,45 @@ export interface RedvineAdvice {
   cards: string;
   alternative: string;
   order: number[];
+  cardOrder?: number[];
+  cardOrderPoints?: number | null;
   reason: string;
   learned: number;
+}
+
+export interface RedvineLibraryEntry {
+  name: string;
+  confirmed: boolean;
+  blocked: boolean;
+  detail: string;
+  uses: number;
+}
+
+export interface RedvineContactSummary {
+  name: string;
+  growth: number;
+  extra: number;
+  needsSync: boolean;
+}
+
+export interface RedvineStateSnapshot {
+  deck: number;
+  deckName: string;
+  levels: number[];
+  known: boolean[];
+  remaining: number;
+  total: number;
+  estimated: boolean;
+  round: number;
+  rounds: number;
+  contacts: RedvineContactSummary[];
+}
+
+export interface CoffeeSessionStats {
+  ordersCompleted: number;
+  heatsDone: number;
+  frothTaps: number;
+  retries: number;
 }
 
 export interface MinigameOverlayPayload {
@@ -83,6 +120,7 @@ export interface MinigameOverlayPayload {
   clientRect: [number, number, number, number];
   annotations: OverlayAnnotation[];
   qteTelemetry: QteTelemetry | null;
+  coffeeStats?: CoffeeSessionStats | null;
 }
 
 export interface MinigameOverlayBootstrapPayload {
@@ -100,6 +138,7 @@ export interface MinigameStatusPayload {
   summary: string;
   lastStopReason: string | null;
   privilege: InputPrivilegeStatus;
+  coffeeStats?: CoffeeSessionStats | null;
 }
 
 export interface MinigameDiagnosticResult {
@@ -195,6 +234,10 @@ export interface AppConfig {
   minigameMode?: MinigameRunMode;
   minigameAutoRiskAccepted?: boolean;
   coffeeQteLeadMs?: number;
+  coffeeActionKey?: string;
+  coffeeAutoSelect?: boolean;
+  coffeeAutoHeat?: boolean;
+  coffeeAutoFroth?: boolean;
   redvineDeck?: number;
 }
 
@@ -254,6 +297,10 @@ export interface ConfigPatch {
   minigameMode?: MinigameRunMode;
   minigameAutoRiskAccepted?: boolean;
   coffeeQteLeadMs?: number;
+  coffeeActionKey?: string;
+  coffeeAutoSelect?: boolean;
+  coffeeAutoHeat?: boolean;
+  coffeeAutoFroth?: boolean;
   redvineDeck?: number;
 }
 

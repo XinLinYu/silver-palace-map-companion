@@ -1195,3 +1195,105 @@ fn post_meter_handoff_accepts_same_face_or_same_recipe_without_12s_stall() {
     }
     assert!(twin_started, "Identical twin after feedback + empty Row 1 must start immediately");
 }
+
+#[test]
+fn multi_item_progress_refreshes_timeout_and_occluded_meters_execute_cleanly() {
+    let four_item = Ticket {
+        portrait: [33; 75],
+        items: vec![BeanWine, BaseMilk, SyrupCaramel, ToppingSnow],
+        patience: 80,
+    };
+    let mut flow = CoffeeFlow::default();
+    // Enter directly on Step 2 with 3 items to select; each confirmation takes 1.8s (total 5.4s > 5s)
+    assert_eq!(flow.observe(0, &frame(Step2, &four_item, &[]), see(&four_item)), Ok(Action::Wait));
+    assert_eq!(flow.observe(60, &frame(Step2, &four_item, &[]), see(&four_item)), Ok(Action::Select(BaseMilk)));
+    // Confirmed at 1860ms -> must refresh progress_ms so total > 5000ms does NOT trigger SelectionUnconfirmed
+    assert_eq!(
+        flow.observe(1860, &frame(Step2, &four_item, &[BaseMilk]), see(&four_item)),
+        Ok(Action::Select(SyrupCaramel))
+    );
+    assert_eq!(
+        flow.observe(3660, &frame(Step2, &four_item, &[BaseMilk, SyrupCaramel]), see(&four_item)),
+        Ok(Action::Select(ToppingSnow))
+    );
+    let mut all_sel = frame(Step2, &four_item, &[BaseMilk, SyrupCaramel, ToppingSnow]);
+    all_sel.next_enabled = true;
+    assert_eq!(flow.observe(5460, &all_sel, see(&four_item)), Ok(Action::Next));
+
+    // Step3Heat arrives while top customer portrait is temporarily occluded (q.first == None)
+    let heat_f = empty_order_frame(Step3Heat, &[], false);
+    assert_eq!(flow.observe(5600, &heat_f, Queue::default()), Ok(Action::Wait));
+    assert_eq!(flow.observe(5640, &heat_f, Queue::default()), Ok(Action::Heat));
+    flow.meter_finished(6500);
+
+    // Step4Qte arrives while top customer portrait is still occluded -> ToppingSnow order executes Froth
+    let froth_f = empty_order_frame(Step4Qte, &[], false);
+    assert_eq!(flow.observe(6600, &froth_f, Queue::default()), Ok(Action::Wait));
+    assert_eq!(flow.observe(6640, &froth_f, Queue::default()), Ok(Action::Froth));
+}
+
+#[test]
+fn stray_preselection_auto_deselects_and_milk_base_authorizes_froth() {
+    // Milk-only order (no snow topping) must authorize Step4Qte, and a stray pre-selected
+    // ingredient (SyrupCaramel) must be safely deselected once stable for >= 350ms & >= 3 frames.
+    let milk_order = Ticket {
+        portrait: [55; 75],
+        items: vec![BeanFruity, BaseMilk],
+        patience: 80,
+    };
+    let mut flow = CoffeeFlow::default();
+    assert_eq!(
+        flow.observe(0, &frame(Step2, &milk_order, &[SyrupCaramel]), see(&milk_order)),
+        Ok(Action::Wait)
+    );
+    assert_eq!(
+        flow.observe(60, &frame(Step2, &milk_order, &[SyrupCaramel]), see(&milk_order)),
+        Ok(Action::Wait)
+    );
+    // Still waiting for stray stability window before deselecting
+    assert_eq!(
+        flow.observe(220, &frame(Step2, &milk_order, &[SyrupCaramel]), see(&milk_order)),
+        Ok(Action::Wait)
+    );
+    assert_eq!(
+        flow.observe(460, &frame(Step2, &milk_order, &[SyrupCaramel]), see(&milk_order)),
+        Ok(Action::Deselect(SyrupCaramel))
+    );
+    // Once stray clears, normal target selection proceeds and reaches Step4Qte
+    assert_eq!(
+        flow.observe(540, &frame(Step2, &milk_order, &[]), see(&milk_order)),
+        Ok(Action::Select(BaseMilk))
+    );
+    let mut ready = frame(Step2, &milk_order, &[BaseMilk]);
+    ready.next_enabled = true;
+    assert_eq!(flow.observe(620, &ready, see(&milk_order)), Ok(Action::Next));
+
+    let froth_f = empty_order_frame(Step4Qte, &[], false);
+    assert_eq!(flow.observe(700, &froth_f, Queue::default()), Ok(Action::Wait));
+    assert_eq!(flow.observe(740, &froth_f, Queue::default()), Ok(Action::Froth));
+}
+
+#[test]
+fn final_cup_counted_on_delivery_without_double_count_or_failed_inflation() {
+    let a = order_a();
+    let b = order_b();
+    // 1. Final cup (single customer, shift ends after gold flash) must count as 1 completed cup
+    let mut flow = submitted(&a, None);
+    assert_eq!(flow.orders_completed(), 0);
+    let flash = Queue { feedback: true, ..Queue::default() };
+    assert_eq!(flow.observe(180, &empty_order_frame(Step1, &[], false), flash), Ok(Action::Wait));
+    assert_eq!(flow.orders_completed(), 1, "Gold flash completion must count the final cup immediately");
+
+    // 2. When a second customer DOES arrive afterwards, Cup 1 must NOT be double-counted
+    for t in [400, 480, 560] {
+        let _ = flow.observe(t, &frame(Step1, &b, &[]), see(&b)).unwrap();
+    }
+    assert_eq!(flow.orders_completed(), 1, "Advancing to Cup 2 must not double-count Cup 1");
+
+    // 3. A failed cup must NOT increment orders_completed even if feedback/departure occurs later on retry
+    let mut fail_flow = submitted(&a, None);
+    let fail_q = || Queue { failed: true, ..Queue::default() };
+    assert_eq!(fail_flow.observe(150, &frame(Unknown, &a, &[]), fail_q()), Ok(Action::Wait));
+    assert_eq!(fail_flow.observe(220, &frame(Unknown, &a, &[]), fail_q()), Ok(Action::Wait));
+    assert_eq!(fail_flow.orders_completed(), 0);
+}

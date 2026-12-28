@@ -126,12 +126,14 @@ export class FloatingMinimap {
   private showElevationBadges = true;
   private mapWidth = 6144;
   private mapHeight = 4096;
-  private floors: RadarFloorInfo[] = [];
+  private floorsByKey = new Map<string, RadarFloorInfo>();
   private sewerEntries: RadarSceneEntry[] = [];
   private surfaceMarkers: RadarMarkerBrief[] = [];
   private indoorMarkersByKey = new Map<string, RadarMarkerBrief[]>();
   private lastPackRevision = '';
   private suppressNextClick = false;
+  private isLightTheme = false;
+  private isEnLocale = false;
 
   private playerPose: PlayerPosePayload | null = null;
   private availability: TrackingAvailabilityPayload = { status: 'idle', episodeId: 0 };
@@ -144,9 +146,11 @@ export class FloatingMinimap {
   private loadedIcons = new Map<string, HTMLImageElement>();
   private medallionSprites = new Map<string, HTMLCanvasElement>();
   private elevPillSprites = new Map<string, HTMLCanvasElement>();
+  private routePillSprites = new Map<string, { canvas: HTMLCanvasElement; w: number; h: number }>();
   private deferredClockSprite: HTMLCanvasElement | null = null;
   private sewerEntrySprite: HTMLCanvasElement | null = null;
   private screenHits: ScreenMarkerHit[] = [];
+  private screenHitPool: ScreenMarkerHit[] = [];
   private hoveredMarker: RadarMarkerBrief | null = null;
   private rafId: number | null = null;
   private iconBatchTimer: number | null = null;
@@ -255,6 +259,7 @@ export class FloatingMinimap {
       e.preventDefault();
       this.canvas.width = 0;
       this.canvas.height = 0;
+      this.routePillSprites.clear();
     });
     this.canvas.addEventListener('contextrestored', () => {
       this.scheduleDraw();
@@ -473,6 +478,7 @@ export class FloatingMinimap {
   private applyTheme(mode: ThemeMode, preset: AccentPreset): void {
     document.documentElement.dataset.theme = mode;
     document.documentElement.dataset.accent = preset;
+    this.isLightTheme = mode === 'light';
   }
 
   private applyDataUpdate(data: RadarDataUpdatePayload): void {
@@ -491,7 +497,11 @@ export class FloatingMinimap {
     this.showElevationBadges = data.showElevationBadges;
     this.mapWidth = data.mapWidth || 6144;
     this.mapHeight = data.mapHeight || 4096;
-    this.floors = data.floors;
+    this.floorsByKey.clear();
+    for (let i = 0; i < data.floors.length; i++) {
+      const f = data.floors[i];
+      this.floorsByKey.set(`${f.sceneId}::${f.floorId}`, f);
+    }
     this.sewerEntries = data.sewerEntries;
 
     // Partition markers once by layer so drawNow() only iterates markers on the active layer
@@ -624,6 +634,7 @@ export class FloatingMinimap {
   }
 
   private applyLocaleChrome(): void {
+    this.isEnLocale = getResolvedLocale() === 'en-US';
     const titleEl = this.host.querySelector('#radarTopBarTitle');
     if (titleEl) titleEl.textContent = t('radar.title');
     this.compassEl.title = t('radar.compassTip');
@@ -661,9 +672,7 @@ export class FloatingMinimap {
       return;
     }
     if (this.playerPose.targetKind === 'indoor' && this.playerPose.sceneId && this.playerPose.floorId) {
-      const fl = this.floors.find(
-        (f) => f.sceneId === this.playerPose?.sceneId && f.floorId === this.playerPose?.floorId,
-      );
+      const fl = this.floorsByKey.get(`${this.playerPose.sceneId}::${this.playerPose.floorId}`);
       if (fl) {
         const shortScene = localizeSewerShortName(fl.sceneId, fl.sceneName, loc);
         const locFl = localizeFloor(fl.floorLabel, loc);
@@ -947,7 +956,7 @@ export class FloatingMinimap {
 
     const ctx = this.ctx;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    const isLight = document.documentElement.dataset.theme === 'light';
+    const isLight = this.isLightTheme;
     ctx.clearRect(0, 0, cssW, cssH);
     ctx.fillStyle = isLight ? '#d8e2ee' : '#10151f';
     ctx.fillRect(0, 0, cssW, cssH);
@@ -958,7 +967,7 @@ export class FloatingMinimap {
     const pose = this.playerPose;
     const isIndoor = pose?.matched && pose.targetKind === 'indoor' && pose.sceneId && pose.floorId;
     const activeFloor = isIndoor
-      ? this.floors.find((f) => f.sceneId === pose.sceneId && f.floorId === pose.floorId)
+      ? this.floorsByKey.get(`${pose.sceneId}::${pose.floorId}`)
       : undefined;
 
     const layerW = activeFloor ? activeFloor.w : this.mapWidth;
@@ -1095,6 +1104,15 @@ export class FloatingMinimap {
     }
 
     // 2.5. Draw active route path & directional arrows in world coordinates (zero-GC flat buffer + viewport cull)
+    const nav = this.navigation;
+    const liveStop1Entry =
+      !activeFloor &&
+      nav?.active &&
+      nav.stage === 'to_sewer_entry' &&
+      nav.effectiveKind === 'surface' &&
+      nav.effectiveLatLng
+        ? nav.effectiveLatLng
+        : null;
     const layerRouteStops = activeFloor
       ? (this.indoorRouteStopsByKey.get(`${activeFloor.sceneId}::${activeFloor.floorId}`) ?? [])
       : this.surfaceRouteStops;
@@ -1109,7 +1127,9 @@ export class FloatingMinimap {
 
       if (pose?.matched && layerRouteStops[0].num === 1) {
         const s0 = layerRouteStops[0];
-        segBuf.push(playerImgX, playerImgY, s0.lng, layerH - s0.lat);
+        const s0Lat = s0.isEntry && liveStop1Entry ? liveStop1Entry[0] : s0.lat;
+        const s0Lng = s0.isEntry && liveStop1Entry ? liveStop1Entry[1] : s0.lng;
+        segBuf.push(playerImgX, playerImgY, s0Lng, layerH - s0Lat);
       }
       for (let i = 1; i < layerRouteStops.length; i++) {
         const a = layerRouteStops[i - 1];
@@ -1178,7 +1198,6 @@ export class FloatingMinimap {
     }
 
     // 3. Draw active tracking dashed line in world coordinates (when same effective layer)
-    const nav = this.navigation;
     const navOnCurrentLayer =
       Boolean(nav?.active && nav.effectiveLatLng) &&
       ((activeFloor && nav?.effectiveKind === 'indoor' && nav.sceneId === activeFloor.sceneId && nav.floorId === activeFloor.floorId) ||
@@ -1229,9 +1248,11 @@ export class FloatingMinimap {
       }
     }
 
-    // 5. Render visible uncollected markers upright & collect screen hits (zero per-marker text/path churn!)
+    // 5. Render visible uncollected markers upright & collect screen hits (zero per-marker text/path/object churn!)
     this.screenHits.length = 0;
-    const isEn = getResolvedLocale() === 'en-US';
+    const hitPool = this.screenHitPool;
+    let hitIdx = 0;
+    const isEn = this.isEnLocale;
     const cullPad = 16;
     const pinnedId = nav?.active ? nav.markerId : null;
     const layerMarkers = activeFloor
@@ -1284,39 +1305,37 @@ export class FloatingMinimap {
         ctx.drawImage(clockSp, sx - r - 5.5, sy - r - 5.5, 14, 14);
       }
 
-      this.screenHits.push({ marker: m, x: sx, y: sy, radius: r + 3 });
+      let hit = hitPool[hitIdx];
+      if (hit) {
+        hit.marker = m;
+        hit.x = sx;
+        hit.y = sy;
+        hit.radius = r + 3;
+      } else {
+        hit = { marker: m, x: sx, y: sy, radius: r + 3 };
+        hitPool[hitIdx] = hit;
+      }
+      hitIdx++;
+      this.screenHits.push(hit);
     }
 
-    // 5.5. Draw upright numbered stop pills for visible route stops
+    // 5.5. Draw upright numbered stop pills for visible route stops using pre-baked offscreen sprites
     if (layerRouteStops.length > 0) {
-      ctx.save();
-      ctx.font = '700 9.5px "Segoe UI Variable", "Segoe UI", system-ui, sans-serif';
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'middle';
-      for (let i = 0; i < layerRouteStops.length; i++) {
+      for (let i = layerRouteStops.length - 1; i >= 0; i--) {
         const rs = layerRouteStops[i];
+        const rsLat = rs.isEntry && rs.num === 1 && liveStop1Entry ? liveStop1Entry[0] : rs.lat;
+        const rsLng = rs.isEntry && rs.num === 1 && liveStop1Entry ? liveStop1Entry[1] : rs.lng;
         if (
-          Math.abs(rs.lng - playerImgX) > halfDiagCullWorld ||
-          Math.abs(layerH - rs.lat - playerImgY) > halfDiagCullWorld
+          Math.abs(rsLng - playerImgX) > halfDiagCullWorld ||
+          Math.abs(layerH - rsLat - playerImgY) > halfDiagCullWorld
         ) {
           continue;
         }
-        const [rx, ry] = worldToScreen(rs.lat, rs.lng);
+        const [rx, ry] = worldToScreen(rsLat, rsLng);
         if (rx < -14 || rx > cssW + 14 || ry < 14 || ry > cssH + 24) continue;
-        const lbl = String(rs.num);
-        const pw = Math.max(15, lbl.length * 6 + 6);
-        const ph = 13;
-        ctx.fillStyle = rs.num === 1 ? '#ffffff' : '#5eead4';
-        ctx.beginPath();
-        ctx.roundRect(rx - pw / 2, ry - 23, pw, ph, 4.5);
-        ctx.fill();
-        ctx.strokeStyle = 'rgba(12, 19, 33, 0.85)';
-        ctx.lineWidth = 1;
-        ctx.stroke();
-        ctx.fillStyle = '#0f172a';
-        ctx.fillText(lbl, rx, ry - 16.3);
+        const pill = this.getRadarRoutePillSprite(rs.num);
+        ctx.drawImage(pill.canvas, rx - pill.w * 0.5, ry - 24, pill.w, pill.h);
       }
-      ctx.restore();
     }
 
     // 6. Highlight sewer entry target OR off-screen edge chevron for active tracking target
@@ -1381,6 +1400,41 @@ export class FloatingMinimap {
       if (this.playerEl.width !== size) this.bakePlayer(size, coneR);
     }
     if (needsHeadingSettle) this.scheduleDraw();
+  }
+
+  private getRadarRoutePillSprite(num: number): { canvas: HTMLCanvasElement; w: number; h: number } {
+    const key = String(num);
+    const cached = this.routePillSprites.get(key);
+    if (cached) return cached;
+    if (this.routePillSprites.size >= 128) {
+      const oldest = this.routePillSprites.keys().next().value;
+      if (oldest !== undefined) this.routePillSprites.delete(oldest);
+    }
+    const pw = Math.max(15, key.length * 6 + 6);
+    const ph = 13;
+    const pad = 1;
+    const w = pw + pad * 2;
+    const h = ph + pad * 2;
+    const off = document.createElement('canvas');
+    off.width = w * 2;
+    off.height = h * 2;
+    const c = off.getContext('2d')!;
+    c.scale(2, 2);
+    c.fillStyle = num === 1 ? '#ffffff' : '#5eead4';
+    c.beginPath();
+    c.roundRect(pad, pad, pw, ph, 4.5);
+    c.fill();
+    c.strokeStyle = 'rgba(12, 19, 33, 0.85)';
+    c.lineWidth = 1;
+    c.stroke();
+    c.font = '700 9.5px "Segoe UI Variable", "Segoe UI", system-ui, sans-serif';
+    c.textAlign = 'center';
+    c.textBaseline = 'middle';
+    c.fillStyle = '#0f172a';
+    c.fillText(key, w * 0.5, pad + ph * 0.5 + 0.2);
+    const entry = { canvas: off, w, h };
+    this.routePillSprites.set(key, entry);
+    return entry;
   }
 
   private bakePlayer(size: number, coneR: number): void {

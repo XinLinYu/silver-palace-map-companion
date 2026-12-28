@@ -10,6 +10,7 @@ use super::queue::{Queue, Ticket};
 pub(super) enum Action {
     Wait,
     Select(CoffeeItem),
+    Deselect(CoffeeItem),
     Next,
     Heat,
     Froth,
@@ -77,6 +78,13 @@ struct Pending {
     patience: u8,
     live_frames: u8,
     retried: bool,
+    deselect: bool,
+}
+
+struct StrayCandidate {
+    item: CoffeeItem,
+    first_ms: u64,
+    frames: u32,
 }
 
 struct NextPending {
@@ -97,7 +105,12 @@ pub(super) struct CoffeeFlow {
     candidate: Option<Candidate>,
     page_streak: Option<PageStreak>,
     pending: Option<Pending>,
+    stray: Option<StrayCandidate>,
+    stray_cleared: Vec<CoffeeItem>,
     next_pending: Option<NextPending>,
+    orders_completed: u32,
+    order_counted: bool,
+    retries_total: u32,
     progress_ms: u64,
     retried: bool,
     heated: bool,
@@ -191,6 +204,14 @@ impl CoffeeFlow {
 
     pub fn retrying(&self) -> bool {
         self.retried && matches!(self.phase, Phase::Choosing(_))
+    }
+
+    pub fn orders_completed(&self) -> u32 {
+        self.orders_completed
+    }
+
+    pub fn retries_total(&self) -> u32 {
+        self.retries_total
     }
 
     pub fn waiting_label(&self) -> &'static str {
@@ -307,11 +328,26 @@ impl CoffeeFlow {
         });
     }
 
+    fn mark_current_order_completed(&mut self) {
+        if self.current.is_some() && !self.order_counted {
+            self.orders_completed = self.orders_completed.saturating_add(1);
+            self.order_counted = true;
+        }
+    }
+
     fn begin(&mut self, page: CoffeePage, first: Ticket, retry: bool, now: u64) {
+        if retry {
+            self.retries_total = self.retries_total.saturating_add(1);
+        } else if self.current.is_some() && !self.order_counted {
+            self.orders_completed = self.orders_completed.saturating_add(1);
+        }
+        self.order_counted = false;
         self.current = Some(first);
         self.anchor = Anchor::Top;
         self.phase = Phase::Choosing(page);
         self.pending = None;
+        self.stray = None;
+        self.stray_cleared.clear();
         self.next_pending = None;
         self.second = None;
         self.second_cand = None;
@@ -344,6 +380,10 @@ impl CoffeeFlow {
         now: u64,
     ) {
         let departing = self.current.take().unwrap();
+        if !self.order_counted {
+            self.orders_completed = self.orders_completed.saturating_add(1);
+        }
+        self.order_counted = false;
         self.current = Some(next);
         self.anchor = Anchor::Promoting {
             departing,
@@ -362,6 +402,8 @@ impl CoffeeFlow {
         };
         self.phase = Phase::Choosing(CoffeePage::Step1);
         self.pending = None;
+        self.stray = None;
+        self.stray_cleared.clear();
         self.next_pending = None;
         self.second = None;
         self.second_cand = None;
@@ -466,15 +508,22 @@ impl CoffeeFlow {
             return Ok(Action::Wait);
         }
         let targets = self.current.as_ref().unwrap().items_for_page(a.page);
-        if a.selected_targets.iter().any(|item| !targets.contains(item)) {
-            return Ok(Action::Wait);
-        }
         if let Some(pending) = &mut self.pending {
+            if !pending.deselect && a.selected_targets.iter().any(|item| !targets.contains(item)) {
+                return Ok(Action::Wait);
+            }
             if live_frame {
                 pending.live_frames = pending.live_frames.saturating_add(1);
             }
-            if a.selected_targets.contains(&pending.item) {
+            let confirmed = if pending.deselect {
+                !a.selected_targets.contains(&pending.item)
+            } else {
+                a.selected_targets.contains(&pending.item)
+            };
+            if confirmed {
                 self.pending = None;
+                self.stray = None;
+                self.progress_ms = now;
             } else if pending.retried {
                 if now.saturating_sub(pending.sent_ms) < 600 {
                     return Ok(Action::Wait);
@@ -486,7 +535,11 @@ impl CoffeeFlow {
                 pending.retried = true;
                 pending.sent_ms = now;
                 pending.live_frames = 0;
-                return Ok(Action::Select(pending.item));
+                return Ok(if pending.deselect {
+                    Action::Deselect(pending.item)
+                } else {
+                    Action::Select(pending.item)
+                });
             } else if now.saturating_sub(pending.sent_ms) < 600 {
                 return Ok(Action::Wait);
             } else if patience >= pending.patience {
@@ -497,9 +550,48 @@ impl CoffeeFlow {
                 pending.retried = true;
                 pending.sent_ms = now;
                 pending.live_frames = 0;
-                return Ok(Action::Select(pending.item));
+                return Ok(if pending.deselect {
+                    Action::Deselect(pending.item)
+                } else {
+                    Action::Select(pending.item)
+                });
             }
         }
+        if let Some(&wrong) = a.selected_targets.iter().find(|item| !targets.contains(item)) {
+            // Auto-deselect a persistent user pre-click mistake after confirming stability (>=3 frames & 350ms),
+            // while never reacting to single-frame animation/recognition glitches.
+            if !self.stray_cleared.contains(&wrong) {
+                let ready = match &mut self.stray {
+                    Some(s) if s.item == wrong => {
+                        s.frames += 1;
+                        s.frames >= 3 && now.saturating_sub(s.first_ms) >= 350
+                    }
+                    _ => {
+                        self.stray = Some(StrayCandidate {
+                            item: wrong,
+                            first_ms: now,
+                            frames: 1,
+                        });
+                        false
+                    }
+                };
+                if ready {
+                    self.stray = None;
+                    self.stray_cleared.push(wrong);
+                    self.pending = Some(Pending {
+                        item: wrong,
+                        sent_ms: now,
+                        patience,
+                        live_frames: 0,
+                        retried: false,
+                        deselect: true,
+                    });
+                    return Ok(Action::Deselect(wrong));
+                }
+            }
+            return Ok(Action::Wait);
+        }
+        self.stray = None;
         if let Some(&item) = targets.iter().find(|it| !a.selected_targets.contains(it)) {
             self.pending = Some(Pending {
                 item,
@@ -507,6 +599,7 @@ impl CoffeeFlow {
                 patience,
                 live_frames: 0,
                 retried: false,
+                deselect: false,
             });
             return Ok(Action::Select(item));
         }
@@ -726,6 +819,7 @@ impl CoffeeFlow {
                 && self.pending.is_none()
             {
                 let patience = unexpected.patience;
+                self.current = None;
                 self.begin(Step1, unexpected, false, now);
                 self.active_row_cy = Some(a.order.row_cy);
                 return self.step_active_page(now, a, patience, q.live_frame);
@@ -768,7 +862,7 @@ impl CoffeeFlow {
                     self.heated = true;
                     Action::Heat
                 }
-                Step4Qte if !self.frothed && current.has_snow_topping() => {
+                Step4Qte if !self.frothed && (current.has_snow_topping() || current.has_milk_base()) => {
                     self.frothed = true;
                     Action::Froth
                 }
@@ -786,12 +880,17 @@ impl CoffeeFlow {
                 return Ok(Action::Wait);
             }
             self.phase = Phase::Choosing(Step2);
+            self.stray = None;
+            self.stray_cleared.clear();
             self.next_pending = None;
             self.progress_ms = now;
             self.page_streak = None;
         }
 
         if self.phase == Phase::Delivery {
+            if chain_own_done && !self.failed && !self.saw_any_failure {
+                self.mark_current_order_completed();
+            }
             if chain_left_step2 {
                 if chain_own_done {
                     self.feedback |= q.feedback || q.second_feedback || q.third_feedback;
@@ -914,6 +1013,10 @@ impl CoffeeFlow {
                 self.empty_frames = 0;
             }
 
+            if (self.feedback || self.saw_departure) && !self.failed && !self.saw_any_failure {
+                self.mark_current_order_completed();
+            }
+
             if a.page == Step1 && q.first.is_none() {
                 self.top_gone_frames = self.top_gone_frames.saturating_add(1);
             } else {
@@ -982,17 +1085,41 @@ impl CoffeeFlow {
                         return self.step_active_page(now, a, patience, q.live_frame);
                     }
                 }
-            } else {
+            } else if !matches!(a.page, Step3Heat | Step4Qte) {
                 self.page_streak = None;
             }
         }
 
+        let special = matches!(a.page, Step3Heat | Step4Qte);
+        if special && self.awaiting_delivery() && q.first.is_none() {
+            if self.page_ready(a.page, now, 2, 20) {
+                let current = self.current.as_ref().unwrap();
+                let action = match a.page {
+                    Step3Heat if !self.heated && !self.frothed => {
+                        self.heated = true;
+                        Action::Heat
+                    }
+                    Step4Qte
+                        if !self.frothed && (current.has_snow_topping() || current.has_milk_base()) =>
+                    {
+                        self.frothed = true;
+                        Action::Froth
+                    }
+                    _ => return Ok(Action::Wait),
+                };
+                self.phase = Phase::Delivery;
+                self.next_pending = None;
+                self.progress_ms = now;
+                self.break_streak();
+                return Ok(action);
+            }
+            return Ok(Action::Wait);
+        }
         let Some(first) = q.first else {
             self.candidate = None;
             return Ok(Action::Wait);
         };
         let patience = first.patience;
-        let special = matches!(a.page, Step3Heat | Step4Qte);
         let handoff = self.awaiting_delivery() && a.page == Step1;
         if !self.stable(a.page, &first, now, handoff) {
             return Ok(Action::Wait);
@@ -1054,7 +1181,7 @@ impl CoffeeFlow {
                     self.heated = true;
                     Action::Heat
                 }
-                Step4Qte if !self.frothed && current.has_snow_topping() => {
+                Step4Qte if !self.frothed && (current.has_snow_topping() || current.has_milk_base()) => {
                     self.frothed = true;
                     Action::Froth
                 }
@@ -1068,6 +1195,8 @@ impl CoffeeFlow {
         }
         if self.phase == Phase::Turning && a.page == Step2 {
             self.phase = Phase::Choosing(Step2);
+            self.stray = None;
+            self.stray_cleared.clear();
             self.next_pending = None;
             self.progress_ms = now;
         }

@@ -39,6 +39,10 @@ impl Ticket {
     pub fn has_snow_topping(&self) -> bool {
         self.items.contains(&CoffeeItem::ToppingSnow)
     }
+
+    pub fn has_milk_base(&self) -> bool {
+        self.items.contains(&CoffeeItem::BaseMilk)
+    }
 }
 
 #[derive(Default)]
@@ -105,18 +109,28 @@ fn fourth_offset(img: &RgbaImage, canvas: &UiCanvasRect) -> Option<f32> {
     row_offset_range(img, canvas, FOURTH_Y, -14..=44)
 }
 
+fn ring_circle_lut() -> &'static [(f32, f32); 80] {
+    static LUT: std::sync::OnceLock<[(f32, f32); 80]> = std::sync::OnceLock::new();
+    LUT.get_or_init(|| {
+        std::array::from_fn(|i| (i as f32 * std::f32::consts::TAU / 80.0).sin_cos())
+    })
+}
+
 fn ring(img: &RgbaImage, canvas: &UiCanvasRect, y: f32) -> Option<(u8, u8)> {
     let (cx, cy) = canvas.top_norm_to_img_f32(0.052, y);
     let unit = canvas.ui_w / 2000.0;
     let mut patience = 0u8;
     let mut rail = 0u8;
     let mut gold_flags = [false; 80];
-    for i in 0..80 {
-        let (dy, dx) = (i as f32 * std::f32::consts::TAU / 80.0).sin_cos();
-        let radial = |r: f32| img.get_pixel_checked(
-            (cx + dx * r * unit).round() as u32,
-            (cy + dy * r * unit).round() as u32,
-        );
+    for (i, &(dy, dx)) in ring_circle_lut().iter().enumerate() {
+        let radial = |r: f32| {
+            let ix = (cx + dx * r * unit).round() as i32;
+            let iy = (cy + dy * r * unit).round() as i32;
+            if ix < 0 || iy < 0 {
+                return None;
+            }
+            img.get_pixel_checked(ix as u32, iy as u32)
+        };
         let gold = |p: &image::Rgba<u8>| {
             p[0] > 172 && p[1] > 125 && p[0].saturating_sub(p[2]) > 45
         };
@@ -163,7 +177,12 @@ fn portrait(
             for dx in -2..=2 {
                 let x = cx + ((cell % 5 - 2) * 11 + dx * 2) as f32 * unit;
                 let y = cy + ((cell / 5 - 2) * 11 + dy * 2) as f32 * unit;
-                let p = img.get_pixel_checked(x.round() as u32, y.round() as u32)?;
+                let ix = x.round() as i32;
+                let iy = y.round() as i32;
+                if ix < 0 || iy < 0 {
+                    return None;
+                }
+                let p = img.get_pixel_checked(ix as u32, iy as u32)?;
                 for i in 0..3 { sums[i] += p[i] as u32; }
             }
         }
@@ -341,7 +360,12 @@ fn gold_card_at(
                     0.092 + i as f32 * 0.051 + (j % 3) as f32 * 0.012,
                     base_y + offset + (j / 3) as f32 * 0.029,
                 );
-                let Some(p) = img.get_pixel_checked(x.round() as u32, y.round() as u32) else {
+                let ix = x.round() as i32;
+                let iy = y.round() as i32;
+                if ix < 0 || iy < 0 {
+                    continue;
+                }
+                let Some(p) = img.get_pixel_checked(ix as u32, iy as u32) else {
                     continue;
                 };
                 let is_warm_gold =
@@ -408,13 +432,15 @@ fn completion_cup_at(
             while dy <= half {
                 let mut dx = -half;
                 while dx <= half {
-                    if let Some(p) =
-                        img.get_pixel_checked((cx + dx).round() as u32, (cy + dy).round() as u32)
-                    {
-                        if p[0] > 185 && p[1] > 180 && p[2] > 160 {
-                            bright += 1;
+                    let ix = (cx + dx).round() as i32;
+                    let iy = (cy + dy).round() as i32;
+                    if ix >= 0 && iy >= 0 {
+                        if let Some(p) = img.get_pixel_checked(ix as u32, iy as u32) {
+                            if p[0] > 185 && p[1] > 180 && p[2] > 160 {
+                                bright += 1;
+                            }
+                            total += 1;
                         }
-                        total += 1;
                     }
                     dx += step;
                 }
@@ -489,6 +515,17 @@ const FAILURE: [&[u8; 256]; 2] = [
 ];
 
 fn failure_label(img: &RgbaImage, canvas: &UiCanvasRect) -> bool {
+    let img_w = img.width();
+    let img_h = img.height();
+    if img_w < 8 || img_h < 8 {
+        return false;
+    }
+    let raw = img.as_raw();
+    let stride = (img_w as usize) * 4;
+    let mut rows: Vec<bool> = Vec::new();
+    let mut row_buf: Vec<bool> = Vec::new();
+    let mut red_rows: Vec<bool> = Vec::new();
+    let mut red_buf: Vec<bool> = Vec::new();
     // Bound the search to the ticket (top-anchored) and the central in-game notice area.
     for (top_anchored, [left, right, top, bottom]) in [
         (true, [0.083, 0.295, 0.18, 0.32]),
@@ -504,29 +541,126 @@ fn failure_label(img: &RgbaImage, canvas: &UiCanvasRect) -> bool {
         } else {
             canvas.norm_to_img_f32(right, bottom)
         };
-        let mut rows = Vec::new();
-        for y in y0 as u32..y1 as u32 {
-            let mut ink = 0;
-            for x in x0 as u32..x1 as u32 {
-                let p = img.get_pixel(x, y);
-                let on = p[0] > 173 && ((p[1] > 165 && p[2] > 121)
-                    || (p[1] < 128 && p[2] < 125 && p[0] - p[1] > 80));
-                ink += on as usize;
-                rows.push(on);
+        let ux0 = (x0.max(0.0) as u32).min(img_w);
+        let ux1 = (x1.max(0.0) as u32).min(img_w);
+        let uy0 = (y0.max(0.0) as u32).min(img_h);
+        let uy1 = (y1.max(0.0) as u32).min(img_h);
+        if ux0 >= ux1 || uy0 >= uy1 {
+            continue;
+        }
+        let width = (ux1 - ux0) as usize;
+        rows.clear();
+        row_buf.resize(width, false);
+        red_rows.clear();
+        red_buf.resize(width, false);
+        let max_band_h = ((0.064 * canvas.ui_h).ceil() as usize).saturating_add(4);
+        let mut band_overflowed = false;
+        for y in uy0..uy1 {
+            let row_off = (y as usize) * stride + (ux0 as usize) * 4;
+            let slice = &raw[row_off..row_off + width * 4];
+            let mut ink = 0usize;
+            for (i, px) in slice.chunks_exact(4).enumerate() {
+                let r = px[0];
+                let g = px[1];
+                let b = px[2];
+                let is_red = r > 173 && g < 128 && b < 125 && r.saturating_sub(g) > 80;
+                let on = is_red || (r > 173 && g > 165 && b > 121);
+                row_buf[i] = on;
+                red_buf[i] = is_red;
+                ink += usize::from(on);
             }
-            let width = x1 as usize - x0 as usize;
             if ink > 1 {
+                if !band_overflowed {
+                    if rows.len() / width < max_band_h {
+                        rows.extend_from_slice(&row_buf);
+                        red_rows.extend_from_slice(&red_buf);
+                    } else {
+                        rows.clear();
+                        red_rows.clear();
+                        band_overflowed = true;
+                    }
+                }
                 continue;
             }
-            let h = rows.len() / width - 1;
-            if (0.012..=0.064).contains(&(h as f32 / canvas.ui_h))
-                && matches_failure(&rows[..h * width], width, h) {
-                return true;
+            if !band_overflowed && !rows.is_empty() {
+                let h = rows.len() / width;
+                if (0.012..=0.064).contains(&(h as f32 / canvas.ui_h))
+                    && (matches_failure(&rows, width, h)
+                        || matches_non_cjk_red_failure(&red_rows, width, h))
+                {
+                    return true;
+                }
             }
             rows.clear();
+            red_rows.clear();
+            band_overflowed = false;
+        }
+        if !band_overflowed && !rows.is_empty() {
+            let h = rows.len() / width;
+            if (0.012..=0.064).contains(&(h as f32 / canvas.ui_h))
+                && (matches_failure(&rows, width, h)
+                    || matches_non_cjk_red_failure(&red_rows, width, h))
+            {
+                return true;
+            }
         }
     }
     false
+}
+
+/// Detects non-CJK (e.g. English "Failed" / "Brew Failed" / "Order Failed") high-saturation
+/// crimson alert text bands without ever colliding with 4-char CJK notices (ratio 3.5..=4.9)
+/// or solid red scenery blocks.
+fn matches_non_cjk_red_failure(rows: &[bool], width: usize, h: usize) -> bool {
+    if h < 8 {
+        return false;
+    }
+    let mut x0 = width;
+    let mut x1 = 0usize;
+    let mut red_px = 0usize;
+    for row in rows.chunks_exact(width) {
+        if let Some(x) = row.iter().position(|&v| v) {
+            x0 = x0.min(x);
+        }
+        if let Some(x) = row.iter().rposition(|&v| v) {
+            x1 = x1.max(x + 1);
+        }
+        red_px += row.iter().filter(|&&v| v).count();
+    }
+    let span_w = x1.saturating_sub(x0);
+    if span_w < h * 5 {
+        // 4-char CJK banners (aspect 3.5..=4.9) are validated strictly by `matches_failure`.
+        return false;
+    }
+    let aspect = span_w as f32 / h as f32;
+    if !(5.1..=15.0).contains(&aspect) {
+        return false;
+    }
+    let density = red_px as f32 / (span_w * h) as f32;
+    if !(0.12..=0.58).contains(&density) {
+        return false;
+    }
+    // Count distinct vertical character columns (ink runs separated by blank gaps) to reject
+    // solid red bars or warm cafe light streaks.
+    let mut col_has_ink = vec![false; span_w];
+    for row in rows.chunks_exact(width) {
+        for (i, &on) in row[x0..x1].iter().enumerate() {
+            if on {
+                col_has_ink[i] = true;
+            }
+        }
+    }
+    let mut glyphs = 0usize;
+    let mut in_glyph = false;
+    for on in col_has_ink {
+        if on && !in_glyph {
+            glyphs += 1;
+            in_glyph = true;
+        } else if !on {
+            in_glyph = false;
+        }
+    }
+    glyphs >= 5
 }
 
 fn matches_failure(rows: &[bool], width: usize, h: usize) -> bool {
@@ -665,5 +799,44 @@ mod tests {
             }
             assert_eq!(failure_label(&image, &canvas), expected);
         }
+
+        // Failure text touching the very bottom of the central ROI (y1 - 24..y1) must still be detected,
+        // and tiny/mismatched images must never panic.
+        let mut edge_img = RgbaImage::new(1280, 720);
+        let y_bottom = (0.80 * 720.0) as u32;
+        for (y, bits) in failed.iter().enumerate() {
+            for x in 0..96 {
+                if bits & (1u128 << x) != 0 {
+                    edge_img.put_pixel(592 + x, y_bottom - 24 + y as u32, Rgba([234, 80, 70, 255]));
+                }
+            }
+        }
+        assert!(failure_label(&edge_img, &canvas));
+        assert!(!failure_label(&RgbaImage::new(16, 16), &canvas));
+        assert!(!failure_label(&RgbaImage::new(0, 0), &canvas));
+
+        // Non-CJK red failure banner (e.g. "Brew Failed" — wide aspect ratio >= 5.1 with distinct letter gaps)
+        let mut en_img = RgbaImage::new(1280, 720);
+        for glyph in 0..7u32 {
+            let gx = 540 + glyph * 24;
+            for dy in 0..22u32 {
+                for dx in 0..15u32 {
+                    // Draw hollow letter-like strokes so ink density is text-like (~0.25..0.55)
+                    if dx < 3 || dy < 3 || (dy == 10 && dx < 12) || (glyph % 2 == 0 && dx > 11) {
+                        en_img.put_pixel(gx + dx, 310 + dy, Rgba([234, 72, 62, 255]));
+                    }
+                }
+            }
+        }
+        assert!(failure_label(&en_img, &canvas));
+
+        // Solid red horizontal bar of identical bounding box must NOT match
+        let mut bar_img = RgbaImage::new(1280, 720);
+        for dy in 0..22u32 {
+            for dx in 0..160u32 {
+                bar_img.put_pixel(540 + dx, 310 + dy, Rgba([234, 72, 62, 255]));
+            }
+        }
+        assert!(!failure_label(&bar_img, &canvas));
     }
 }

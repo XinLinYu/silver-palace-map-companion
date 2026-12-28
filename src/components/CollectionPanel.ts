@@ -417,7 +417,20 @@ export class CollectionPanel {
   }
 
   private setRoute(route: RoutePlan | null) {
+    const prevToken = this.route?.token;
+    const prevRunning = Boolean(this.route?.running);
     this.route = route;
+    // If another client (e.g. Phone Map) started or switched an active route while a local preview
+    // was open, dismiss the stale preview so the live route displays immediately.
+    if (
+      route?.running &&
+      this.preview &&
+      (route.token !== prevToken || !prevRunning)
+    ) {
+      this.preview = null;
+      this.editing = false;
+      this.error = '';
+    }
     if (route && !this.editing && !this.guideDemoMode) {
       this.options = { ...route.options };
       this.scope = route.options.current
@@ -506,7 +519,12 @@ export class CollectionPanel {
         this.pack = pack;
       }
       if (this.page === 'route' && (this.preview || this.busy)) {
-        if (packChanged || filterChanged) {
+        const affectsVisibleFilter =
+          filterChanged &&
+          (this.preview
+            ? this.preview.options.filter === 'visible'
+            : this.options.filter === 'visible');
+        if (packChanged || affectsVisibleFilter) {
           this.cancel();
           this.error = t('run.expired');
         } else if (this.preview && progressChanged) {
@@ -676,6 +694,10 @@ export class CollectionPanel {
 
   private async run(action: string) {
     if (this.busy) return;
+    const limitInput = this.panel.querySelector<HTMLInputElement>('input[name="limit"]');
+    if (limitInput && this.pack) {
+      this.options.limit = Math.max(0, Math.min(this.pack.markers.length, Math.trunc(Number(limitInput.value) || 0)));
+    }
     const options = { ...this.options, current: this.scope === 'current', districts: this.scope === 'pick' ? this.options.districts : [] };
     if (action === 'preview' && this.scope === 'pick' && !options.districts.length) {
       this.error = t('run.scope'); this.draw(false); return;
@@ -719,12 +741,13 @@ export class CollectionPanel {
   private async share(action: string) {
     if (this.busy && action !== 'stop') return;
     const request = ++this.request;
+    const hadError = Boolean(this.error);
     if (action !== 'status') this.busy = '…';
     this.error = '';
     try {
       const info = await invoke<MobileShareInfo>('mobile_share', { action, address: this.address });
       if (request !== this.request) return;
-      if (action === 'status' && sameShareInfo(info, this.phone)) {
+      if (action === 'status' && !hadError && sameShareInfo(info, this.phone)) {
         this.busy = '';
         return;
       }

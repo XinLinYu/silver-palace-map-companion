@@ -11,16 +11,26 @@ pub(super) enum Ring {
     Full,
 }
 
+fn froth_circle_lut() -> &'static [(f32, f32); 48] {
+    static LUT: std::sync::OnceLock<[(f32, f32); 48]> = std::sync::OnceLock::new();
+    LUT.get_or_init(|| {
+        std::array::from_fn(|i| (i as f32 * std::f32::consts::TAU / 48.0).sin_cos())
+    })
+}
+
 /// Distinguish a gap between beats from a completed or vanished milk meter.
 pub(super) fn froth_ring(img: &RgbaImage, canvas: &UiCanvasRect) -> Ring {
     let (cx, cy) = canvas.norm_to_img_f32(0.721, 0.739);
     let unit = canvas.ui_w / 2000.0;
     let (mut dark, mut filled, mut label) = (0, 0, 0);
-    for i in 0..48 {
-        let (dy, dx) = (i as f32 * std::f32::consts::TAU / 48.0).sin_cos();
+    for &(dy, dx) in froth_circle_lut() {
         let sample = |r: f32| {
-            img.get_pixel_checked((cx + r * dx * unit).round() as u32,
-                                  (cy + r * dy * unit).round() as u32)
+            let ix = (cx + r * dx * unit).round() as i32;
+            let iy = (cy + r * dy * unit).round() as i32;
+            if ix < 0 || iy < 0 {
+                return None;
+            }
+            img.get_pixel_checked(ix as u32, iy as u32)
         };
         let lit = |r| sample(r).is_some_and(|p| p[0] > 175 && p[1] > 145 && p[2] > 75);
         if sample(43.0).is_some_and(|p| p[1] < 85) {
@@ -56,9 +66,15 @@ pub(super) fn heat_gauge(
 ) -> Option<HeatGauge> {
     let (x, y) = canvas.norm_to_img_f32(0.6655, 0.266);
     let height = canvas.ui_h;
-    let y0 = y.round() as u32;
-    let y1 = (canvas.ui_y + height * 0.722).round() as u32;
-    let x = x.round() as u32;
+    let y0_i = y.round() as i32;
+    let y1_i = (canvas.ui_y + height * 0.722).round() as i32;
+    let x_i = x.round() as i32;
+    if y0_i < 0 || y1_i < 0 || x_i < 0 {
+        return None;
+    }
+    let y0 = y0_i as u32;
+    let y1 = y1_i as u32;
+    let x = x_i as u32;
     let dx = (canvas.ui_w * 0.004).round().max(1.0) as u32;
     if y1 >= img.height() || y0 >= y1 || x < dx || x + dx >= img.width() {
         return None;
@@ -70,7 +86,7 @@ pub(super) fn heat_gauge(
         v[1]
     };
     let norm = |row: u32| (row as f32 - canvas.ui_y) / height;
-    let head = y0 + (0.07 * height) as u32;
+    let head = y0 + (0.04 * height) as u32;
     let dark = intensity(y0 + (head - y0) / 2);
     if dark > 49 || (y0..head).filter(|&row| intensity(row).abs_diff(dark) > 10).count() * 10
         > (head - y0) as usize {
@@ -112,8 +128,8 @@ pub(super) fn heat_gauge(
         if y1 - level > (height * 0.012) as u32 {
             return None;
         }
-        let lo = y0 + (height * 0.07) as u32;
-        let hi = y0 + (height * 0.22) as u32;
+        let lo = y0 + (height * 0.04) as u32;
+        let hi = y0 + (height * 0.38) as u32;
         let mut marks = (lo..hi).filter(|&row| intensity(row) > dark + 10);
         let first = marks.next()?;
         let last = marks.next_back()?;
@@ -157,12 +173,12 @@ impl Heating {
             self.last = Some((now, gauge.level));
             return Ok(HeatAction::Hold);
         };
-        if now - start > 3.0 || (now - start > 0.65 && gauge.level > 0.714) {
+        if now - start > 5.5 || (now - start > 0.75 && gauge.level > 0.714) {
             return Err(StopReason::MeterStalled);
         }
         if let Some((t, level)) = self.last {
             let dt = (now - t) as f32;
-            if dt > 0.15 || gauge.level > level + 0.035 {
+            if dt > 0.30 || gauge.level > level + 0.035 {
                 return Err(StopReason::MeterStalled);
             }
             if dt > 0.0 {
@@ -178,6 +194,34 @@ impl Heating {
         } else {
             Ok(HeatAction::Wait)
         }
+    }
+
+    /// Passive tracker for VisualHint mode: tracks fill velocity and returns `true` when the
+    /// player should release the heating key (using human-reaction lead time).
+    pub fn update_visual(&mut self, now: f64, gauge: HeatGauge, lead_ms: u32) -> bool {
+        if let Some((t, prev_level)) = self.last {
+            // Reset cleanly when the player starts a new heat attempt from the bottom of the rail.
+            if gauge.level > 0.708 && prev_level < 0.68 {
+                self.target = Some(gauge.target);
+                self.speed = 0.0;
+                self.released = false;
+                self.last = Some((now, gauge.level));
+                return false;
+            }
+            let dt = (now - t) as f32;
+            if dt > 0.0 && dt <= 0.35 && prev_level >= gauge.level {
+                let velocity = ((prev_level - gauge.level) / dt).clamp(0.0, 1.0);
+                self.speed = self.speed * 0.6 + velocity * 0.4;
+            } else if dt > 0.35 {
+                self.speed = 0.0;
+            }
+        } else {
+            self.target = Some(gauge.target);
+        }
+        self.last = Some((now, gauge.level));
+        let lead_s = lead_ms.clamp(0, 220) as f32 / 1000.0;
+        let projected = gauge.level - self.speed * lead_s;
+        projected <= gauge.target
     }
 }
 
@@ -265,5 +309,56 @@ mod tests {
         let mut state = Heating::default();
         assert_eq!(state.update(0.0, g, 28), Ok(HeatAction::Hold));
         assert_eq!(state.update(0.8, g, 28), Err(StopReason::MeterStalled));
+    }
+
+    #[test]
+    fn expanded_heat_notch_range_and_visual_release_cue() {
+        // Test notches near upper rail (ny=0.318) and lower mid rail (ny=0.585)
+        for target_ny in [0.318f32, 0.585] {
+            let w = 1280u32;
+            let h = 720u32;
+            let canvas = UiCanvasRect::from_client_rect(ScreenRect { x: 0, y: 0, w, h });
+            let mut img = RgbaImage::from_pixel(w, h, Rgba([70, 78, 60, 255]));
+            for y in h / 4..h * 3 / 4 {
+                let ny = y as f32 / h as f32;
+                let color = if (ny - target_ny).abs() < 0.007 {
+                    [80, 79, 78, 255]
+                } else {
+                    [26, 26, 26, 255]
+                };
+                for x in w * 656 / 1000..w * 675 / 1000 {
+                    img.put_pixel(x, y, Rgba(color));
+                }
+            }
+            let g = heat_gauge(&img, &canvas, None).expect("expanded notch must detect");
+            assert!((g.target - target_ny).abs() < 0.005);
+        }
+
+        // Visual hint triggers green release cue right before crossing target using human lead time
+        let mut vis = Heating::default();
+        let mut fired_at = None;
+        for i in 0..80 {
+            let t = i as f64 / 30.0;
+            let g = HeatGauge { target: 0.420, level: 0.720 - t as f32 * 0.25 };
+            if vis.update_visual(t, g, 140) {
+                fired_at = Some(g.level);
+                break;
+            }
+        }
+        let lvl = fired_at.expect("visual cue must trigger");
+        assert!(lvl > 0.420 && lvl < 0.470, "expected lead cue just above target, got {lvl}");
+    }
+
+    #[test]
+    fn negative_offset_canvas_returns_none_safely() {
+        let tiny = RgbaImage::new(8, 8);
+        let base = UiCanvasRect::from_client_rect(ScreenRect { x: 0, y: 0, w: 1280, h: 720 });
+        let off = UiCanvasRect {
+            ui_x: -2000.0,
+            ui_y: -2000.0,
+            ..base
+        };
+        assert!(heat_gauge(&tiny, &off, None).is_none());
+        assert_eq!(froth_ring(&tiny, &off), Ring::Absent);
     }
 }

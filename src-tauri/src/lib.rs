@@ -307,6 +307,7 @@ pub struct AppState {
     pub mobile_route_rev: AtomicU64,
     pub mobile_nav_rev: AtomicU64,
     pub mobile_pack_rev: AtomicU64,
+    pub mobile_ui_rev: AtomicU64,
     pub last_nav_emitted: Mutex<NavigationStatePayload>,
     pub proximity_hud: Mutex<ProximityEngine>,
     pub update_status: Mutex<UpdateStatusPayload>,
@@ -382,6 +383,11 @@ impl AppState {
 
     pub fn bump_mobile_pack(&self) {
         self.mobile_pack_rev.fetch_add(1, Ordering::Release);
+        self.mobile_wake.notify_waiters();
+    }
+
+    pub fn bump_mobile_ui(&self) {
+        self.mobile_ui_rev.fetch_add(1, Ordering::Release);
         self.mobile_wake.notify_waiters();
     }
 
@@ -4345,6 +4351,7 @@ fn emit_availability_if_changed(
 ) {
     if let Some(payload) = change {
         let state = app.state::<AppState>();
+        state.notify_mobile_pose();
         if state.radar_visible.load(Ordering::Relaxed) {
             let _ = app.emit_to("main", "tracking-availability-changed", payload.clone());
             let _ = app.emit_to("radar", "tracking-availability-changed", payload);
@@ -5158,8 +5165,10 @@ fn start_minimap_tracker_loop(app: AppHandle) {
                         let radar_awake = state.radar_visible.load(Ordering::Relaxed);
                         let ui_awake = (main_visible && !is_pill) || radar_awake;
                         let mut teleport = false;
+                        let mut pose_changed = false;
                         let payload_opt = if let Ok(mut tr) = state.tracker.lock() {
                             let changed = tr.ingest_observation(&match_res, now);
+                            pose_changed = changed;
                             teleport = changed && tr.teleported();
                             if tr.pending_hint().is_none() && next_sleep_ms == 80 {
                                 next_sleep_ms = 125;
@@ -5184,7 +5193,7 @@ fn start_minimap_tracker_loop(app: AppHandle) {
                             None
                         };
 
-                        if teleport && (!main_visible || is_pill) {
+                        if teleport {
                             let _ = app.emit_to("main", "route-teleport", ());
                         }
                         if let Some(payload) = payload_opt {
@@ -5194,6 +5203,8 @@ fn start_minimap_tracker_loop(app: AppHandle) {
                                 main_visible && !is_pill,
                                 radar_awake,
                             );
+                        } else if pose_changed {
+                            state.notify_mobile_pose();
                         }
                     }
 
@@ -7250,6 +7261,7 @@ fn update_config(
         || patch.radar_zoom.is_some()
         || patch.radar_opacity.is_some();
     let live_track_turned_off = patch.live_track_player == Some(false);
+    let live_track_changed = patch.live_track_player.is_some();
 
     let eff_hud_enabled = patch.hud_hotkey_enabled.unwrap_or(cfg.hud_hotkey_enabled);
     let eff_hud_mod = patch
@@ -7306,39 +7318,43 @@ fn update_config(
         .unwrap_or(&cfg.hotkey_quick_peek)
         .to_string();
 
-    if hotkeys_changed || hud_hk_changed {
-        let p_toggle = parse_hotkey_spec(&next_toggle)?;
-        let p_sync = parse_hotkey_spec(&next_sync)?;
-        let p_find = parse_hotkey_spec(&next_find)?;
-        let p_peek = parse_hotkey_spec(&next_peek)?;
-        if p_toggle == p_sync
-            || p_toggle == p_find
-            || p_toggle == p_peek
-            || p_sync == p_find
-            || p_sync == p_peek
-            || p_find == p_peek
-        {
-            return Err("四个全局快捷键不能设置为同一个组合键".to_string());
+    let next_mg_toggle = patch
+        .hotkey_minigame_toggle
+        .as_deref()
+        .unwrap_or(&cfg.hotkey_minigame_toggle)
+        .to_string();
+    let next_mg_stop = patch
+        .hotkey_minigame_stop
+        .as_deref()
+        .unwrap_or(&cfg.hotkey_minigame_stop)
+        .to_string();
+
+    if hotkeys_changed || minigame_hk_changed || hud_hk_changed {
+        let all_specs = [
+            &next_toggle,
+            &next_sync,
+            &next_find,
+            &next_peek,
+            &next_mg_toggle,
+            &next_mg_stop,
+        ];
+        let mut parsed_all = Vec::with_capacity(all_specs.len());
+        for spec in all_specs {
+            parsed_all.push(parse_hotkey_spec(spec)?);
         }
-        if let Some(msg) =
-            check_primary_vs_hud_hotkey_conflict(&next_toggle, eff_hud_enabled, &eff_hud_mod)
-        {
-            return Err(msg);
+        for i in 0..parsed_all.len() {
+            for j in (i + 1)..parsed_all.len() {
+                if parsed_all[i] == parsed_all[j] {
+                    return Err("全局快捷键不能重复设置为同一个组合键".to_string());
+                }
+            }
         }
-        if let Some(msg) =
-            check_primary_vs_hud_hotkey_conflict(&next_sync, eff_hud_enabled, &eff_hud_mod)
-        {
-            return Err(msg);
-        }
-        if let Some(msg) =
-            check_primary_vs_hud_hotkey_conflict(&next_find, eff_hud_enabled, &eff_hud_mod)
-        {
-            return Err(msg);
-        }
-        if let Some(msg) =
-            check_primary_vs_hud_hotkey_conflict(&next_peek, eff_hud_enabled, &eff_hud_mod)
-        {
-            return Err(msg);
+        for spec in all_specs {
+            if let Some(msg) =
+                check_primary_vs_hud_hotkey_conflict(spec, eff_hud_enabled, &eff_hud_mod)
+            {
+                return Err(msg);
+            }
         }
     }
 
@@ -7386,6 +7402,12 @@ fn update_config(
     if live_track_turned_off {
         let chg = state.availability.lock().ok().and_then(|mut a| a.on_idle());
         emit_availability_if_changed(&app, chg);
+    }
+    if live_track_changed {
+        state.notify_mobile_pose();
+    }
+    if theme_changed || locale_changed {
+        state.bump_mobile_ui();
     }
     if theme_changed {
         let mode_clone = cfg.theme_mode.clone();
@@ -8320,14 +8342,21 @@ pub(crate) fn skip_navigation_target_internal(app: &AppHandle) -> NavigationStat
         .and_then(|tr| tr.latest_hud_pose(in_room));
     let pack_opt = state.pack.lock().ok().and_then(|g| g.clone());
 
+    let mut skipped_route_id: Option<String> = None;
     if let Some(pack) = pack_opt.as_ref() {
         if let Ok(progress_guard) = state.progress.lock() {
             if let Ok(mut nav_guard) = state.navigation.lock() {
+                if nav_guard.route.as_ref().is_some_and(|r| r.running) {
+                    skipped_route_id = nav_guard.pinned_id().map(str::to_string);
+                }
                 let _ = nav_guard.skip_current(pose_opt.as_ref(), pack, &progress_guard, &cfg);
             }
         }
     }
     let next = resolve_and_emit_navigation_state(app, true);
+    if let Some(skipped_id) = skipped_route_id {
+        emit_radar_markers_delta(app, &[skipped_id]);
+    }
     sync_hud_window_and_hotkeys(app, false);
     next
 }
@@ -8885,12 +8914,27 @@ async fn hud_sync_height(app: AppHandle, visible_height: u32) -> Result<Option<H
         let hud_win = app_c
             .get_webview_window("hud")
             .ok_or_else(|| "HUD 窗口不存在".to_string())?;
-        let (geom, phys_rect) =
-            resolve_current_hud_geometry(&hud_win, &st, Some(visible_height.max(56)));
+        let rv_rect = if st.minigame.redvine_active() {
+            st.minigame_overlay_rect
+                .lock()
+                .ok()
+                .and_then(|g| g.clone())
+        } else {
+            None
+        };
+        let (geom, phys_rect) = if let Some(game_rect) = rv_rect {
+            resolve_redvine_hud_geometry(&hud_win, &st, &game_rect, Some(visible_height.max(56)))
+        } else {
+            resolve_current_hud_geometry(&hud_win, &st, Some(visible_height.max(56)))
+        };
         st.hud_visible_height
             .store(geom.visible_height as u64, Ordering::SeqCst);
         let aot = st.config.lock().map(|c| c.always_on_top).unwrap_or(true);
-        apply_hud_window_rect_no_activate(&hud_win, &phys_rect, aot);
+        if st.minigame.redvine_active() {
+            apply_minigame_overlay_rect_dpi_safe(&hud_win, &phys_rect, aot);
+        } else {
+            apply_hud_window_rect_no_activate(&hud_win, &phys_rect, aot);
+        }
         Ok(Some(geom))
     })
     .await?
@@ -9610,9 +9654,95 @@ fn set_window_capture_excluded(_win: &tauri::WebviewWindow, _excluded: bool) -> 
     false
 }
 
+#[cfg(windows)]
+fn apply_minigame_overlay_rect_dpi_safe(
+    win: &tauri::WebviewWindow,
+    rect: &WindowRect,
+    always_on_top: bool,
+) {
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect;
+
+    apply_hud_window_rect_no_activate(win, rect, always_on_top);
+    // Moving a Per-Monitor-v2 WebView2 window across monitors with different DPI scales can
+    // trigger a WM_DPICHANGED resize that overrides our requested physical rect; re-apply once
+    // if the resulting window rectangle drifted.
+    if let Ok(hwnd) = win.hwnd() {
+        let mut actual: RECT = unsafe { std::mem::zeroed() };
+        if unsafe { GetWindowRect(hwnd.0 as windows_sys::Win32::Foundation::HWND, &mut actual) } != 0 {
+            let aw = (actual.right - actual.left).max(0) as u32;
+            let ah = (actual.bottom - actual.top).max(0) as u32;
+            if actual.left != rect.x
+                || actual.top != rect.y
+                || aw != rect.width.max(1)
+                || ah != rect.height.max(1)
+            {
+                apply_hud_window_rect_no_activate(win, rect, always_on_top);
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn apply_minigame_overlay_rect_dpi_safe(
+    win: &tauri::WebviewWindow,
+    rect: &WindowRect,
+    always_on_top: bool,
+) {
+    apply_hud_window_rect_no_activate(win, rect, always_on_top);
+}
+
+/// Resolves HUD geometry for Red Vine advice anchored on the same monitor as the game window
+/// when the user has not manually positioned the HUD, avoiding covering the center cards/shop.
+fn resolve_redvine_hud_geometry(
+    hud_win: &tauri::WebviewWindow,
+    state: &AppState,
+    game_rect: &WindowRect,
+    override_visible_height: Option<u32>,
+) -> (HudGeometry, WindowRect) {
+    let saved_bounds = state
+        .config
+        .lock()
+        .ok()
+        .and_then(|c| c.hud_bounds.clone());
+    if saved_bounds.is_some() {
+        return resolve_current_hud_geometry(hud_win, state, override_visible_height);
+    }
+    let vis_h = override_visible_height
+        .unwrap_or_else(|| state.hud_visible_height.load(Ordering::Relaxed) as u32)
+        .max(160);
+    let probe_x = game_rect.x + (game_rect.width as i32 / 2);
+    let probe_y = game_rect.y + (game_rect.height as i32 / 2);
+    let (work_phys, scale) = work_area_and_scale_for_phys_point(hud_win, probe_x, probe_y);
+    let work_log = LogicalRect {
+        x: (work_phys.x as f64 / scale).round() as i32,
+        y: (work_phys.y as f64 / scale).round() as i32,
+        w: (work_phys.width as f64 / scale).round() as i32,
+        h: (work_phys.height as f64 / scale).round() as i32,
+    };
+    let width = HUD_DEFAULT_WIDTH.min((work_log.w - 24).max(HUD_MIN_WIDTH as i32) as u32);
+    let max_height = HUD_DEFAULT_MAX_HEIGHT.min((work_log.h - 48).max(HUD_MIN_HEIGHT as i32) as u32);
+    let visible_height = vis_h.clamp(HUD_MIN_HEIGHT, max_height);
+    // Anchor at the lower-left edge of the game monitor work area (open margin away from center cards,
+    // shop offers, and top-right score/seals).
+    let x = work_log.x + 14;
+    let y = (work_log.y + work_log.h - visible_height as i32 - 20).max(work_log.y + 14);
+    let geom = HudGeometry {
+        x,
+        y,
+        width,
+        max_height,
+        visible_height,
+        avoided_minimap: true,
+    };
+    let phys = hud_geometry_to_phys_rect(&geom, scale);
+    (geom, phys)
+}
+
 fn sync_minigame_overlay_window(app: &AppHandle, payload: &minigame::MinigameOverlayPayload) {
     if let Some(advice) = &payload.redvine {
         let _ = app.emit_to("hud", "redvine-advice", advice);
+        let _ = app.emit_to("main", "redvine-advice", advice);
     }
     let _ = app.emit_to("minigame", "minigame-overlay-update", payload.clone());
     let active = payload.active;
@@ -9630,14 +9760,24 @@ fn sync_minigame_overlay_window(app: &AppHandle, payload: &minigame::MinigameOve
         let verify_mode = st.minigame_verify_mode.load(Ordering::Relaxed);
         if show_advice && st.minigame.redvine_active() {
             if let Some(hud) = app_c.get_webview_window("hud") {
-                if !st.hud_visible.swap(true, Ordering::SeqCst) || !st.minigame_overlay_visible.load(Ordering::Relaxed) {
-                    let (geom, area) = resolve_current_hud_geometry(&hud, &st, None);
-                    let _ = set_window_capture_excluded(&hud, true);
-                    apply_hud_window_rect_no_activate(&hud, &area, aot);
-                    st.hud_click_through.store(true, Ordering::SeqCst);
-                    show_hud_window_no_activate(&hud, true, aot);
-                    let _ = app_c.emit_to("hud", "hud-interactive-changed", false);
-                    let _ = app_c.emit_to("hud", "hud-geometry-updated", geom);
+                if active {
+                    if !st.hud_visible.swap(true, Ordering::SeqCst)
+                        || !st.minigame_overlay_visible.load(Ordering::Relaxed)
+                    {
+                        let (geom, area) = resolve_redvine_hud_geometry(&hud, &st, &rect, None);
+                        let _ = set_window_capture_excluded(&hud, true);
+                        apply_minigame_overlay_rect_dpi_safe(&hud, &area, aot);
+                        st.hud_click_through.store(true, Ordering::SeqCst);
+                        show_hud_window_no_activate(&hud, true, aot);
+                        let _ = app_c.emit_to("hud", "hud-interactive-changed", false);
+                        let _ = app_c.emit_to("hud", "hud-geometry-updated", geom);
+                    }
+                } else {
+                    let hud_dragging = !st.hud_click_through.load(Ordering::Relaxed)
+                        || hud.is_focused().unwrap_or(false);
+                    if !hud_dragging && st.hud_visible.swap(false, Ordering::SeqCst) {
+                        hide_hud_window_cleanly(&hud);
+                    }
                 }
             }
         }
@@ -9658,7 +9798,7 @@ fn sync_minigame_overlay_window(app: &AppHandle, payload: &minigame::MinigameOve
                     .unwrap_or(true);
                 if !was_visible || rect_changed {
                     disable_dwm_transitions(&win);
-                    apply_hud_window_rect_no_activate(&win, &rect, aot);
+                    apply_minigame_overlay_rect_dpi_safe(&win, &rect, aot);
                 }
                 if !was_visible {
                     if !verify_mode {
@@ -9729,6 +9869,7 @@ fn show_minigame_overlay_notice(
         client_rect,
         annotations: Vec::new(),
         qte_telemetry: None,
+        coffee_stats: None,
         redvine: None,
     };
     sync_minigame_overlay_window(app, &payload);
@@ -9854,6 +9995,7 @@ async fn toggle_minigame_internal(
                             .to_string(),
                         last_stop_reason: None,
                         privilege: priv_st,
+                        coffee_stats: None,
                     });
                 }
             }
@@ -9865,6 +10007,10 @@ async fn toggle_minigame_internal(
         mode,
         capture_backend: cfg.capture_backend.clone(),
         coffee_qte_lead_ms: cfg.coffee_qte_lead_ms,
+        coffee_action_key: cfg.coffee_action_key.clone(),
+        coffee_auto_select: cfg.coffee_auto_select,
+        coffee_auto_heat: cfg.coffee_auto_heat,
+        coffee_auto_froth: cfg.coffee_auto_froth,
         redvine_dir: state.data_dir.join("redvine"),
         redvine_deck: cfg.redvine_deck.min(5),
         hotkey_toggle: cfg.hotkey_minigame_toggle.clone(),
@@ -9886,9 +10032,13 @@ async fn toggle_minigame_internal(
             sync_minigame_hotkeys_now(&app_dn, false);
             if game == minigame::MinigameKind::RedVine {
                 let _ = app_dn.emit_to("hud", "redvine-advice", ());
-                if let Some(hud) = app_dn.get_webview_window("hud") {
-                    let _ = set_window_capture_excluded(&hud, false);
-                }
+                let _ = app_dn.emit_to("main", "redvine-advice", ());
+                let app_hud = app_dn.clone();
+                let _ = app_dn.run_on_main_thread(move || {
+                    if let Some(hud) = app_hud.get_webview_window("hud") {
+                        let _ = set_window_capture_excluded(&hud, false);
+                    }
+                });
                 sync_hud_window_and_hotkeys(&app_dn, true);
             }
             use minigame::input_exec::StopReason;
@@ -10055,6 +10205,51 @@ async fn redvine_library(state: State<'_, AppState>) -> Result<Vec<minigame::red
 }
 
 #[tauri::command]
+async fn redvine_reset_library(
+    state: State<'_, AppState>,
+    only_blocked: bool,
+) -> Result<usize, String> {
+    if state.minigame.redvine_active() {
+        return Err("请先停止红藤秘弈辅助再操作记忆库".into());
+    }
+    let dir = state.data_dir.join("redvine");
+    tokio::task::spawn_blocking(move || {
+        if only_blocked {
+            minigame::redvine::clear_blocked(&dir)
+        } else {
+            minigame::redvine::reset_library(&dir).map(|_| 0)
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn redvine_clear_ocr(state: State<'_, AppState>) -> Result<usize, String> {
+    if state.minigame.redvine_active() {
+        return Err("请先停止红藤秘弈辅助再清理离线组件".into());
+    }
+    let dir = state.data_dir.join("redvine");
+    tokio::task::spawn_blocking(move || minigame::redvine::clear_ocr_cache(&dir))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn redvine_get_state(state: State<'_, AppState>) -> Option<minigame::redvine::RedvineStateSnapshot> {
+    state.minigame.redvine_state_snapshot()
+}
+
+#[tauri::command]
+fn redvine_override_level(
+    state: State<'_, AppState>,
+    kind: usize,
+    level: u32,
+) -> Result<(), String> {
+    state.minigame.queue_redvine_level_override(kind, level)
+}
+
+#[tauri::command]
 async fn redvine_resources(app: AppHandle, state: State<'_, AppState>, install: bool) -> Result<bool, String> {
     let dir = state.data_dir.join("redvine");
     if install {
@@ -10073,14 +10268,22 @@ async fn diagnose_minigame_snapshot(
 ) -> Result<minigame::MinigameDiagnosticResult, String> {
     let cfg = snapshot_config(&state);
     let backend = cfg.capture_backend.clone();
+    let main_hwnd_raw = state.main_hwnd.load(Ordering::Relaxed);
+    let (main_visible, main_rect) = query_main_window_visibility_and_rect(main_hwnd_raw);
+    let own_main_rect = if main_visible { main_rect } else { None };
     if cfg.minigame_selected == "redvine" {
         let dir = state.data_dir.join("redvine");
-        return tokio::task::spawn_blocking(move || minigame::redvine::diagnose(&backend, &dir))
-            .await.map_err(|e|e.to_string())?;
-    }
-    tokio::task::spawn_blocking(move || minigame::diagnose_coffee_snapshot(&backend))
+        return tokio::task::spawn_blocking(move || {
+            minigame::redvine::diagnose(&backend, &dir, own_main_rect)
+        })
         .await
-        .map_err(|e| format!("诊断任务异常: {}", e))?
+        .map_err(|e| e.to_string())?;
+    }
+    tokio::task::spawn_blocking(move || {
+        minigame::diagnose_coffee_snapshot(&backend, own_main_rect)
+    })
+    .await
+    .map_err(|e| format!("诊断任务异常: {}", e))?
 }
 
 #[cfg(windows)]
@@ -10204,6 +10407,7 @@ fn run_live_minigame_overlay_verification(app: AppHandle) {
                 detail: None,
             }],
             qte_telemetry: None,
+            coffee_stats: None,
             redvine: None,
         };
         sync_minigame_overlay_window(&app, &payload);
@@ -10517,6 +10721,7 @@ pub fn run() {
         mobile_route_rev: AtomicU64::new(1),
         mobile_nav_rev: AtomicU64::new(1),
         mobile_pack_rev: AtomicU64::new(1),
+        mobile_ui_rev: AtomicU64::new(1),
         last_nav_emitted: Mutex::new(NavigationStatePayload::inactive()),
         proximity_hud: Mutex::new(ProximityEngine::new()),
         update_status: Mutex::new(init_update_status),
@@ -11147,6 +11352,10 @@ pub fn run() {
             diagnose_minigame_snapshot,
             redvine_resources,
             redvine_library,
+            redvine_reset_library,
+            redvine_clear_ocr,
+            redvine_get_state,
+            redvine_override_level,
         ])
         .build(tauri::generate_context!())
         .expect("error while running Silver Palace Map Companion")

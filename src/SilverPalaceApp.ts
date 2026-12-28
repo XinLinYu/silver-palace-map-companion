@@ -157,6 +157,10 @@ export class SilverPalaceApp {
     minigameMode: 'autoExecute',
     minigameAutoRiskAccepted: true,
     coffeeQteLeadMs: 28,
+    coffeeActionKey: 'Space',
+    coffeeAutoSelect: true,
+    coffeeAutoHeat: true,
+    coffeeAutoFroth: true,
   };
   private progress: ProgressSummary = {
     collectedIds: [],

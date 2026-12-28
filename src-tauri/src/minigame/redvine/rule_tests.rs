@@ -282,3 +282,385 @@ fn saturated_set_growth_parse_and_real_late_game_scores() {
     ];
     assert_eq!(score(&g, 31, false).points, 13379);
 }
+
+#[test]
+fn over_16_contacts_out_of_range_mask_and_chaos_discard_never_panic_or_bias_suit0() {
+    let mut g = table(&[13, 13, 12, 10, 9, 8, 7, 6], &[]);
+    for s in 0..8 {
+        g.cards[s].suit = 1;
+    }
+    // 18 contacts (> 16 cap) with 加冕 at slot 17 and 血蔷之冠 at slot 0
+    g.contacts = vec![Contact { name: "血蔷之冠", ..Default::default() }; 17];
+    g.contacts.push(Contact { name: "加冕", ..Default::default() });
+    let s = score(&g, 0xFFFF_FFFF, true);
+    assert!(s.points > 0);
+    assert_eq!(score(&g, 0, true).points, 0);
+
+    // Hand with Chaos card (mark=8, rank=0, suit=0) + 4 suit-2 cards + out-of-range selected bit
+    let mut g2 = Game::new(0);
+    g2.target = 5000;
+    g2.hands = 2;
+    g2.discards = 2;
+    g2.cards = vec![
+        Card { rank: 0, suit: 0, mark: 8, extra: 0 },
+        Card { rank: 14, suit: 2, mark: 0, extra: 0 },
+        Card { rank: 12, suit: 2, mark: 0, extra: 0 },
+        Card { rank: 10, suit: 2, mark: 0, extra: 0 },
+        Card { rank: 7, suit: 2, mark: 0, extra: 0 },
+        Card { rank: 3, suit: 0, mark: 0, extra: 0 },
+        Card { rank: 2, suit: 3, mark: 0, extra: 0 },
+    ];
+    let adv = crate::minigame::redvine::strategy::play(&g2, 0x8000_0001, None);
+    assert!(!adv.action.is_empty());
+}
+
+#[test]
+fn gosper_subsets_matches_bruteforce_and_solver_benchmarks_fast() {
+    use std::collections::BTreeSet;
+    for n in 0..=11 {
+        for min_k in 0..=5u32 {
+            for max_k in 0..=5u32 {
+                let got: Vec<u32> = subsets_range(n, min_k, max_k).collect();
+                let lo = min_k.max(1);
+                let expected_set: BTreeSet<u32> = (1u32..(1u32 << n))
+                    .filter(|m| {
+                        let c = m.count_ones();
+                        c >= lo && c <= max_k
+                    })
+                    .collect();
+                let got_set: BTreeSet<u32> = got.iter().copied().collect();
+                assert_eq!(got.len(), got_set.len(), "duplicate mask for n={n} {min_k}..={max_k}");
+                assert_eq!(got_set, expected_set, "mismatch for n={n} {min_k}..={max_k}");
+                // Verify non-decreasing popcount and strictly ascending mask within each popcount
+                for w in got.windows(2) {
+                    let (a, b) = (w[0], w[1]);
+                    let (ca, cb) = (a.count_ones(), b.count_ones());
+                    assert!(ca <= cb);
+                    if ca == cb {
+                        assert!(a < b);
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(subsets_range(16, 16, 16).collect::<Vec<_>>(), vec![0xFFFF]);
+
+    // Benchmark RedVine play() + shop() on a rich 5-contact midgame state
+    let mut g = Game::new(0);
+    g.target = 6000;
+    g.hands = 2;
+    g.discards = 3;
+    g.money = 18;
+    g.round = 4;
+    g.rounds = 8;
+    g.contacts = vec![
+        Contact { name: "默契之冠", sell: 3, ..Default::default() },
+        Contact { name: "饱和集", growth: 3, sell: 4, ..Default::default() },
+        Contact { name: "火漆收藏家", growth: 2, sell: 4, ..Default::default() },
+        Contact { name: "辐射", sell: 3, ..Default::default() },
+        Contact { name: "穷途之冠", sell: 3, ..Default::default() },
+    ];
+    g.seals = vec!["赋权", "结晶"];
+    g.cards = g.pack[..8].to_vec();
+    g.left = g.pack[8..].to_vec();
+
+    let t_play = std::time::Instant::now();
+    let adv_play = crate::minigame::redvine::strategy::play(&g, 0, None);
+    let play_ms = t_play.elapsed().as_secs_f64() * 1000.0;
+    assert!(!adv_play.action.is_empty());
+
+    let offers = [
+        Offer { name: "亲与爱", price: 6, extra: 0, slot: 0 },
+        Offer { name: "顺与从", price: 6, extra: 0, slot: 1 },
+        Offer { name: "双子之冠", price: 4, extra: 0, slot: 2 },
+        Offer { name: "三花拉格", price: 3, extra: 0, slot: 3 },
+        Offer { name: "赋权", price: 3, extra: 0, slot: 4 },
+        Offer { name: "溢流", price: 4, extra: 0, slot: 5 },
+    ];
+    let t_shop = std::time::Instant::now();
+    let adv_shop = crate::minigame::redvine::strategy::shop(&g, &offers, 5);
+    let shop_ms = t_shop.elapsed().as_secs_f64() * 1000.0;
+    assert!(!adv_shop.action.is_empty());
+    println!(
+        "BENCH RedVine solver: play(8 cards, 2 seals, 5 contacts)={:.2}ms (act={}), shop(6 offers full-replace)={:.2}ms (act={})",
+        play_ms, adv_play.action, shop_ms, adv_shop.action
+    );
+}
+
+#[test]
+fn traditional_chinese_normalization_and_card_scoring_order_optimization() {
+    // Traditional Chinese names & growth text normalize to canonical Simplified forms
+    assert_eq!(named("雙射之冠"), Some("双射之冠"));
+    assert_eq!(named("煙燻拉格"), Some("烟熏拉格"));
+    assert_eq!(named("矯飾"), Some("矫饰"));
+    assert_eq!(parse_growth("双射之冠", "當前可信度+24"), Some(3));
+    assert_eq!(parse_growth("节律之冠", "當前傳聞+30"), Some(2));
+    assert_eq!(parse_growth("偏爱之冠", "當前2次"), Some(2));
+
+    // Card scoring order: placing a ×2 card (献身, mark=4) before a +10 mult card (狡猾, extra=2)
+    // yields strictly fewer points than ordering +10 mult first then ×2!
+    let mut g = Game::new(0);
+    g.cards = vec![
+        Card { rank: 14, suit: 0, mark: 4, extra: 0 }, // ×2 mult
+        Card { rank: 14, suit: 1, mark: 0, extra: 2 }, // +10 mult
+    ];
+    let s = score(&g, 0b11, true);
+    assert_eq!(s.card_order, vec![1, 0], "Must recommend moving +mult card left of ×mult card");
+    let best_pts = s.card_order_points.expect("reordering must yield higher points");
+    assert!(best_pts > s.points, "expected {best_pts} > {}", s.points);
+}
+
+#[test]
+fn three_seal_chaining_and_full_seal_slot_replacement_in_shop() {
+    // 1. With 3 seals held, solver should evaluate chains across slots (0, 2) even when slot 1 is filler
+    let mut g = Game::new(0);
+    g.target = 900;
+    g.hands = 1;
+    g.discards = 0;
+    g.seal_capacity = 3;
+    g.seals = vec!["取悦", "结晶", "献礼"];
+    g.cards = vec![
+        Card { rank: 14, suit: 0, mark: 0, extra: 0 },
+        Card { rank: 14, suit: 1, mark: 0, extra: 0 },
+        Card { rank: 2, suit: 2, mark: 0, extra: 0 },
+    ];
+    let adv = crate::minigame::redvine::strategy::play(&g, 0, None);
+    assert_eq!(adv.action, "seal", "Should chain seals when needed to clear target");
+
+    // 2. When seal slots are full with a low-value seal and a high-value seal is offered in shop,
+    // solver recommends selling the weak seal ("sellSeal") to buy the stronger one.
+    let mut gs = Game::new(0);
+    gs.round = 3;
+    gs.rounds = 8;
+    gs.money = 30;
+    gs.seal_capacity = 2;
+    gs.seals = vec!["嬗变", "嬗变"];
+    gs.contacts = vec![
+        Contact { name: "安可", ..Default::default() },
+        Contact { name: "霜雪之冠", ..Default::default() },
+        Contact { name: "血蔷之冠", ..Default::default() },
+        Contact { name: "金月之冠", ..Default::default() },
+        Contact { name: "长风之冠", ..Default::default() },
+    ];
+    let offers = [Offer { name: "取悦", price: 3, extra: 0, slot: 0 }];
+    let shop_adv = crate::minigame::redvine::strategy::shop(&gs, &offers, 0);
+    assert_eq!(shop_adv.action, "sellSeal");
+    assert_eq!(shop_adv.item, "取悦");
+    assert_eq!(shop_adv.alternative, "嬗变");
+}
+
+#[test]
+fn card_order_property_matches_exact_reordered_scoring_and_never_leaks_to_non_play() {
+    // 1. Property test over 240 diverse hands (marks, editions, retriggers, per-card & end-of-hand contacts, 加冕):
+    // whenever score() reports card_order + card_order_points, physically reordering g.cards into
+    // that exact order MUST produce the exact predicted points!
+    let mut seed = 0x5EED_CAFE_1234_5678u64;
+    let mut next_u64 = || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        seed
+    };
+    let contact_pool = [
+        "霜雪之冠", "首秀", "偶合之冠", "储君之冠", "加冕", "安可", "奇数至上", "偶数至上",
+        "辐射", "亲与爱", "双射之冠", "饱和集", "稳定结构", "同盟",
+    ];
+    let mut verified_reorders = 0usize;
+    for case in 0..1200usize {
+        let mut g = Game::new(0);
+        g.known.fill(true);
+        let n_cards = 3 + (next_u64() as usize % 3); // 3..=5 cards
+        let mut cards = Vec::with_capacity(n_cards);
+        let base_rank = 11 + (case as u8 % 4); // J..A to hit face/加冕/pair frequently
+        for i in 0..n_cards {
+            let rank = if i < 2 { base_rank } else { 2 + (next_u64() as u8 % 13) };
+            let suit = (next_u64() as u8) % 4;
+            let mark = [0u8, 1, 2, 3, 4, 5, 7][next_u64() as usize % 7];
+            let extra = (next_u64() as u8) % 4;
+            cards.push(Card { rank, suit, mark, extra });
+        }
+        g.cards = cards;
+        let n_contacts = next_u64() as usize % 4;
+        for _ in 0..n_contacts {
+            let name = contact_pool[next_u64() as usize % contact_pool.len()];
+            g.contacts.push(Contact {
+                name,
+                growth: (next_u64() as u32) % 4,
+                extra: (next_u64() as u8) % 4,
+                ..Default::default()
+            });
+        }
+        let mask = (1u32 << n_cards) - 1;
+        let s = score(&g, mask, true);
+        if let Some(pred_pts) = s.card_order_points {
+            assert!(!s.card_order.is_empty());
+            assert!(s.order.is_empty(), "card_order must not be emitted simultaneously with contact reorder");
+            assert!(pred_pts > s.points);
+
+            // Physically permute the scoring slots in g.cards according to s.card_order
+            let mut sorted_slots = s.card_order.clone();
+            sorted_slots.sort_unstable();
+            let mut g_reordered = g.clone();
+            for (&dst, &src) in sorted_slots.iter().zip(s.card_order.iter()) {
+                g_reordered.cards[dst] = g.cards[src];
+            }
+            let actual = score(&g_reordered, mask, false);
+            assert_eq!(
+                actual.points, pred_pts,
+                "case {case}: predicted card_order_points={pred_pts} != actual reordered score {}",
+                actual.points
+            );
+            verified_reorders += 1;
+        }
+    }
+    assert!(
+        verified_reorders >= 20,
+        "Property test must exercise at least 20 real card reorderings; got {verified_reorders}"
+    );
+
+    // 2. Non-play actions ("discard", "seal", "cancel", "sort") must NEVER leak stale card_order
+    let mut g = Game::new(0);
+    g.known.fill(true);
+    g.target = 50000;
+    g.hands = 1;
+    g.discards = 2;
+    g.seals = vec!["取悦"];
+    g.cards = vec![
+        Card { rank: 14, suit: 0, mark: 4, extra: 0 }, // ×2 mult
+        Card { rank: 14, suit: 1, mark: 0, extra: 2 }, // +10 mult -> base play has card_order=[1,0]
+        Card { rank: 3, suit: 2, mark: 0, extra: 0 },
+        Card { rank: 5, suit: 3, mark: 0, extra: 0 },
+    ];
+    for using in [None, Some(0)] {
+        let adv = crate::minigame::redvine::strategy::play(&g, 0, using);
+        if adv.action != "play" {
+            assert!(adv.card_order.is_empty(), "Leaked card_order on action={}", adv.action);
+            assert!(adv.card_order_points.is_none(), "Leaked card_order_points on action={}", adv.action);
+        }
+    }
+
+    // 3. Junk-card padding pads harmless off-suit singletons but NEVER breaks a kept 3-card flush or pair
+    let mut gp = Game::new(0);
+    gp.known.fill(true);
+    gp.target = 2000;
+    gp.hands = 2;
+    gp.discards = 0;
+    gp.cards = vec![
+        Card { rank: 14, suit: 0, mark: 0, extra: 0 }, // Pair A
+        Card { rank: 14, suit: 1, mark: 0, extra: 0 }, // Pair A (played)
+        Card { rank: 4, suit: 2, mark: 0, extra: 0 },  // Kept 3-card suit 2 flush draw
+        Card { rank: 6, suit: 2, mark: 0, extra: 0 },  // Kept 3-card suit 2 flush draw
+        Card { rank: 8, suit: 2, mark: 0, extra: 0 },  // Kept 3-card suit 2 flush draw
+        Card { rank: 2, suit: 3, mark: 0, extra: 0 },  // True off-suit junk -> SHOULD be padded!
+    ];
+    let adv_pad = crate::minigame::redvine::strategy::play(&gp, 0, None);
+    assert_eq!(adv_pad.action, "play");
+    assert!(adv_pad.mask & (1 << 5) != 0, "Harmless off-suit 2 must be padded to cycle deck");
+    assert_eq!(
+        adv_pad.mask & ((1 << 2) | (1 << 3) | (1 << 4)),
+        0,
+        "Kept 3-card flush draw must NOT be thrown away as junk padding"
+    );
+
+    // 4. Every Simplified Chinese catalogue entry round-trips identically through named() & normalize_zh()
+    for &item in CONTACTS.iter().chain(SEALS.iter()).chain(SODAS.iter()) {
+        assert_eq!(named(item), Some(item), "normalize_zh broke canonical entry {item}");
+    }
+}
+
+#[test]
+fn overflow_seal_when_using_confirms_instead_of_cancel_loop() {
+    let mut g = Game::new(0);
+    g.known.fill(true);
+    g.target = 300;
+    g.hands = 4;
+    g.discards = 3;
+    g.money = 20;
+    g.seals = vec!["取悦", "溢流"];
+    g.cards = vec![
+        Card { rank: 14, suit: 0, ..Default::default() },
+        Card { rank: 14, suit: 1, ..Default::default() },
+        Card { rank: 14, suit: 2, ..Default::default() },
+        Card { rank: 13, suit: 0, ..Default::default() },
+        Card { rank: 13, suit: 1, ..Default::default() },
+    ];
+
+    // Step 1: Not using yet -> advises using 溢流 at slot 1
+    let a1 = crate::minigame::redvine::strategy::play(&g, 0, None);
+    assert_eq!(a1.action, "seal");
+    assert_eq!(a1.slot, 1);
+    assert_eq!(a1.item, "溢流");
+
+    // Step 2: Player clicked 溢流 (using = Some(1)) -> MUST advise confirming ("target", mask = 0), NEVER "cancel"
+    let a2 = crate::minigame::redvine::strategy::play(&g, 0, Some(1));
+    assert_eq!(a2.action, "target");
+    assert_eq!(a2.slot, 1);
+    assert_eq!(a2.mask, 0);
+    assert_eq!(a2.item, "溢流");
+
+    // Step 3: If money is too low (not worth using), clicking 溢流 accidentally advises cancel
+    g.money = 4;
+    let a3 = crate::minigame::redvine::strategy::play(&g, 0, Some(1));
+    assert_eq!(a3.action, "cancel");
+}
+
+#[test]
+fn score_fast_matches_full_score_exact_across_all_contacts_and_editions() {
+    let sample_cards = vec![
+        Card { rank: 14, suit: 0, mark: 4, extra: 3 },
+        Card { rank: 13, suit: 0, mark: 2, extra: 2 },
+        Card { rank: 12, suit: 0, mark: 1, extra: 1 },
+        Card { rank: 11, suit: 1, mark: 3, extra: 0 },
+        Card { rank: 10, suit: 0, mark: 7, extra: 0 },
+        Card { rank: 8, suit: 2, mark: 5, extra: 0 },
+        Card { rank: 5, suit: 3, mark: 6, extra: 0 },
+        Card { rank: 0, suit: 0, mark: 8, extra: 0 },
+    ];
+    // Test every single contact in CONTACTS (in groups of 5, plus 加冕 combinations & editions)
+    for (chunk_idx, chunk) in CONTACTS.chunks(5).enumerate() {
+        let mut g = Game::new(chunk_idx % 6);
+        g.known.fill(true);
+        g.hands = if chunk_idx % 2 == 0 { 1 } else { 3 };
+        g.discards = (chunk_idx % 4) as u32;
+        g.last_kind = Some(0);
+        g.cards = sample_cards.clone();
+        g.contacts = chunk
+            .iter()
+            .enumerate()
+            .map(|(i, &name)| Contact {
+                name,
+                growth: (i as u32 + 1) * 2,
+                extra: ((chunk_idx + i) % 4) as u8,
+                sell: 3,
+                needs_sync: false,
+            })
+            .collect();
+        if chunk_idx % 3 == 0 {
+            g.contacts.push(Contact {
+                name: "加冕",
+                growth: 0,
+                extra: 3,
+                sell: 4,
+                needs_sync: false,
+            });
+        }
+        for optimize in [false, true] {
+            let ctx = ScoreContext::new(&g, optimize);
+            for m in subsets(g.cards.len(), 5).take(40) {
+                let full = score(&g, m, optimize);
+                let fast = score_fast(&g, &ctx, m, optimize);
+                assert_eq!(
+                    fast.points, full.points,
+                    "points mismatch chunk={chunk_idx} opt={optimize} mask={m}"
+                );
+                assert!(
+                    (fast.coins - full.coins).abs() < 1e-9,
+                    "coins mismatch chunk={chunk_idx} opt={optimize} mask={m}"
+                );
+                assert_eq!(
+                    fast.order_len,
+                    full.order.len(),
+                    "order_len mismatch chunk={chunk_idx} opt={optimize} mask={m}"
+                );
+            }
+        }
+    }
+}

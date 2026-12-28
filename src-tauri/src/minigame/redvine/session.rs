@@ -8,8 +8,62 @@ use super::{
 };
 use std::collections::HashMap;
 
+#[derive(Clone, Debug, Default, serde::Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RedvineContactSummary {
+    pub name: String,
+    pub growth: u32,
+    pub extra: u8,
+    pub needs_sync: bool,
+}
+
+#[derive(Clone, Debug, Default, serde::Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RedvineStateSnapshot {
+    pub deck: usize,
+    pub deck_name: String,
+    pub levels: [u32; 9],
+    pub known: [bool; 9],
+    pub remaining: usize,
+    pub total: usize,
+    pub estimated: bool,
+    pub round: u32,
+    pub rounds: u32,
+    pub contacts: Vec<RedvineContactSummary>,
+}
+
+/// Infers the starting deck on Round 1 when deck-specific starting conditions are unambiguous.
+pub(super) fn infer_round1_deck(b: &Board) -> Option<usize> {
+    if b.round != 1 || b.shop || !b.contacts.is_empty() || b.score != 0 {
+        return None;
+    }
+    if b.total == 40 {
+        return Some(2);
+    }
+    if b.capacity == 6 && b.hands == 3 {
+        return Some(1);
+    }
+    if b.capacity == 4 && b.cards.len() >= 10 {
+        return Some(4);
+    }
+    if b.total == 52
+        && b.capacity == 5
+        && b.hands == 4
+        && b.money <= 10
+        && b.cards.len() >= 8
+        && b.cards.iter().all(|c| c.mark != 8 && c.suit >= 2)
+    {
+        return Some(5);
+    }
+    if b.total == 52 && b.capacity == 5 && b.hands == 4 && b.money >= 15 {
+        return Some(0);
+    }
+    None
+}
+
 pub struct Pilot {
     pub game: Game,
+    configured_deck: usize,
     pub board: Board,
     pub ui: Layout,
     pub library: Library,
@@ -119,10 +173,73 @@ impl Pilot {
     pub fn invalidate(&mut self) {
         self.pending = None;
     }
+    pub fn has_pending(&self) -> bool {
+        self.pending.is_some()
+    }
+    pub fn state_snapshot(&self) -> RedvineStateSnapshot {
+        let g = &self.game;
+        RedvineStateSnapshot {
+            deck: g.deck,
+            deck_name: DECKS[g.deck.min(5)].to_owned(),
+            levels: g.levels,
+            known: g.known,
+            remaining: g.left.len(),
+            total: g.pack.len(),
+            estimated: g.estimated,
+            round: g.round,
+            rounds: g.rounds,
+            contacts: g
+                .contacts
+                .iter()
+                .filter(|c| !c.name.is_empty())
+                .map(|c| RedvineContactSummary {
+                    name: c.name.to_owned(),
+                    growth: c.growth,
+                    extra: c.extra,
+                    needs_sync: c.needs_sync,
+                })
+                .collect(),
+        }
+    }
+    pub fn apply_level_override(&mut self, kind: usize, level: u32) -> bool {
+        if kind >= 9 || !(1..=99).contains(&level) {
+            return false;
+        }
+        let g = &mut self.game;
+        g.levels[kind] = level;
+        g.pending_levels[kind] = false;
+        g.known[kind] = true;
+        self.applied = format!("手动校准 {} Lv.{}", TYPES[kind], level);
+        self.library
+            .log(g.round, "manual-level", TYPES[kind], &level.to_string());
+        if !self.board.cards.is_empty() || self.board.shop {
+            let mut a = if self.board.shop {
+                strategy::shop(g, &self.board.offers, self.board.refresh)
+            } else {
+                strategy::play(g, self.board.selected, self.board.using)
+            };
+            a.shop = self.board.shop;
+            a.money = g.money;
+            a.round = g.round;
+            a.rounds = g.rounds;
+            a.applied.clone_from(&self.applied);
+            a.learned = self.library.learned();
+            self.advice = a;
+        }
+        true
+    }
+    pub fn current_advice(&self, view: &View<'_>) -> (Advice, Vec<OverlayAnnotation>) {
+        (self.advice.clone(), self.annotations(view))
+    }
+    pub fn current_advice_only(&self) -> Advice {
+        self.advice.clone()
+    }
     pub fn new(deck: usize, library: Library) -> Self {
-        library.log(0, "deck", DECKS[deck.min(5)], "");
+        let configured_deck = deck.min(5);
+        library.log(0, "deck", DECKS[configured_deck], "");
         Self {
-            game: Game::new(deck.min(5)),
+            game: Game::new(configured_deck),
+            configured_deck,
             board: Board::default(),
             ui: Layout::default(),
             library,
@@ -148,9 +265,23 @@ impl Pilot {
                 && !self.board.shop
                 && self.observed.is_none()
             {
-                let title = view.ocr.line(view.img, view.top([1030, 295, 500, 60]));
-                let result = if title.contains("出牌得分") {
-                    let points = view.ocr.line(view.img, view.top([1010, 350, 540, 77]));
+                let title_top = view.ocr.line(view.img, view.top([1030, 295, 500, 60]));
+                let is_score_title = |t: &str| {
+                    normalize_zh(t).contains("出牌得分") || t.to_ascii_lowercase().contains("score")
+                };
+                let score_anchor = if is_score_title(&title_top) {
+                    Some(true)
+                } else {
+                    let title_mid = view.ocr.line(view.img, view.mid([1030, 295, 500, 60]));
+                    is_score_title(&title_mid).then_some(false)
+                };
+                let result = if let Some(use_top) = score_anchor {
+                    let pts_rect = if use_top {
+                        view.top([1010, 350, 540, 77])
+                    } else {
+                        view.mid([1010, 350, 540, 77])
+                    };
+                    let points = view.ocr.line(view.img, pts_rect);
                     super::vision::numbers(&points)
                         .first()
                         .copied()
@@ -213,7 +344,7 @@ impl Pilot {
             } else {
                 strategy::play(g, b.selected, b.using)
             };
-            if b.shop && b.unread != 0 && matches!(a.action, "next" | "refresh" | "sell") {
+            if b.shop && b.unread != 0 && matches!(a.action, "next" | "refresh" | "sell" | "sellSeal") {
                 a = Advice {
                     action: "checkShop",
                     slot: b.unread.trailing_zeros() as usize,
@@ -274,7 +405,7 @@ impl Pilot {
         let lib = &mut self.library;
         let g = &mut self.game;
         if b.round < g.round || !b.shop && b.round == 1 && prev.shop {
-            *g = Game::new(g.deck);
+            *g = Game::new(self.configured_deck);
             self.shop_anchor = None;
             self.shop_anchor_ui = None;
             self.pending_selection = None;
@@ -467,6 +598,11 @@ impl Pilot {
                     }
                 }
             }
+            if !g.cards.is_empty() {
+                played_mask &= (1u32 << g.cards.len().min(16)) - 1;
+            } else {
+                played_mask = 0;
+            }
             resolved_play_mask = played_mask;
             if played_mask != 0 && prev.using.is_none() && !g.cards.is_empty() {
                 let s = score(g, played_mask, false);
@@ -493,7 +629,12 @@ impl Pilot {
                     }
                 }
                 if delta.is_some_and(|d| d != s.points) {
-                    g.estimated = true
+                    g.estimated = true;
+                    for j in &mut g.contacts {
+                        if j.name == "投机者" {
+                            j.needs_sync = true;
+                        }
+                    }
                 }
                 g.played += 1;
                 let extra = played_mask.count_ones() - s.scoring.count_ones();
@@ -553,15 +694,20 @@ impl Pilot {
             .using
             .filter(|_| !b.shop && b.using.is_none() && prev.seals.len() == b.seals.len() + 1)
         {
-            let name = prev.seals[slot];
+            let name = prev.seals.get(slot).copied().unwrap_or("");
+            let valid_selected = if g.cards.is_empty() {
+                0
+            } else {
+                prev.selected & ((1u32 << g.cards.len().min(16)) - 1)
+            };
             if !name.is_empty()
-                && strategy::seal_targets(name, g.cards.len()).contains(&prev.selected)
+                && strategy::seal_targets(name, g.cards.len()).contains(&valid_selected)
             {
-                let targets = indices(prev.selected)
+                let targets = indices(valid_selected)
                     .map(|i| g.cards[i].label())
                     .collect::<Vec<_>>();
                 lib.log(g.round, "use", name, &targets.join(" "));
-                strategy::change(g, name, prev.selected);
+                strategy::change(g, name, valid_selected);
             } else {
                 g.estimated = true
             }
@@ -573,6 +719,13 @@ impl Pilot {
             self.round_actions = Some((b.hands, b.discards));
             if g.round == 0 {
                 if b.round == 1 {
+                    if let Some(inferred) = infer_round1_deck(b) {
+                        if inferred != g.deck {
+                            *g = Game::new(inferred);
+                            self.applied = format!("自动识别牌组：{}", DECKS[inferred]);
+                            lib.log(1, "auto-deck", DECKS[inferred], "");
+                        }
+                    }
                     g.known.fill(true)
                 } else {
                     g.estimated = true
@@ -599,6 +752,19 @@ impl Pilot {
         g.money = b.money;
         g.capacity = b.capacity;
         g.seal_capacity = b.seal_capacity;
+        let mut prev_counts: HashMap<&'static str, usize> = HashMap::new();
+        for p in &g.contacts {
+            if !p.name.is_empty() {
+                *prev_counts.entry(p.name).or_insert(0) += 1;
+            }
+        }
+        let mut bought_counts: HashMap<&'static str, usize> = HashMap::new();
+        for o in &acquired {
+            if CONTACTS.contains(&o.name) {
+                *bought_counts.entry(o.name).or_insert(0) += 1;
+            }
+        }
+        let mut seen_by_name: HashMap<&'static str, usize> = HashMap::new();
         for (i, j) in b.contacts.iter_mut().enumerate() {
             let detail = b
                 .hover
@@ -606,12 +772,20 @@ impl Pilot {
                 .filter(|(slot, _)| *slot == i)
                 .map(|(_, s)| s.as_str());
             let parsed_growth = detail.and_then(|t| parse_growth(j.name, t));
-            let just_bought = acquired.iter().any(|o| o.name == j.name);
-            if let Some(old) = g
-                .contacts
-                .iter()
-                .find(|p| p.name == j.name && !j.name.is_empty())
-                .filter(|_| !just_bought)
+            let occ_idx = if j.name.is_empty() {
+                0
+            } else {
+                let entry = seen_by_name.entry(j.name).or_insert(0);
+                let cur = *entry;
+                *entry += 1;
+                cur
+            };
+            let prev_n = prev_counts.get(j.name).copied().unwrap_or(0);
+            let just_bought =
+                bought_counts.get(j.name).copied().unwrap_or(0) > 0 && occ_idx >= prev_n;
+            if let Some(old) = (!j.name.is_empty() && !just_bought)
+                .then(|| g.contacts.iter().filter(|p| p.name == j.name).nth(occ_idx))
+                .flatten()
             {
                 if parsed_growth.is_none() {
                     j.growth = old.growth;
@@ -815,6 +989,7 @@ impl Pilot {
         };
         match a.action {
             "contact" | "sell" => add(ui.contacts.get(a.slot), "warn", String::new()),
+            "sellSeal" => add(ui.seals.get(a.slot), "warn", String::new()),
             "seal" | "wax" => add(ui.seals.get(a.slot), "primary", String::new()),
             "checkShop" => add(ui.buys.get(a.slot), "warn", String::new()),
             "buy" => add(ui.buys.get(a.slot), "gold", String::new()),
@@ -856,7 +1031,16 @@ impl Pilot {
                         })),
                         tone,
                         String::new(),
-                    )
+                    );
+                    if a.action == "play" && !a.card_order.is_empty() {
+                        let mut sorted_selected = a.card_order.clone();
+                        sorted_selected.sort_unstable();
+                        for (pos, &card_idx) in a.card_order.iter().enumerate() {
+                            if sorted_selected.get(pos) != Some(&card_idx) {
+                                add(ui.cards.get(card_idx), "primary", (pos + 1).to_string());
+                            }
+                        }
+                    }
                 } else {
                     for i in indices(diff) {
                         let undo = self.board.selected & (1 << i) != 0;

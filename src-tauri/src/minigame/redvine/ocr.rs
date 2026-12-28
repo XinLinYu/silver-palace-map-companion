@@ -1,12 +1,13 @@
 use crate::updater::{sha256_hex_bytes, sha256_hex_file};
 use image::{imageops, RgbaImage};
-use ort::{session::Session, value::Tensor};
+use ort::{session::Session, value::TensorRef};
 use std::{
     collections::HashMap,
     fs,
     io::{Cursor, Read},
-    path::Path,
-    time::Duration,
+    path::{Path, PathBuf},
+    sync::{Mutex, OnceLock},
+    time::{Duration, SystemTime},
 };
 
 const MODEL: &str = "https://huggingface.co/PaddlePaddle/PP-OCRv5_mobile_rec_onnx/resolve/ed152b8b495f84de93cda5709d768548a9127622";
@@ -30,12 +31,72 @@ const FILES: [(&str, &str, usize); 3] = [
     ),
 ];
 
+type VerifiedStamps = [(u64, Option<SystemTime>); 3];
+
+fn ready_cache() -> &'static Mutex<HashMap<PathBuf, VerifiedStamps>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, VerifiedStamps>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn read_file_stamps(dir: &Path) -> Option<VerifiedStamps> {
+    let mut stamps = [(0u64, None); 3];
+    for (idx, (file, _, size)) in FILES.iter().enumerate() {
+        let meta = dir.join(file).metadata().ok()?;
+        if meta.len() != *size as u64 {
+            return None;
+        }
+        stamps[idx] = (meta.len(), meta.modified().ok());
+    }
+    Some(stamps)
+}
+
 pub fn ready(dir: &Path) -> bool {
-    FILES.iter().all(|(file, hash, size)| {
+    let Some(stamps) = read_file_stamps(dir) else {
+        if let Ok(mut cache) = ready_cache().lock() {
+            cache.remove(dir);
+        }
+        return false;
+    };
+    if let Ok(cache) = ready_cache().lock() {
+        if cache.get(dir) == Some(&stamps) {
+            return true;
+        }
+    }
+    let verified = FILES
+        .iter()
+        .all(|(file, hash, _)| sha256_hex_file(&dir.join(file)).is_ok_and(|v| v == *hash));
+    if let Ok(mut cache) = ready_cache().lock() {
+        if verified {
+            cache.insert(dir.to_path_buf(), stamps);
+        } else {
+            cache.remove(dir);
+        }
+    }
+    verified
+}
+
+pub fn clear_cache(dir: &Path) -> Result<usize, String> {
+    if let Ok(mut cache) = ready_cache().lock() {
+        cache.remove(dir);
+    }
+    let mut removed = 0usize;
+    let mut dll_locked = false;
+    for (file, _, _) in FILES {
         let path = dir.join(file);
-        path.metadata().is_ok_and(|m| m.len() == *size as u64)
-            && sha256_hex_file(&path).is_ok_and(|v| v == *hash)
-    })
+        if path.exists() {
+            match fs::remove_file(&path) {
+                Ok(()) => removed += 1,
+                Err(e) if file.ends_with(".dll") && matches!(e.raw_os_error(), Some(5 | 32)) => {
+                    dll_locked = true;
+                }
+                Err(e) => return Err(format!("无法删除 {file}: {e}")),
+            }
+        }
+    }
+    if dll_locked && removed == 0 {
+        return Err("onnxruntime.dll 已被当前进程加载，请重启应用后再彻底清理".into());
+    }
+    Ok(removed)
 }
 
 async fn download(
@@ -135,9 +196,11 @@ pub async fn install(dir: &Path, mut progress: impl FnMut(u8)) -> Result<(), Str
             }
         }
         let tmp = dir.join(format!("{file}.{}.part", std::process::id()));
-        fs::write(&tmp, bytes)
-            .and_then(|_| fs::rename(&tmp, dir.join(file)))
-            .map_err(|e| e.to_string())?;
+        let write_res = fs::write(&tmp, bytes).and_then(|_| fs::rename(&tmp, dir.join(file)));
+        if let Err(e) = write_res {
+            let _ = fs::remove_file(&tmp);
+            return Err(e.to_string());
+        }
         done += limit;
     }
     if !ready(dir) {
@@ -151,6 +214,8 @@ pub struct Ocr {
     model: Session,
     chars: Vec<String>,
     cache: HashMap<[u32; 4], (Vec<u8>, String)>,
+    sig_buf: Vec<u8>,
+    pixels_buf: Vec<f32>,
 }
 
 impl Ocr {
@@ -185,6 +250,8 @@ impl Ocr {
             model,
             chars,
             cache: HashMap::new(),
+            sig_buf: Vec::with_capacity(2400),
+            pixels_buf: Vec::with_capacity(3 * 48 * 320),
         })
     }
 
@@ -193,35 +260,54 @@ impl Ocr {
         if w < 3 || h < 3 || x + w > img.width() || y + h > img.height() {
             return String::new();
         }
-        let mut signature = Vec::new();
+        let cols = (w * 12 / h).clamp(12, 200);
+        let raw = img.as_raw();
+        let stride = img.width() as usize * 4;
+        self.sig_buf.clear();
+        self.sig_buf.reserve((12 * cols) as usize);
         for j in 0..12 {
-            for i in 0..(w * 12 / h).clamp(12, 200) {
-                let p = img.get_pixel(x + i * w / (w * 12 / h).clamp(12, 200), y + j * h / 12);
-                signature.push(p[1]);
+            let row_off = (y + j * h / 12) as usize * stride;
+            for i in 0..cols {
+                let col_off = (x + i * w / cols) as usize * 4;
+                self.sig_buf.push(raw[row_off + col_off + 1]);
             }
         }
         if let Some((old, result)) = self.cache.get(&rect) {
-            if old
-                .iter()
-                .zip(&signature)
-                .filter(|(a, b)| a.abs_diff(**b) > 38)
-                .count()
-                <= signature.len() / 180
+            if old.len() == self.sig_buf.len()
+                && old
+                    .iter()
+                    .zip(&self.sig_buf)
+                    .filter(|(a, b)| a.abs_diff(**b) > 38)
+                    .count()
+                    <= self.sig_buf.len() / 180
             {
                 return result.clone();
             }
         }
         let width = (w * 48 / h).clamp(16, 960) as usize;
         let padded = width.next_multiple_of(32).max(96);
-        let crop = imageops::crop_imm(img, x, y, w, h).to_image();
-        let data = imageops::resize(&crop, width as u32, 48, imageops::FilterType::Triangle);
-        let mut pixels = vec![0f32; 3 * 48 * padded];
-        for (x, y, p) in data.enumerate_pixels() {
-            for c in 0..3 {
-                pixels[(c * 48 + y as usize) * padded + x as usize] = p[2 - c] as f32 / 127.5 - 1.;
+        let crop = imageops::crop_imm(img, x, y, w, h);
+        let data = imageops::resize(&*crop, width as u32, 48, imageops::FilterType::Triangle);
+        let total_f32 = 3 * 48 * padded;
+        self.pixels_buf.clear();
+        self.pixels_buf.resize(total_f32, 0.0);
+        let pixels = self.pixels_buf.as_mut_slice();
+        let d_raw = data.as_raw();
+        let d_w = width;
+        const INV_127_5: f32 = 1.0 / 127.5;
+        for yy in 0..48usize {
+            let src_row = yy * d_w * 4;
+            let dst_c0 = yy * padded;
+            let dst_c1 = (48 + yy) * padded;
+            let dst_c2 = (96 + yy) * padded;
+            for xx in 0..d_w {
+                let s = src_row + xx * 4;
+                pixels[dst_c0 + xx] = d_raw[s + 2] as f32 * INV_127_5 - 1.0;
+                pixels[dst_c1 + xx] = d_raw[s + 1] as f32 * INV_127_5 - 1.0;
+                pixels[dst_c2 + xx] = d_raw[s] as f32 * INV_127_5 - 1.0;
             }
         }
-        let Ok(input) = Tensor::from_array(([1, 3, 48, padded], pixels)) else {
+        let Ok(input) = TensorRef::from_array_view(([1usize, 3, 48, padded], &*pixels)) else {
             return String::new();
         };
         let Ok(output) = self.model.run(ort::inputs![input]) else {
@@ -259,7 +345,7 @@ impl Ocr {
         if self.cache.len() > 256 {
             self.cache.clear()
         }
-        self.cache.insert(rect, (signature, s.clone()));
+        self.cache.insert(rect, (self.sig_buf.clone(), s.clone()));
         s
     }
 }
