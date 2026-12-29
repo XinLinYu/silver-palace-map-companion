@@ -72,6 +72,14 @@ export interface RedvineAdvice {
   learned: number;
 }
 
+export interface RedvineOverlayMeta {
+  mode: MinigameRunMode;
+  phaseLabel: string;
+  summary: string;
+  hotkeyToggle: string;
+  hotkeyStop: string;
+}
+
 export interface RedvineLibraryEntry {
   name: string;
   confirmed: boolean;

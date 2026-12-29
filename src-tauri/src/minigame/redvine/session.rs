@@ -368,6 +368,7 @@ impl Pilot {
             self.pending = Some(b);
             return None;
         }
+        let seal_menu_now = b.seal_menu;
         if !b.same_state(&self.board) {
             self.unread_ticks = 0;
             self.update(&mut b, &ui);
@@ -421,18 +422,34 @@ impl Pilot {
             a.learned = self.library.learned();
             self.advice = a;
             self.board = b;
-        } else if b.shop && b.unread != 0 && self.advice.action == "checkShop" {
+        } else if b.shop && self.advice.action == "checkShop" {
             self.unread_ticks = self.unread_ticks.saturating_add(1);
             if self.unread_ticks == 15 {
-                let raw: Vec<_> = (0..4)
-                    .filter(|s| b.unread & (1 << s) != 0)
-                    .map(|s| {
-                        let d = ui.goods.get(s).map(|(_, t)| t.as_str()).unwrap_or("");
-                        format!("#{}:{d}", s + 1)
-                    })
-                    .collect();
-                self.library
-                    .log(self.game.round, "unread-shop", &format!("{:b}", b.unread), &raw.join(" | "));
+                if b.unread != 0 {
+                    let raw: Vec<_> = (0..4)
+                        .filter(|s| b.unread & (1 << s) != 0)
+                        .map(|s| {
+                            let d = ui.goods.get(s).map(|(_, t)| t.as_str()).unwrap_or("");
+                            format!("#{}:{d}", s + 1)
+                        })
+                        .collect();
+                    self.library.log(
+                        self.game.round,
+                        "unread-shop",
+                        &format!("{:b}", b.unread),
+                        &raw.join(" | "),
+                    );
+                } else if let Some(anchor) = &self.shop_anchor {
+                    if anchor.money > b.money {
+                        for (k, &name) in SODAS.iter().enumerate() {
+                            if anchor.offers.iter().any(|o| o.name == name) {
+                                self.game.pending_levels[k] = true;
+                                self.game.known[k] = false;
+                            }
+                        }
+                        self.game.estimated = true;
+                    }
+                }
                 self.shop_anchor = Some(b.clone());
                 self.shop_anchor_ui = Some(ui.clone());
                 let g = &self.game;
@@ -446,6 +463,7 @@ impl Pilot {
                 self.advice = a;
             }
         }
+        self.board.seal_menu = seal_menu_now;
         self.ui = ui;
         let ann = self.annotations(view);
         Some((self.advice.clone(), ann))

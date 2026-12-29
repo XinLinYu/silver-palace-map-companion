@@ -17,6 +17,7 @@ import {
   t,
 } from '../i18n';
 import { iconHtml } from '../icons';
+import { coffeeText } from '../i18n/coffee';
 import { invokeWithRetry } from '../ipcRetry';
 import { packAssetUrl, renderNativeMedallionHtml, setPackAssetRevision } from '../markerVisuals';
 import type {
@@ -27,10 +28,30 @@ import type {
   ProximityHudPayload,
   ProximityHudPinnedItem,
   RedvineAdvice,
+  RedvineOverlayMeta,
   MinigameOverlayBootstrapPayload,
   ThemeChangedPayload,
   ThemeMode,
 } from '../types';
+
+const REDVINE_ACTION_KEYS = new Set([
+  'wait',
+  'play',
+  'discard',
+  'seal',
+  'target',
+  'cancel',
+  'buy',
+  'sell',
+  'sellSeal',
+  'sort',
+  'next',
+  'refresh',
+  'contact',
+  'wax',
+  'checkShop',
+  'checkLevel',
+]);
 
 type ResizeAxis = 'right' | 'left' | 'bottom' | 'corner';
 
@@ -56,6 +77,7 @@ export class ProximityHud {
 
   private interactive = false;
   private redvine: RedvineAdvice | null = null;
+  private redvineMeta: RedvineOverlayMeta | null = null;
   private isDragging = false;
   private isResizing = false;
   private noticeTimer: number | null = null;
@@ -158,11 +180,20 @@ export class ProximityHud {
 
   private async init(): Promise<void> {
     let receivedAdvice = false;
+    let receivedMeta = false;
     await listen<RedvineAdvice | null>('redvine-advice', (ev) => {
       receivedAdvice = true;
       this.redvine = ev.payload;
+      if (!ev.payload) this.redvineMeta = null;
       this.lastPinStructureKey = this.lastStructureKey = this.lastUndoKey = '';
       this.renderSnapshot();
+    });
+    await listen<RedvineOverlayMeta | null>('redvine-overlay-meta', (ev) => {
+      receivedMeta = true;
+      this.redvineMeta = ev.payload;
+      if (this.redvine || ev.payload) {
+        this.renderSnapshot();
+      }
     });
     await listen<ProximityHudPayload>('proximity-hud-updated', (ev) => {
       this.snapshot = ev.payload;
@@ -218,6 +249,15 @@ export class ProximityHud {
       const boot = await invokeWithRetry<HudBootstrapPayload>('get_hud_initial_state');
       const mg = await invoke<MinigameOverlayBootstrapPayload>('get_minigame_overlay_initial_state').catch(() => null);
       if (!receivedAdvice && mg?.payload.active) this.redvine = mg.payload.redvine ?? null;
+      if (!receivedMeta && mg?.payload.active && mg.payload.game === 'redvine') {
+        this.redvineMeta = {
+          mode: mg.payload.mode,
+          phaseLabel: mg.payload.phaseLabel,
+          summary: mg.payload.summary,
+          hotkeyToggle: mg.payload.hotkeyToggle,
+          hotkeyStop: mg.payload.hotkeyStop,
+        };
+      }
       this.applyTheme(boot.themeMode, boot.accentPreset);
       if (boot.locale) {
         await loadLocalePreference(boot.locale);
@@ -271,6 +311,7 @@ export class ProximityHud {
   }
 
   private updateHeaderBadge(): void {
+    this.statusEl.classList.remove('is-auto');
     if (this.isResizing) {
       this.statusEl.textContent = `${Math.round(this.geom.width)} × ${Math.round(this.geom.maxHeight)}`;
       this.statusEl.classList.add('is-accent');
@@ -282,9 +323,18 @@ export class ProximityHud {
       return;
     }
     this.statusEl.classList.remove('is-accent');
+    if (this.redvine || this.redvineMeta) {
+      if (this.redvineMeta?.mode === 'autoExecute') {
+        this.statusEl.textContent = t('minigame.modeAutoShort');
+        this.statusEl.classList.add('is-auto');
+      } else {
+        this.statusEl.textContent = t('minigame.modeHintShort');
+      }
+      return;
+    }
     const pinSlots = this.snapshot.pinned?.slotIndex !== null && this.snapshot.pinned?.slotIndex !== undefined ? 1 : 0;
     const n = pinSlots + this.snapshot.items.length;
-    if (this.redvine || !this.snapshot.hotkeyEnabled || n === 0) {
+    if (!this.snapshot.hotkeyEnabled || n === 0) {
       this.statusEl.textContent = t('hud.passthrough');
     } else {
       const prefix = this.snapshot.hotkeyModifier || 'Alt';
@@ -308,30 +358,63 @@ export class ProximityHud {
 
   private renderSnapshot(): void {
     const a = this.redvine;
-    this.titleEl.textContent = t(a ? 'minigame.gameRedVine' : 'hud.title');
-    if (a) {
-      const s = a.score;
+    const meta = this.redvineMeta;
+    const rvActive = Boolean(a || meta);
+    this.titleEl.textContent = t(rvActive ? 'minigame.gameRedVine' : 'hud.title');
+    if (rvActive) {
+      const advice: RedvineAdvice = a ?? {
+        action: 'wait',
+        item: '',
+        slot: 0,
+        target: 0,
+        money: 0,
+        round: 0,
+        rounds: 0,
+        shop: false,
+        reason: '',
+        odds: null,
+        cards: '',
+        alternative: '',
+        applied: '',
+        cost: null,
+        balance: null,
+        learned: 0,
+        order: [],
+        score: null,
+      };
+      const s = advice.score;
+      const isAuto = meta?.mode === 'autoExecute';
+      const rawAutoSummary = meta?.summary ?? '';
+      const autoSummaryText = rawAutoSummary
+        ? REDVINE_ACTION_KEYS.has(rawAutoSummary)
+          ? t(('minigame.rv.' + rawAutoSummary) as MessageKey)
+          : coffeeText(rawAutoSummary)
+        : '';
       const rvKey = [
         getResolvedLocale(),
-        a.action,
-        a.item,
-        a.slot,
-        a.target,
-        a.money,
-        a.round,
-        a.rounds,
-        a.shop ? 1 : 0,
-        a.reason,
-        a.odds ?? '',
-        a.cards,
-        a.alternative,
-        a.applied,
-        a.cost ?? '',
-        a.balance ?? '',
-        a.learned,
-        a.order.join(','),
-        a.cardOrder?.join(',') ?? '',
-        a.cardOrderPoints ?? '',
+        meta?.mode ?? '',
+        autoSummaryText,
+        meta?.hotkeyToggle ?? '',
+        meta?.hotkeyStop ?? '',
+        advice.action,
+        advice.item,
+        advice.slot,
+        advice.target,
+        advice.money,
+        advice.round,
+        advice.rounds,
+        advice.shop ? 1 : 0,
+        advice.reason,
+        advice.odds ?? '',
+        advice.cards,
+        advice.alternative,
+        advice.applied,
+        advice.cost ?? '',
+        advice.balance ?? '',
+        advice.learned,
+        advice.order.join(','),
+        advice.cardOrder?.join(',') ?? '',
+        advice.cardOrderPoints ?? '',
         s ? `${s.kind}:${s.chips}:${s.mult}:${s.points}:${s.estimated ? 1 : 0}` : '',
       ].join('|');
       if (rvKey === this.lastRedvineRenderKey) {
@@ -342,29 +425,41 @@ export class ProximityHud {
       this.rootEl.classList.add('is-visible');
       this.cardEl.hidden = false;
       this.pinHostEl.hidden = this.undoHostEl.hidden = this.conflictBannerEl.hidden = this.noticeEl.hidden = true;
-      this.regionEl.textContent = a.shop ? t('minigame.rv.shop') : a.round ? `${a.round} / ${a.rounds}` : '';
+      this.regionEl.textContent = advice.shop
+        ? t('minigame.rv.shop')
+        : advice.round
+          ? `${advice.round} / ${advice.rounds}`
+          : '';
       this.updateHeaderBadge();
       const label = (key: string) => escapeHtml(t(('minigame.rv.' + key) as MessageKey));
-      const isSell = a.action === 'sell' || a.action === 'sellSeal';
-      const name = isSell ? a.alternative : a.item;
-      const slot = ['wax', 'contact', 'sell', 'sellSeal'].includes(a.action) ? ` #${a.slot + 1}` : '';
+      const isSell = advice.action === 'sell' || advice.action === 'sellSeal';
+      const name = isSell ? advice.alternative : advice.item;
+      const slot = ['wax', 'contact', 'sell', 'sellSeal'].includes(advice.action) ? ` #${advice.slot + 1}` : '';
       const num = (n: number) => n.toLocaleString(getResolvedLocale(), { maximumFractionDigits: 3 });
       const cardOrderHtml =
-        a.cardOrder && a.cardOrder.length > 0 && a.cardOrderPoints != null
-          ? `<div class="rv-card-order">${escapeHtml(t('minigame.rv.cardOrderHint', { points: num(a.cardOrderPoints) }))}</div>`
+        advice.cardOrder && advice.cardOrder.length > 0 && advice.cardOrderPoints != null
+          ? `<div class="rv-card-order">${escapeHtml(t('minigame.rv.cardOrderHint', { points: num(advice.cardOrderPoints) }))}</div>`
           : '';
+      const autoStripHtml =
+        isAuto && autoSummaryText
+          ? `<div class="rv-auto-status"><span class="rv-auto-dot" aria-hidden="true"></span><span class="rv-auto-text">${escapeHtml(autoSummaryText)}</span></div>`
+          : '';
+      const footHint = isAuto && meta
+        ? escapeHtml(t('minigame.overlayStopHintAuto', { toggle: meta.hotkeyToggle, stop: meta.hotkeyStop }))
+        : label('altDragHint');
       this.listEl.innerHTML = `<div class="rv-advice">
-        <strong>${label(a.action)}${slot} ${escapeHtml(name)}</strong>
-        ${a.cost != null && a.balance != null ? `<div>${label('cost')} ${a.cost} · ${label('after')} ${a.balance}</div>` : ''}
-        ${a.applied ? `<div>${label('updated')} · ${escapeHtml(a.applied)}</div>` : ''}
-        ${a.cards ? `<b>${escapeHtml(a.cards)}</b>` : ''}
-        ${a.order.length ? `<b>${a.order.map((i) => i + 1).join(' → ')}</b>` : ''}
+        ${autoStripHtml}
+        <strong>${label(advice.action)}${slot} ${escapeHtml(name)}</strong>
+        ${advice.cost != null && advice.balance != null ? `<div>${label('cost')} ${advice.cost} · ${label('after')} ${advice.balance}</div>` : ''}
+        ${advice.applied ? `<div>${label('updated')} · ${escapeHtml(advice.applied)}</div>` : ''}
+        ${advice.cards ? `<b>${escapeHtml(advice.cards)}</b>` : ''}
+        ${advice.order.length ? `<b>${advice.order.map((i) => i + 1).join(' → ')}</b>` : ''}
         ${cardOrderHtml}
         ${s ? `<div class="rv-formula"><span>${escapeHtml(t('minigame.rv.type').split('|')[s.kind])} · ${num(s.chips)} × ${num(s.mult)}</span><strong>${s.estimated ? '≈' : ''}${num(s.points)}</strong></div>` : ''}
-        ${a.target ? `<div>${label('remaining')} ${num(a.target)}</div>` : ''}
-        ${a.reason ? `<div>${label(a.reason)} ${isSell ? escapeHtml(a.item) : ''}${a.odds != null ? ` ≈${a.odds}%` : ''}</div>` : ''}
-        ${a.alternative && !isSell ? `<small>${label('alt')} · ${escapeHtml(a.alternative)}</small>` : ''}
-        ${a.action !== 'wait' ? `<small>${label('money')} ${num(a.money)} · ${label('learned')} ${a.learned} · ${label('altDragHint')}</small>` : `<small>${label('altDragHint')}</small>`}
+        ${advice.target ? `<div>${label('remaining')} ${num(advice.target)}</div>` : ''}
+        ${advice.reason ? `<div>${label(advice.reason)} ${isSell ? escapeHtml(advice.item) : ''}${advice.odds != null ? ` ≈${advice.odds}%` : ''}</div>` : ''}
+        ${advice.alternative && !isSell ? `<small>${label('alt')} · ${escapeHtml(advice.alternative)}</small>` : ''}
+        ${advice.action !== 'wait' ? `<small>${label('money')} ${num(advice.money)} · ${label('learned')} ${advice.learned} · ${footHint}</small>` : `<small>${footHint}</small>`}
       </div>`;
       this.syncNativeVisibleHeight(false);
       return;

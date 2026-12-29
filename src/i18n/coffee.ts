@@ -36,6 +36,28 @@ export function coffeeText(raw: string): string {
     return t('minigame.coffee.visualStarted', { toggle: visualStarted[1] });
   }
 
+  const rvPhaseShopRound = /^红藤秘弈 · 第 (\d+)\/(\d+) 回合 · 桌边服务$/.exec(raw);
+  if (rvPhaseShopRound) {
+    return t('minigame.coffee.rvPhaseRoundShop', { round: rvPhaseShopRound[1], total: rvPhaseShopRound[2] });
+  }
+
+  const rvPhaseRound = /^红藤秘弈 · 第 (\d+)\/(\d+) 回合$/.exec(raw);
+  if (rvPhaseRound) {
+    return t('minigame.coffee.rvPhaseRound', { round: rvPhaseRound[1], total: rvPhaseRound[2] });
+  }
+
+  const rvWaitConfirm = /^(.+)（等待确认）$/.exec(raw);
+  if (rvWaitConfirm) return t('minigame.coffee.rvWaitConfirm', { step: coffeeText(rvWaitConfirm[1]) });
+
+  const rvRetry = /^(.+)（重试 (\d+)\/2）$/.exec(raw);
+  if (rvRetry) return t('minigame.coffee.rvRetryStep', { step: coffeeText(rvRetry[1]), n: rvRetry[2] });
+
+  const rvWaitFrame = /^(.+)（等待画面更新）$/.exec(raw);
+  if (rvWaitFrame) return t('minigame.coffee.rvWaitFrame', { step: coffeeText(rvWaitFrame[1]) });
+
+  const rvWaitAnim = /^(.+)（等待结算动画）$/.exec(raw);
+  if (rvWaitAnim) return t('minigame.coffee.rvWaitAnim', { step: coffeeText(rvWaitAnim[1]) });
+
   const rvCutscene = /^过场自动点击继续（(.+)）$/.exec(raw);
   if (rvCutscene) return t('minigame.coffee.rvCutsceneClick', { kind: label(rvCutscene[1]) });
 
@@ -48,33 +70,46 @@ export function coffeeText(raw: string): string {
   const rvDragCard = /^拖动调整手牌顺序（#(\d+) → #(\d+)）$/.exec(raw);
   if (rvDragCard) return t('minigame.coffee.rvDragCard', { from: rvDragCard[1], to: rvDragCard[2] });
 
-  const rvSlot = /^(自动查看知情者|刷新知情者|自动查看火漆印章) #(\d+)(?: 详情)?$/.exec(raw);
+  const rvSlot =
+    /^(自动查看知情者|准备查看知情者|刷新知情者|自动查看火漆印章|准备查看火漆印章|刷新火漆印章) #(\d+)(?: 详情)?$/.exec(
+      raw,
+    );
   if (rvSlot) {
-    if (rvSlot[1] === '自动查看知情者') return t('minigame.coffee.rvInspectContact', { slot: rvSlot[2] });
+    if (rvSlot[1] === '自动查看知情者' || rvSlot[1] === '准备查看知情者') {
+      return t('minigame.coffee.rvInspectContact', { slot: rvSlot[2] });
+    }
     if (rvSlot[1] === '刷新知情者') return t('minigame.coffee.rvRefreshContact', { slot: rvSlot[2] });
+    if (rvSlot[1] === '刷新火漆印章') return t('minigame.coffee.rvRefreshSeal', { slot: rvSlot[2] });
     return t('minigame.coffee.rvInspectSeal', { slot: rvSlot[2] });
   }
 
   const rvAction =
-    /^(正在出牌|正在弃牌|正在购买|点击使用印章|展开火漆印章|确认使用印章|出售火漆印章|展开印章准备出售|出售知情者|展开知情者准备出售|选择出牌|选择弃牌|选择用印目标|取消选中|选牌核对等级)：(.*)$/.exec(
+    /^(正在出牌|准备选牌出牌|正在弃牌|准备弃牌|正在购买|准备购买|点击使用印章|准备使用印章|展开火漆印章|确认使用印章|出售火漆印章|准备出售火漆印章|展开印章准备出售|出售知情者|准备出售知情者|展开知情者准备出售|选择出牌|选择弃牌|选择用印目标|正在选择用印目标|取消选中|选牌核对等级)：(.*)$/.exec(
       raw,
     );
   if (rvAction) {
     const val = rvAction[2];
     switch (rvAction[1]) {
-      case '正在出牌': return t('minigame.coffee.rvPlayCards', { cards: val });
-      case '正在弃牌': return t('minigame.coffee.rvDiscardCards', { cards: val });
-      case '正在购买': return t('minigame.coffee.rvBuyItem', { item: val });
-      case '点击使用印章': return t('minigame.coffee.rvUseSeal', { item: val });
+      case '正在出牌':
+      case '准备选牌出牌': return t('minigame.coffee.rvPlayCards', { cards: val });
+      case '正在弃牌':
+      case '准备弃牌': return t('minigame.coffee.rvDiscardCards', { cards: val });
+      case '正在购买':
+      case '准备购买': return t('minigame.coffee.rvBuyItem', { item: val });
+      case '点击使用印章':
+      case '准备使用印章': return t('minigame.coffee.rvUseSeal', { item: val });
       case '展开火漆印章': return t('minigame.coffee.rvOpenSeal', { item: val });
       case '确认使用印章': return t('minigame.coffee.rvConfirmSealItem', { item: val });
-      case '出售火漆印章': return t('minigame.coffee.rvSellSeal', { item: val });
+      case '出售火漆印章':
+      case '准备出售火漆印章': return t('minigame.coffee.rvSellSeal', { item: val });
       case '展开印章准备出售': return t('minigame.coffee.rvOpenSellSeal', { item: val });
-      case '出售知情者': return t('minigame.coffee.rvSellContact', { item: val });
+      case '出售知情者':
+      case '准备出售知情者': return t('minigame.coffee.rvSellContact', { item: val });
       case '展开知情者准备出售': return t('minigame.coffee.rvOpenSellContact', { item: val });
       case '选择出牌': return t('minigame.coffee.rvSelectPlay', { card: val });
       case '选择弃牌': return t('minigame.coffee.rvSelectDiscard', { card: val });
-      case '选择用印目标': return t('minigame.coffee.rvSelectTarget', { card: val });
+      case '选择用印目标':
+      case '正在选择用印目标': return t('minigame.coffee.rvSelectTarget', { card: val });
       case '取消选中': return t('minigame.coffee.rvDeselectCard', { card: val });
       case '选牌核对等级': return t('minigame.coffee.rvCheckLevelCard', { card: val });
     }

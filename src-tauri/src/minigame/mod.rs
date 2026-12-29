@@ -126,6 +126,11 @@ pub struct MinigameOverlayPayload {
     pub coffee_stats: Option<CoffeeSessionStats>,
     #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
     pub redvine: Option<redvine::Advice>,
+    /// True only when desktop GDI BitBlt is capturing frames and overlays must be excluded via
+    /// `WDA_EXCLUDEFROMCAPTURE`. False under WGC (`CreateForWindow`), keeping HUDs visible to
+    /// remote-desktop viewers (e.g. GameViewer/Parsec) and screen recorders.
+    #[serde(skip)]
+    pub exclude_overlays_from_capture: bool,
 }
 
 impl Default for MinigameOverlayPayload {
@@ -144,6 +149,7 @@ impl Default for MinigameOverlayPayload {
             qte_telemetry: None,
             coffee_stats: None,
             redvine: None,
+            exclude_overlays_from_capture: true,
         }
     }
 }
@@ -728,6 +734,7 @@ impl MinigameManager {
                     qte_telemetry: None,
                     coffee_stats: last_stats,
                     redvine: None,
+                    exclude_overlays_from_capture: false,
                 };
                 if let Ok(mut g) = last_overlay.lock() {
                     *g = hide_overlay.clone();
@@ -936,6 +943,9 @@ fn overlay(
     phase: &str,
     summary: String,
 ) -> MinigameOverlayPayload {
+    let uses_gdi = !resolve_capture_decision(&cfg.capture_backend, rect, false)
+        .backend
+        .is_wgc();
     MinigameOverlayPayload {
         active: true,
         game: cfg.game,
@@ -950,6 +960,7 @@ fn overlay(
         qte_telemetry: None,
         coffee_stats: None,
         redvine: None,
+        exclude_overlays_from_capture: uses_gdi,
     }
 }
 
@@ -1266,6 +1277,7 @@ fn drive_coffee(
             a.page.label_zh()
         };
         let mut notice = overlay(cfg, rect, phase, summary);
+        notice.exclude_overlays_from_capture = frames.last_was_gdi;
         notice.coffee_stats = Some(stats);
         if show_active {
             if auto_select {
@@ -1490,6 +1502,7 @@ fn run_meter(
         last_seen = Instant::now();
         if sent || last_emit.is_none_or(|when: Instant| when.elapsed() >= Duration::from_millis(40)) {
             let mut payload = overlay(cfg, rect, a.page.label_zh(), summary);
+            payload.exclude_overlays_from_capture = frames.last_was_gdi;
             payload.annotations = annotations;
             payload.qte_telemetry = a.qte_telemetry.clone();
             payload.coffee_stats = Some(*stats);

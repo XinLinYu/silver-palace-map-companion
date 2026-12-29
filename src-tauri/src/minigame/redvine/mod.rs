@@ -53,6 +53,22 @@ pub fn diagnose(
     })
 }
 
+fn redvine_phase_label(advice: &Advice, board: &observe::Board) -> String {
+    let round = if advice.round > 0 { advice.round } else { board.round };
+    let rounds = if advice.rounds > 0 { advice.rounds } else { board.rounds };
+    if advice.shop || board.shop {
+        if round > 0 && rounds > 0 {
+            format!("红藤秘弈 · 第 {round}/{rounds} 回合 · 桌边服务")
+        } else {
+            "红藤秘弈 · 桌边服务".to_string()
+        }
+    } else if round > 0 && rounds > 0 {
+        format!("红藤秘弈 · 第 {round}/{rounds} 回合")
+    } else {
+        "红藤秘弈".to_string()
+    }
+}
+
 fn execute_auto_command(
     cmd: AutoCommand,
     rect: ScreenRect,
@@ -71,12 +87,14 @@ fn execute_auto_command(
             img_pt,
             park_after,
             summary,
-            ..
+            kind,
         } => {
             payload.summary = summary;
             emit(payload.clone());
             let (sx, sy) = auto::img_point_to_screen(rect, img_w, img_h, img_pt);
-            exec.move_and_click(sx, sy, None, guard)?;
+            let recenter = matches!(kind, auto::StepKind::Next | auto::StepKind::Cutscene(_))
+                .then_some((rect.x + rect.w as i32 / 2, rect.y + rect.h as i32 / 2));
+            exec.move_and_click(sx, sy, recenter, guard)?;
             if park_after {
                 let (px, py) = auto::img_point_to_screen(rect, img_w, img_h, park_pt);
                 exec.move_cursor(px, py, guard)?;
@@ -150,12 +168,17 @@ pub(super) fn drive(
         guard.enforce_mouse = true;
         if any_modifier_key_down() {
             let init_rect = query_game_client_rect(hwnd).ok_or(StopReason::GameClosed)?;
-            emit(overlay(
+            let mut init_payload = overlay(
                 cfg,
                 init_rect,
                 "等待松开快捷键",
                 format!("松开 {} 后开始自动执行", cfg.hotkey_toggle),
-            ));
+            );
+            init_payload.redvine = Some(Advice {
+                action: "wait",
+                ..Default::default()
+            });
+            emit(init_payload);
             while any_modifier_key_down() {
                 guard.interruptible_sleep(Duration::from_millis(16))?;
             }
@@ -262,6 +285,7 @@ pub(super) fn drive(
         };
         let mut acted = false;
         if frames.read(cfg, hwnd, rect, false, &mut buf)?.is_some() {
+            payload.exclude_overlays_from_capture = frames.last_was_gdi;
             let img = buf.as_ref().ok_or(StopReason::CaptureStalled)?;
             let (img_w, img_h) = (img.width(), img.height());
             let anchor = locked_anchor.unwrap_or(HorizontalAnchor::Pillarbox);
@@ -283,6 +307,7 @@ pub(super) fn drive(
             }
             if let Some((a, anns)) = obs {
                 last_visible = Instant::now();
+                payload.phase_label = redvine_phase_label(&a, &pilot.board);
                 payload.summary = a.action.into();
                 payload.annotations = anns.clone();
                 advice = a.clone();
@@ -318,7 +343,8 @@ pub(super) fn drive(
                     if cmd == AutoCommand::ClearPendingLevel {
                         if pilot.clear_pending_level_for_current() {
                             let (new_a, new_anns) = pilot.current_advice(&v_act);
-                            payload.summary = new_a.action.into();
+                            payload.phase_label = redvine_phase_label(&new_a, &pilot.board);
+                            payload.summary = auto_pilot.live_board_summary(&new_a, &pilot.board);
                             payload.annotations = new_anns.clone();
                             advice = new_a.clone();
                             last_stable = Some((Instant::now(), new_a, new_anns));
@@ -337,6 +363,9 @@ pub(super) fn drive(
                             &mut payload,
                             emit,
                         )?;
+                        if !acted {
+                            payload.summary = auto_pilot.live_board_summary(&advice, &pilot.board);
+                        }
                     }
                 }
             } else if override_applied {
@@ -344,11 +373,13 @@ pub(super) fn drive(
                     .with_anchor(locked_anchor.unwrap_or(HorizontalAnchor::Pillarbox));
                 let (a, anns) = pilot.current_advice(&v_now);
                 last_visible = Instant::now();
+                payload.phase_label = redvine_phase_label(&a, &pilot.board);
                 payload.summary = a.action.into();
                 payload.annotations = anns.clone();
                 advice = a.clone();
                 last_stable = Some((last_visible, a, anns));
             } else {
+                let mut non_board_summary: Option<String> = None;
                 if auto && !pilot.has_pending() {
                     let now = Instant::now();
                     let deep_scan = auto_pilot.should_deep_scan_transition(now);
@@ -356,9 +387,13 @@ pub(super) fn drive(
                     let mut v_tr = View::new(img, &mut ocr).with_anchor(active_anchor);
                     let transition = auto::detect_transition(&mut v_tr, deep_scan, lr, lrs, fin);
                     let park_pt = auto::neutral_park_point(&v_tr);
-                    if let Transition::Cutscene(kind) = transition {
+                    if matches!(transition, Transition::Cutscene(_) | Transition::BlockingPopup) {
                         last_visible = now;
-                        payload.summary = format!("检测到{}，准备自动继续", kind.label_zh());
+                    }
+                    if lr > 0 && lrs > 0 {
+                        advice.round = lr;
+                        advice.rounds = lrs;
+                        payload.phase_label = format!("红藤秘弈 · 第 {lr}/{lrs} 回合");
                     }
                     let cmd = auto_pilot.on_non_board(now, transition, park_pt)?;
                     if !matches!(cmd, AutoCommand::Wait | AutoCommand::ClearPendingLevel) {
@@ -375,6 +410,8 @@ pub(super) fn drive(
                             &mut payload,
                             emit,
                         )?;
+                    } else {
+                        non_board_summary = Some(auto_pilot.live_non_board_summary(transition));
                     }
                 }
                 if !acted {
@@ -382,14 +419,23 @@ pub(super) fn drive(
                         // Keep the last confirmed advice/overlay during 1-frame stability debounce and
                         // short card/shop/seal-lift animations (< 850ms) so clicks never flash to "wait".
                         if when.elapsed() < Duration::from_millis(850) {
-                            if payload.summary == "wait" {
+                            payload.phase_label = redvine_phase_label(prev_a, &pilot.board);
+                            if auto {
+                                payload.summary = non_board_summary
+                                    .unwrap_or_else(|| auto_pilot.live_board_summary(prev_a, &pilot.board));
+                            } else if payload.summary == "wait" {
                                 payload.summary = prev_a.action.into();
                             }
                             payload.annotations = prev_anns.clone();
                             advice = prev_a.clone();
                         } else {
+                            if let Some(s) = non_board_summary {
+                                payload.summary = s;
+                            }
                             last_stable = None;
                         }
+                    } else if let Some(s) = non_board_summary {
+                        payload.summary = s;
                     }
                 }
             }

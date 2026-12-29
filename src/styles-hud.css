@@ -119,6 +119,11 @@ body.hud-window-mode #app {
   font-weight: 600;
 }
 
+.hud-header-badge.is-auto {
+  color: var(--amber-ink);
+  font-weight: 650;
+}
+
 .hud-conflict-banner {
   display: flex;
   align-items: center;
@@ -371,6 +376,30 @@ body.hud-window-mode #app {
   font-size: 12px;
   line-height: 1.45;
   font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.rv-auto-status {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 7px;
+  border-radius: 6px;
+  background: var(--amber-soft);
+  border: 1px solid rgba(251, 191, 36, 0.32);
+  color: var(--amber-ink);
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1.35;
+}
+.rv-auto-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--amber);
+  flex-shrink: 0;
+}
+.rv-auto-text {
+  min-width: 0;
   overflow-wrap: anywhere;
 }
 .rv-advice > strong { font-size: 14px; color: var(--accent); }

@@ -37,6 +37,7 @@ impl CutsceneKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Transition {
     Animating,
+    BlockingPopup,
     Cutscene(CutsceneKind),
     RunEnded(&'static str),
 }
@@ -59,6 +60,7 @@ pub(super) struct BoardSig {
     pub using: Option<usize>,
     pub hover_slot: Option<usize>,
     pub unread: u8,
+    pub seal_menu: bool,
 }
 
 impl BoardSig {
@@ -80,6 +82,7 @@ impl BoardSig {
             using: b.using,
             hover_slot: b.hover.as_ref().map(|(s, _)| *s),
             unread: b.unread,
+            seal_menu: b.seal_menu,
         }
     }
 }
@@ -140,6 +143,8 @@ struct PendingStep {
     sent_at: Instant,
     retries: u8,
     parked_tooltip: bool,
+    dismissed_blocking: bool,
+    summary: String,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -357,7 +362,7 @@ pub(super) fn detect_transition(
         }
     }
     let extra_refs: Vec<&str> = extra_owned.iter().map(String::as_str).collect();
-    classify_transition_texts(
+    let tr = classify_transition_texts(
         &left_title,
         &left_round,
         &bottom_tap,
@@ -366,7 +371,21 @@ pub(super) fn detect_transition(
         last_round,
         last_rounds,
         final_round_cleared,
-    )
+    );
+    if tr == Transition::Animating && deep_scan {
+        // When resuming mid-run with an open seal menu covering the seal counter ("火漆印章 X/Y"),
+        // observe() cannot infer the seal capacity without a prior frame. Detect that RedVine
+        // landmark + red "出售" pill so AutoPilot can dismiss it once and resume cleanly.
+        let shop_seal_open = observe::has_next_round_kw(&view.line([1430, 1415, 345, 69]))
+            && observe::has_sell_kw(&view.ocr.line(view.img, view.mid([1990, 630, 310, 54])));
+        let battle_seal_open = !shop_seal_open
+            && normalize_zh(&view.line([2170, 88, 186, 50])).contains("回合")
+            && observe::has_sell_kw(&view.ocr.line(view.img, view.top([1990, 436, 310, 52])));
+        if shop_seal_open || battle_seal_open {
+            return Transition::BlockingPopup;
+        }
+    }
+    tr
 }
 
 /// Locates the visible `使用` or `出售` pill button below a clicked seal icon.
@@ -479,7 +498,7 @@ pub(super) fn probe_popup_buttons(
             out.use_rect =
                 find_seal_button(view, advice.slot, board.seals.len(), false, true);
         }
-        "sellSeal" if !board.seals.is_empty() => {
+        "sellSeal" | "wax" if !board.seals.is_empty() => {
             out.sell_rect =
                 find_seal_button(view, advice.slot, board.seals.len(), board.shop, false);
         }
@@ -623,8 +642,10 @@ fn step_confirmed(
         StepKind::ContactSell(_) => {
             now.contact_names.len() < before.contact_names.len() || now.money > before.money
         }
-        StepKind::WaxOpen(_) => now.seal_names != before.seal_names || buttons.sell_rect.is_some(),
-        StepKind::DismissPopup => now.hover_slot.is_none(),
+        StepKind::WaxOpen(_) => {
+            now.seal_names != before.seal_names || now.seal_menu || buttons.sell_rect.is_some()
+        }
+        StepKind::DismissPopup => now.hover_slot.is_none() && !now.seal_menu,
         StepKind::ParkForShop => now.unread != before.unread || now.offer_slots != before.offer_slots,
         StepKind::DragContact { .. } => now.contact_names != before.contact_names,
         StepKind::DragCard { .. } => now.cards != before.cards,
@@ -636,9 +657,11 @@ pub(super) struct AutoPilot {
     pending: Option<PendingStep>,
     last_confirmed_at: Option<Instant>,
     last_step_kind: Option<StepKind>,
+    last_action_summary: String,
     opened_seal_slot: Option<usize>,
     skipped_contact_sort: Option<Vec<&'static str>>,
     skipped_card_order: Option<(u32, u32, Vec<Card>)>,
+    skipped_shop_park: Option<(u8, Vec<(usize, &'static str, u32)>)>,
     check_level_since: Option<Instant>,
     // Cutscene / End-of-run state
     last_round: u32,
@@ -648,6 +671,8 @@ pub(super) struct AutoPilot {
     none_since: Option<Instant>,
     last_deep_scan: Option<Instant>,
     transition_streak: Option<(Transition, u8)>,
+    popup_dismiss_at: Option<Instant>,
+    popup_dismiss_tries: u8,
 }
 
 impl Default for AutoPilot {
@@ -662,9 +687,11 @@ impl AutoPilot {
             pending: None,
             last_confirmed_at: None,
             last_step_kind: None,
+            last_action_summary: String::new(),
             opened_seal_slot: None,
             skipped_contact_sort: None,
             skipped_card_order: None,
+            skipped_shop_park: None,
             check_level_since: None,
             last_round: 0,
             last_rounds: 0,
@@ -673,6 +700,8 @@ impl AutoPilot {
             none_since: None,
             last_deep_scan: None,
             transition_streak: None,
+            popup_dismiss_at: None,
+            popup_dismiss_tries: 0,
         }
     }
 
@@ -680,10 +709,83 @@ impl AutoPilot {
         self.pending = None;
         self.opened_seal_slot = None;
         self.transition_streak = None;
+        self.skipped_shop_park = None;
     }
 
     pub fn last_round_info(&self) -> (u32, u32, bool) {
         (self.last_round, self.last_rounds, self.final_round_cleared)
+    }
+
+    /// Human-readable live automation status for the Top HUD and Right HUD even during Wait frames.
+    pub fn live_board_summary(&self, advice: &Advice, board: &Board) -> String {
+        if let Some(p) = &self.pending {
+            if !p.summary.is_empty() {
+                return if p.retries > 0 {
+                    format!("{}（重试 {}/2）", p.summary, p.retries)
+                } else {
+                    format!("{}（等待确认）", p.summary)
+                };
+            }
+        }
+        match advice.action {
+            "play" => {
+                let need = (advice.mask ^ board.selected).count_ones();
+                if need > 0 {
+                    format!("准备选牌出牌：{}", advice.cards)
+                } else if !advice.card_order.is_empty() {
+                    "准备调整手牌顺序".into()
+                } else {
+                    format!("正在出牌：{}", advice.cards)
+                }
+            }
+            "discard" => format!("准备弃牌：{}", advice.cards),
+            "checkLevel" => "正在选牌核对牌型等级".into(),
+            "seal" => format!("准备使用印章：{}", advice.item),
+            "target" => {
+                if advice.item.is_empty() {
+                    "正在选择用印目标".into()
+                } else {
+                    format!("正在选择用印目标：{}", advice.item)
+                }
+            }
+            "cancel" => "正在取消使用火漆印章".into(),
+            "buy" => format!("准备购买：{}", advice.item),
+            "sell" => format!("准备出售知情者：{}", advice.alternative),
+            "sellSeal" => format!("准备出售火漆印章：{}", advice.alternative),
+            "sort" => "准备拖动知情者排序".into(),
+            "refresh" => "准备更换桌边服务商品".into(),
+            "next" => "准备进入下一回合".into(),
+            "contact" => format!("准备查看知情者 #{}", advice.slot + 1),
+            "wax" => format!("准备查看火漆印章 #{}", advice.slot + 1),
+            "checkShop" => "正在重新识别桌边服务商品".into(),
+            _ => {
+                if !self.last_action_summary.is_empty() {
+                    self.last_action_summary.clone()
+                } else {
+                    "等待稳定牌面".into()
+                }
+            }
+        }
+    }
+
+    pub fn live_non_board_summary(&self, transition: Transition) -> String {
+        match transition {
+            Transition::Cutscene(kind) => format!("检测到{}，准备自动继续", kind.label_zh()),
+            Transition::BlockingPopup => "检测到残留印章菜单，准备自动关闭".into(),
+            Transition::RunEnded(_) => "检测到本局已结束，准备自动停止".into(),
+            Transition::Animating => {
+                if let Some(p) = &self.pending {
+                    if !p.summary.is_empty() {
+                        return format!("{}（等待画面更新）", p.summary);
+                    }
+                }
+                if !self.last_action_summary.is_empty() {
+                    format!("{}（等待结算动画）", self.last_action_summary)
+                } else {
+                    "等待牌面识别".into()
+                }
+            }
+        }
     }
 
     pub fn should_deep_scan_transition(&mut self, now: Instant) -> bool {
@@ -730,24 +832,75 @@ impl AutoPilot {
             }
         }
 
-        // If a card click just happened and the board vanished for >380ms without play/discard,
-        // a card hover tooltip may be covering 出牌/弃牌; park the cursor once to clear it.
+        // If a non-transition click (card selection or detail popup open) caused the board to
+        // vanish without triggering a transition, park the cursor first to clear hover tooltips,
+        // and if still blocked after >2.2s click the neutral spot once to dismiss a blocking popup.
         if let Some(p) = &mut self.pending {
-            if matches!(p.kind, StepKind::SelectCard(_) | StepKind::DeselectCard(_))
-                && !p.parked_tooltip
-                && now.saturating_duration_since(p.sent_at) >= Duration::from_millis(380)
-                && transition == Transition::Animating
-            {
-                p.parked_tooltip = true;
-                return Ok(AutoCommand::ParkCursor {
-                    img_pt: park_pt,
-                    summary: "移开鼠标以刷新牌面".into(),
-                    kind: StepKind::ParkForShop,
-                });
+            let is_non_transition = matches!(
+                p.kind,
+                StepKind::SelectCard(_)
+                    | StepKind::DeselectCard(_)
+                    | StepKind::ContactOpen(_)
+                    | StepKind::WaxOpen(_)
+                    | StepKind::SealOpen(_)
+            );
+            if is_non_transition && transition == Transition::Animating {
+                let elapsed = now.saturating_duration_since(p.sent_at);
+                if !p.parked_tooltip && elapsed >= Duration::from_millis(420) {
+                    p.parked_tooltip = true;
+                    return Ok(AutoCommand::ParkCursor {
+                        img_pt: park_pt,
+                        summary: "移开鼠标以刷新牌面".into(),
+                        kind: StepKind::ParkForShop,
+                    });
+                }
+                if p.parked_tooltip
+                    && !p.dismissed_blocking
+                    && elapsed >= Duration::from_millis(2200)
+                {
+                    p.dismissed_blocking = true;
+                    self.opened_seal_slot = None;
+                    return Ok(AutoCommand::Click {
+                        img_pt: park_pt,
+                        park_after: false,
+                        summary: "关闭遮挡弹窗以恢复识别".into(),
+                        kind: StepKind::DismissPopup,
+                    });
+                }
             }
         }
 
         match transition {
+            Transition::BlockingPopup => {
+                let count = match self.transition_streak {
+                    Some((prev, n)) if prev == transition => n.saturating_add(1),
+                    _ => 1,
+                };
+                self.transition_streak = Some((transition, count));
+                if count < 2 {
+                    return Ok(AutoCommand::Wait);
+                }
+                if self
+                    .popup_dismiss_at
+                    .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(1200))
+                {
+                    return Ok(AutoCommand::Wait);
+                }
+                if self.popup_dismiss_tries >= 2 {
+                    return Err(StopReason::OrderUnclear);
+                }
+                self.popup_dismiss_at = Some(now);
+                self.popup_dismiss_tries = self.popup_dismiss_tries.saturating_add(1);
+                self.opened_seal_slot = None;
+                self.pending = None;
+                self.last_action_summary = "关闭残留印章菜单以恢复识别".into();
+                Ok(AutoCommand::Click {
+                    img_pt: park_pt,
+                    park_after: false,
+                    summary: "关闭残留印章菜单以恢复识别".into(),
+                    kind: StepKind::DismissPopup,
+                })
+            }
             Transition::Animating => {
                 self.transition_streak = None;
                 if let Some(p) = &self.pending {
@@ -816,18 +969,22 @@ impl AutoPilot {
                     self.final_round_cleared = true;
                     self.final_round_cleared_at.get_or_insert(now);
                 }
+                let summary = format!("过场自动点击继续（{}）", kind.label_zh());
                 self.pending = Some(PendingStep {
                     kind: StepKind::Cutscene(kind),
                     before: None,
                     sent_at: now,
                     retries,
                     parked_tooltip: false,
+                    dismissed_blocking: false,
+                    summary: summary.clone(),
                 });
                 self.last_step_kind = Some(StepKind::Cutscene(kind));
+                self.last_action_summary = summary.clone();
                 Ok(AutoCommand::Click {
                     img_pt: park_pt,
                     park_after: false,
-                    summary: format!("过场自动点击继续（{}）", kind.label_zh()),
+                    summary,
                     kind: StepKind::Cutscene(kind),
                 })
             }
@@ -853,6 +1010,8 @@ impl AutoPilot {
     ) -> Result<AutoCommand, StopReason> {
         self.none_since = None;
         self.transition_streak = None;
+        self.popup_dismiss_at = None;
+        self.popup_dismiss_tries = 0;
 
         // If a brand-new Round 1 begins, reset run-end flags cleanly.
         if board.round == 1 && self.last_round > 1 {
@@ -882,6 +1041,13 @@ impl AutoPilot {
             .is_some_and(|(r, h, c)| *r != sig.round || *h != sig.hands || c != &sig.cards)
         {
             self.skipped_card_order = None;
+        }
+        if self
+            .skipped_shop_park
+            .as_ref()
+            .is_some_and(|(u, o)| *u != sig.unread || o != &sig.offer_slots)
+        {
+            self.skipped_shop_park = None;
         }
 
         // Check pending action confirmation / timeout / retry.
@@ -915,7 +1081,9 @@ impl AutoPilot {
                         return Err(StopReason::OrderUnclear);
                     }
                     StepKind::ParkForShop => {
-                        // Let Pilot's unread_ticks fallback resolve an unreadable shop slot.
+                        // Let Pilot's unread_ticks fallback resolve an unreadable shop slot
+                        // without re-parking in a tight loop.
+                        self.skipped_shop_park = Some((sig.unread, sig.offer_slots.clone()));
                         return Ok(AutoCommand::Wait);
                     }
                     _ => {
@@ -969,7 +1137,7 @@ impl AutoPilot {
             ));
         }
 
-        let need_dismiss_seal = self.opened_seal_slot.is_some()
+        let need_dismiss_seal = (self.opened_seal_slot.is_some() || board.seal_menu)
             && !matches!(effective_action, "seal" | "sellSeal" | "wax" | "wait");
         if need_dismiss_seal {
             self.opened_seal_slot = None;
@@ -1278,6 +1446,23 @@ impl AutoPilot {
             }
 
             "wax" => {
+                if (board.seal_menu || buttons.sell_rect.is_some())
+                    && self.opened_seal_slot == Some(advice.slot)
+                {
+                    // Seal menu is already open for this slot yet the name was not read;
+                    // dismiss once so the next tick re-opens cleanly instead of toggling closed.
+                    self.opened_seal_slot = None;
+                    return Ok(self.record_click(
+                        now,
+                        sig,
+                        StepKind::DismissPopup,
+                        retry_count,
+                        retry_kind,
+                        park_pt,
+                        false,
+                        format!("刷新火漆印章 #{} 详情", advice.slot + 1),
+                    ));
+                }
                 let Some(&seal_rect) = ui.seals.get(advice.slot) else {
                     return Ok(AutoCommand::Wait);
                 };
@@ -1345,22 +1530,33 @@ impl AutoPilot {
                         "关闭弹窗以重新扫描商店".into(),
                     ));
                 }
+                if self
+                    .skipped_shop_park
+                    .as_ref()
+                    .is_some_and(|(u, o)| *u == sig.unread && o == &sig.offer_slots)
+                {
+                    return Ok(AutoCommand::Wait);
+                }
                 let r = if retry_kind == Some(StepKind::ParkForShop) {
                     retry_count
                 } else {
                     0
                 };
+                let summary = "移开鼠标以识别商店商品".to_string();
                 self.pending = Some(PendingStep {
                     kind: StepKind::ParkForShop,
                     before: Some(sig),
                     sent_at: now,
                     retries: r,
                     parked_tooltip: false,
+                    dismissed_blocking: false,
+                    summary: summary.clone(),
                 });
                 self.last_step_kind = Some(StepKind::ParkForShop);
+                self.last_action_summary = summary.clone();
                 Ok(AutoCommand::ParkCursor {
                     img_pt: park_pt,
-                    summary: "移开鼠标以识别商店商品".into(),
+                    summary,
                     kind: StepKind::ParkForShop,
                 })
             }
@@ -1426,8 +1622,11 @@ impl AutoPilot {
             sent_at: now,
             retries,
             parked_tooltip: false,
+            dismissed_blocking: false,
+            summary: summary.clone(),
         });
         self.last_step_kind = Some(kind);
+        self.last_action_summary = summary.clone();
         AutoCommand::Click {
             img_pt,
             park_after,
@@ -1461,8 +1660,11 @@ impl AutoPilot {
             sent_at: now,
             retries,
             parked_tooltip: false,
+            dismissed_blocking: false,
+            summary: summary.clone(),
         });
         self.last_step_kind = Some(kind);
+        self.last_action_summary = summary.clone();
         AutoCommand::Drag {
             from,
             to,
@@ -1847,6 +2049,144 @@ mod tests {
             ap.on_non_board(t0 + Duration::from_millis(580), Transition::RunEnded("挑战失败"), park),
             Err(StopReason::RunEnded)
         );
+    }
+
+    #[test]
+    fn non_board_recovers_from_blocking_popup_and_lingering_seal_menu() {
+        let mut ap = AutoPilot::new();
+        let ui = sample_layout();
+        let t0 = Instant::now();
+        let park = (1960.0, 1130.0);
+
+        // 1. Resuming when a lingering seal menu hides the seal counter -> dismiss after 2 frames.
+        assert_eq!(
+            ap.on_non_board(t0, Transition::BlockingPopup, park).unwrap(),
+            AutoCommand::Wait
+        );
+        let dismiss = ap
+            .on_non_board(t0 + Duration::from_millis(80), Transition::BlockingPopup, park)
+            .unwrap();
+        assert!(matches!(
+            dismiss,
+            AutoCommand::Click {
+                kind: StepKind::DismissPopup,
+                ..
+            }
+        ));
+
+        // 2. ContactOpen causes board to vanish -> parks cursor at >420ms, then dismisses popup at >2.2s.
+        let board = Board {
+            shop: true,
+            money: 6,
+            contacts: vec![Contact::default()],
+            ..Board::default()
+        };
+        let advice = Advice {
+            action: "contact",
+            slot: 0,
+            shop: true,
+            ..Default::default()
+        };
+        let t1 = t0 + Duration::from_secs(2);
+        let open = plan_once(&mut ap, t1, &advice, &board, &ui, SealButtons::default()).unwrap();
+        assert!(matches!(open, AutoCommand::Click { kind: StepKind::ContactOpen(0), .. }));
+        assert!(ap.live_board_summary(&advice, &board).contains("等待确认"));
+
+        let park_cmd = ap
+            .on_non_board(t1 + Duration::from_millis(500), Transition::Animating, park)
+            .unwrap();
+        assert!(matches!(park_cmd, AutoCommand::ParkCursor { .. }));
+        let recover_cmd = ap
+            .on_non_board(t1 + Duration::from_millis(2400), Transition::Animating, park)
+            .unwrap();
+        assert!(matches!(
+            recover_cmd,
+            AutoCommand::Click {
+                kind: StepKind::DismissPopup,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn check_shop_parks_once_then_waits_without_looping() {
+        let mut ap = AutoPilot::new();
+        let ui = sample_layout();
+        let mut t = Instant::now();
+        let board = Board {
+            shop: true,
+            money: 6,
+            unread: 0b0001,
+            offers: vec![Offer { name: "五月拉格", price: 3, extra: 0, slot: 1 }],
+            ..Board::default()
+        };
+        let advice = Advice {
+            action: "checkShop",
+            slot: 0,
+            shop: true,
+            ..Default::default()
+        };
+        // Exhaust 3 park attempts (0, 1, 2) -> then Wait without looping forever.
+        for _ in 0..3 {
+            let cmd = plan_once(&mut ap, t, &advice, &board, &ui, SealButtons::default()).unwrap();
+            assert!(matches!(cmd, AutoCommand::ParkCursor { kind: StepKind::ParkForShop, .. }));
+            t += Duration::from_millis(1000);
+        }
+        assert_eq!(
+            plan_once(&mut ap, t, &advice, &board, &ui, SealButtons::default()).unwrap(),
+            AutoCommand::Wait
+        );
+        assert_eq!(
+            plan_once(
+                &mut ap,
+                t + Duration::from_millis(500),
+                &advice,
+                &board,
+                &ui,
+                SealButtons::default(),
+            )
+            .unwrap(),
+            AutoCommand::Wait
+        );
+    }
+
+    #[test]
+    fn wax_open_refreshes_when_seal_menu_already_open() {
+        let mut ap = AutoPilot::new();
+        let ui = sample_layout();
+        let t0 = Instant::now();
+        let mut board = Board {
+            shop: true,
+            money: 6,
+            seals: vec!["", ""],
+            ..Board::default()
+        };
+        let advice = Advice {
+            action: "wax",
+            slot: 0,
+            shop: true,
+            ..Default::default()
+        };
+        let c1 = plan_once(&mut ap, t0, &advice, &board, &ui, SealButtons::default()).unwrap();
+        assert!(matches!(c1, AutoCommand::Click { kind: StepKind::WaxOpen(0), .. }));
+
+        // Seal menu opened yet name stayed empty -> dismiss to refresh instead of toggling closed.
+        board.seal_menu = true;
+        let t1 = t0 + Duration::from_millis(200);
+        assert_eq!(
+            plan_once(&mut ap, t1, &advice, &board, &ui, SealButtons::default()).unwrap(),
+            AutoCommand::Wait
+        );
+        let c2 = plan_once(
+            &mut ap,
+            t1 + Duration::from_millis(200),
+            &advice,
+            &board,
+            &ui,
+            SealButtons::default(),
+        )
+        .unwrap();
+        assert!(matches!(c2, AutoCommand::Click { kind: StepKind::DismissPopup, .. }));
     }
 
     #[test]

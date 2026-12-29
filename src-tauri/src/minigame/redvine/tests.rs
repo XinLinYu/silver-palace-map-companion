@@ -1462,3 +1462,111 @@ fn video_ocr() {
         }
     }
 }
+
+#[test]
+fn shimmer_contacts_survive_when_unknown_contact_is_identified_by_hover() {
+    let c = |name: &'static str, extra: u8| Contact {
+        name,
+        extra,
+        ..Default::default()
+    };
+    let prev = Board {
+        shop: true,
+        money: 12,
+        contacts: vec![c("宽容", 2), c("双子之冠", 4), Contact::default()],
+        ..Board::default()
+    };
+    let prev_ui = Layout {
+        icons: vec![vec![10u8; 480], vec![20u8; 480], vec![30u8; 480]],
+        ..Layout::default()
+    };
+    // Hovering slot 2 identifies 顺与从 while both shimmering contacts 0 & 1 missed static match.
+    let mut b = Board {
+        shop: true,
+        money: 12,
+        contacts: vec![Contact::default(), Contact::default(), c("顺与从", 0)],
+        hover: Some((2, "打出的传闻包含连环类型X3可信度".into())),
+        ..Board::default()
+    };
+    let mut ui = Layout {
+        icons: vec![vec![240u8; 480], vec![235u8; 480], vec![30u8; 480]],
+        ..Layout::default()
+    };
+    observe::reconcile_shimmer_contacts(&mut b, &mut ui, &prev, &prev_ui);
+    assert_eq!(b.contacts[0].name, "宽容");
+    assert_eq!(b.contacts[1].name, "双子之冠");
+    assert_eq!(b.contacts[2].name, "顺与从");
+}
+
+#[test]
+#[ignore = "Set REDVINE_SHOP_POPUP to a shop screenshot with Contact #0 popup open and REDVINE_REPLAY to OCR dir"]
+fn shop_with_contact0_popup_overlap_resumes_cleanly() {
+    let dir = PathBuf::from(std::env::var_os("REDVINE_REPLAY").unwrap());
+    let img = image::open(std::env::var_os("REDVINE_SHOP_POPUP").unwrap())
+        .unwrap()
+        .to_rgba8();
+    let mut o = ocr::Ocr::open(&dir).unwrap();
+    let lib = memory::Library::init(rusqlite::Connection::open_in_memory().unwrap()).unwrap();
+    let mut pilot = Pilot::new(0, lib);
+    let mut v = View::new(&img, &mut o);
+    assert!(pilot.observe(&mut v).is_none());
+    let (a, ann) = pilot.observe(&mut v).expect("shop with Contact #0 popup must remain observable");
+    assert!(pilot.board.shop);
+    assert_eq!(pilot.board.money, 6);
+    assert_eq!(pilot.board.contacts.len(), 2);
+    assert_eq!(pilot.board.contacts[0].name, "宽容");
+    assert_eq!(pilot.board.contacts[0].extra, 2);
+    assert_eq!(pilot.board.contacts[0].sell, 5);
+    assert_eq!(pilot.board.hover.as_ref().map(|(s, _)| *s), Some(0));
+    assert_eq!(pilot.board.offers.len(), 4);
+    assert_eq!(a.action, "contact");
+    assert_eq!(a.slot, 1);
+    assert_eq!(ann.len(), 1);
+
+    // Multi-resolution matrix: 720p, 900p, 2K (1440p), 4K (2160p), and pillarboxed 21:9 / 32:9.
+    let cases: &[(&str, u32, u32, u32, u32)] = &[
+        ("1280x720", 1280, 720, 1280, 720),
+        ("1600x900", 1600, 900, 1600, 900),
+        ("2560x1440", 2560, 1440, 2560, 1440),
+        ("3840x2160", 3840, 2160, 3840, 2160),
+        ("2560x1080 (21:9)", 1920, 1080, 2560, 1080),
+        ("3440x1440 (21:9)", 2560, 1440, 3440, 1440),
+        ("3840x1080 (32:9)", 1920, 1080, 3840, 1080),
+    ];
+    for &(label, inner_w, inner_h, full_w, full_h) in cases {
+        let scaled = if inner_w == img.width() && inner_h == img.height() {
+            img.clone()
+        } else {
+            image::imageops::resize(&img, inner_w, inner_h, image::imageops::FilterType::Triangle)
+        };
+        let frame = if full_w == inner_w && full_h == inner_h {
+            scaled
+        } else {
+            // Simulate non-black game background outside the 16:9 UI safe zone (pillarbox)
+            let mut canvas = image::RgbaImage::from_pixel(full_w, full_h, image::Rgba([28, 36, 30, 255]));
+            let ox = (full_w - inner_w) / 2;
+            let oy = (full_h - inner_h) / 2;
+            image::imageops::overlay(&mut canvas, &scaled, ox as i64, oy as i64);
+            canvas
+        };
+        let mut p2 = Pilot::new(
+            0,
+            memory::Library::init(rusqlite::Connection::open_in_memory().unwrap()).unwrap(),
+        );
+        let mut v2 = View::new(&frame, &mut o);
+        assert!(p2.observe(&mut v2).is_none(), "{label} first frame");
+        let (a2, ann2) = p2
+            .observe(&mut v2)
+            .unwrap_or_else(|| panic!("{label} must observe shop with Contact #0 popup"));
+        assert!(p2.board.shop, "{label} shop");
+        assert_eq!(p2.board.money, 6, "{label} money");
+        assert_eq!(p2.board.contacts.len(), 2, "{label} contacts");
+        assert_eq!(p2.board.contacts[0].name, "宽容", "{label} contact 0");
+        assert_eq!(p2.board.contacts[0].extra, 2, "{label} contact 0 extra");
+        assert_eq!(p2.board.offers.len(), 4, "{label} offers");
+        assert_eq!(a2.action, "contact", "{label} next action");
+        assert_eq!(a2.slot, 1, "{label} next slot");
+        assert_eq!(ann2.len(), 1, "{label} annotation");
+        println!("MULTI-RES PASS: {label} -> contacts[0]={} offers={} next={}#{}", p2.board.contacts[0].name, p2.board.offers.len(), a2.action, a2.slot + 1);
+    }
+}

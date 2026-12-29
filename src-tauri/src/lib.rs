@@ -359,6 +359,8 @@ pub struct AppState {
     pub upgraded_from_version: Option<String>,
     pub minigame: minigame::MinigameManager,
     pub minigame_overlay_visible: AtomicBool,
+    pub minigame_capture_excluded: AtomicBool,
+    pub redvine_hud_synced: AtomicBool,
     pub minigame_overlay_rect: Mutex<Option<WindowRect>>,
     pub minigame_notice_seq: AtomicU64,
     pub minigame_uac_busy: AtomicBool,
@@ -9723,9 +9725,9 @@ fn resolve_redvine_hud_geometry(
     let width = HUD_DEFAULT_WIDTH.min((work_log.w - 24).max(HUD_MIN_WIDTH as i32) as u32);
     let max_height = HUD_DEFAULT_MAX_HEIGHT.min((work_log.h - 48).max(HUD_MIN_HEIGHT as i32) as u32);
     let visible_height = vis_h.clamp(HUD_MIN_HEIGHT, max_height);
-    // Anchor at the lower-left edge of the game monitor work area (open margin away from center cards,
-    // shop offers, and top-right score/seals).
-    let x = work_log.x + 14;
+    // Anchor at the lower-right edge of the game monitor work area (open margin away from center
+    // cards, shop offers, left informants, and top-right score/seals).
+    let x = (work_log.x + work_log.w - width as i32 - 14).max(work_log.x + 14);
     let y = (work_log.y + work_log.h - visible_height as i32 - 20).max(work_log.y + 14);
     let geom = HudGeometry {
         x,
@@ -9739,13 +9741,39 @@ fn resolve_redvine_hud_geometry(
     (geom, phys)
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RedvineOverlayMeta {
+    mode: minigame::MinigameRunMode,
+    phase_label: String,
+    summary: String,
+    hotkey_toggle: String,
+    hotkey_stop: String,
+}
+
 fn sync_minigame_overlay_window(app: &AppHandle, payload: &minigame::MinigameOverlayPayload) {
+    let is_redvine = payload.game == minigame::MinigameKind::RedVine;
     if let Some(advice) = &payload.redvine {
         let _ = app.emit_to("hud", "redvine-advice", advice);
         let _ = app.emit_to("main", "redvine-advice", advice);
     }
+    if is_redvine {
+        if payload.active {
+            let meta = RedvineOverlayMeta {
+                mode: payload.mode,
+                phase_label: payload.phase_label.clone(),
+                summary: payload.summary.clone(),
+                hotkey_toggle: payload.hotkey_toggle.clone(),
+                hotkey_stop: payload.hotkey_stop.clone(),
+            };
+            let _ = app.emit_to("hud", "redvine-overlay-meta", meta);
+        } else if payload.redvine.is_none() {
+            let _ = app.emit_to("hud", "redvine-overlay-meta", ());
+        }
+    }
     let _ = app.emit_to("minigame", "minigame-overlay-update", payload.clone());
     let active = payload.active;
+    let payload_excl = payload.exclude_overlays_from_capture;
     let rect = WindowRect {
         x: payload.client_rect[0],
         y: payload.client_rect[1],
@@ -9758,21 +9786,29 @@ fn sync_minigame_overlay_window(app: &AppHandle, payload: &minigame::MinigameOve
         let st = app_c.state::<AppState>();
         let aot = st.cfg_always_on_top.load(Ordering::Relaxed);
         let verify_mode = st.minigame_verify_mode.load(Ordering::Relaxed);
-        if show_advice && st.minigame.redvine_active() {
+        let want_excl = !verify_mode && payload_excl;
+        let prev_excl = st.minigame_capture_excluded.swap(want_excl, Ordering::SeqCst);
+        let excl_changed = prev_excl != want_excl;
+
+        if (show_advice || is_redvine) && st.minigame.redvine_active() {
             if let Some(hud) = app_c.get_webview_window("hud") {
                 if active {
-                    if !st.hud_visible.swap(true, Ordering::SeqCst)
-                        || !st.minigame_overlay_visible.load(Ordering::Relaxed)
-                    {
+                    let was_synced = st.redvine_hud_synced.swap(true, Ordering::SeqCst);
+                    let was_hud_vis = st.hud_visible.swap(true, Ordering::SeqCst);
+                    let native_vis = hud.is_visible().unwrap_or(false);
+                    if !was_synced || !was_hud_vis || !native_vis {
                         let (geom, area) = resolve_redvine_hud_geometry(&hud, &st, &rect, None);
-                        let _ = set_window_capture_excluded(&hud, true);
+                        let _ = set_window_capture_excluded(&hud, want_excl);
                         apply_minigame_overlay_rect_dpi_safe(&hud, &area, aot);
                         st.hud_click_through.store(true, Ordering::SeqCst);
                         show_hud_window_no_activate(&hud, true, aot);
                         let _ = app_c.emit_to("hud", "hud-interactive-changed", false);
                         let _ = app_c.emit_to("hud", "hud-geometry-updated", geom);
+                    } else if excl_changed {
+                        let _ = set_window_capture_excluded(&hud, want_excl);
                     }
                 } else {
+                    st.redvine_hud_synced.store(false, Ordering::SeqCst);
                     let hud_dragging = !st.hud_click_through.load(Ordering::Relaxed)
                         || hud.is_focused().unwrap_or(false);
                     if !hud_dragging && st.hud_visible.swap(false, Ordering::SeqCst) {
@@ -9800,10 +9836,10 @@ fn sync_minigame_overlay_window(app: &AppHandle, payload: &minigame::MinigameOve
                     disable_dwm_transitions(&win);
                     apply_minigame_overlay_rect_dpi_safe(&win, &rect, aot);
                 }
+                if !was_visible || excl_changed {
+                    let _ = set_window_capture_excluded(&win, want_excl);
+                }
                 if !was_visible {
-                    if !verify_mode {
-                        let _ = set_window_capture_excluded(&win, true);
-                    }
                     let _ = win.set_ignore_cursor_events(true);
                     show_hud_window_no_activate(&win, true, aot);
                     let _ = win.set_ignore_cursor_events(true);
@@ -9854,6 +9890,15 @@ fn show_minigame_overlay_notice(
         return;
     }
     let client_rect = resolve_notice_overlay_rect(app, preferred_rect);
+    let notice_screen = ScreenRect {
+        x: client_rect[0],
+        y: client_rect[1],
+        w: client_rect[2].max(320) as u32,
+        h: client_rect[3].max(180) as u32,
+    };
+    let notice_excl = !screen_capture::resolve_capture_decision(&cfg.capture_backend, notice_screen, false)
+        .backend
+        .is_wgc();
     let payload = minigame::MinigameOverlayPayload {
         active: true,
         game: minigame::MinigameKind::parse(&cfg.minigame_selected),
@@ -9871,6 +9916,7 @@ fn show_minigame_overlay_notice(
         qte_telemetry: None,
         coffee_stats: None,
         redvine: None,
+        exclude_overlays_from_capture: notice_excl,
     };
     sync_minigame_overlay_window(app, &payload);
 
@@ -10036,7 +10082,9 @@ async fn toggle_minigame_internal(
         move |stop_reason, rect| {
             sync_minigame_hotkeys_now(&app_dn, false);
             if game == minigame::MinigameKind::RedVine {
+                app_dn.state::<AppState>().redvine_hud_synced.store(false, Ordering::SeqCst);
                 let _ = app_dn.emit_to("hud", "redvine-advice", ());
+                let _ = app_dn.emit_to("hud", "redvine-overlay-meta", ());
                 let _ = app_dn.emit_to("main", "redvine-advice", ());
                 let app_hud = app_dn.clone();
                 let _ = app_dn.run_on_main_thread(move || {
@@ -10423,6 +10471,7 @@ fn run_live_minigame_overlay_verification(app: AppHandle) {
             qte_telemetry: None,
             coffee_stats: None,
             redvine: None,
+            exclude_overlays_from_capture: false,
         };
         sync_minigame_overlay_window(&app, &payload);
 
@@ -10786,6 +10835,8 @@ pub fn run() {
         upgraded_from_version,
         minigame: minigame::MinigameManager::new(),
         minigame_overlay_visible: AtomicBool::new(false),
+        minigame_capture_excluded: AtomicBool::new(!verify_minigame_overlay),
+        redvine_hud_synced: AtomicBool::new(false),
         minigame_overlay_rect: Mutex::new(None),
         minigame_notice_seq: AtomicU64::new(0),
         minigame_uac_busy: AtomicBool::new(false),

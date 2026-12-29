@@ -152,7 +152,7 @@ export class MinigameOverlay {
     this.updateCompactClass();
     const isAlert = Boolean(p.stopReason);
     const isDone = isAlert && p.phaseLabel === '红藤秘弈已结束';
-    const statusHidden = p.game === 'redvine' && p.mode !== 'autoExecute' && !isAlert;
+    const statusHidden = false;
     if (statusHidden !== this.lastStatusHidden) {
       this.lastStatusHidden = statusHidden;
       this.statusBarEl.hidden = statusHidden;
@@ -168,10 +168,20 @@ export class MinigameOverlay {
             ? t('minigame.modeAutoShort')
             : t('minigame.modeHintShort');
       const rawSummary = isAlert ? (p.stopReason ?? p.summary) : p.summary;
-      const summaryText =
-        p.game === 'redvine' && !isAlert && REDVINE_ACTION_KEYS.has(rawSummary)
-          ? t(('minigame.rv.' + rawSummary) as MessageKey)
-          : coffeeText(rawSummary);
+      const summaryText = (() => {
+        if (p.game === 'redvine' && !isAlert && REDVINE_ACTION_KEYS.has(rawSummary)) {
+          const base = t(('minigame.rv.' + rawSummary) as MessageKey);
+          const rv = p.redvine;
+          if (!rv) return base;
+          const isSell = rv.action === 'sell' || rv.action === 'sellSeal';
+          const detail = isSell ? rv.alternative : rv.item || rv.cards;
+          const slotTag = ['wax', 'contact', 'sell', 'sellSeal'].includes(rv.action)
+            ? ` #${rv.slot + 1}`
+            : '';
+          return detail ? `${base}${slotTag} · ${detail}` : `${base}${slotTag}`;
+        }
+        return coffeeText(rawSummary);
+      })();
       const stopHint = isAlert
         ? t('minigame.overlayAlertDismiss')
         : isAuto

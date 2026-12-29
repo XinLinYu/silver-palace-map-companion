@@ -32,6 +32,7 @@ pub struct Board {
     pub hover: Option<(usize, String)>,
     pub shop_ocr_mask: u8,
     pub seal_ocr_mask: u8,
+    pub seal_menu: bool,
 }
 
 impl Board {
@@ -235,6 +236,18 @@ fn has_shop_kw(text: &str) -> bool {
     norm.contains("桌边服务") || lower.contains("table") || lower.contains("service") || lower.contains("shop")
 }
 
+pub(super) fn has_next_round_kw(text: &str) -> bool {
+    let norm = normalize_zh(text);
+    let lower = text.to_ascii_lowercase();
+    norm.contains("下一回合") || lower.contains("next round")
+}
+
+pub(super) fn has_contact_header_kw(text: &str) -> bool {
+    let norm = normalize_zh(text);
+    let lower = text.to_ascii_lowercase();
+    norm.contains("知情者") || lower.contains("informant") || lower.contains("contact")
+}
+
 pub(super) fn has_sell_kw(text: &str) -> bool {
     let norm = normalize_zh(text);
     norm.contains("出售") || text.to_ascii_lowercase().contains("sell")
@@ -316,7 +329,18 @@ impl View<'_> {
                         .then_some((previous.seals.len(), previous.seal_capacity))
                 })?;
                 (pair(&counts)?, seals)
-            } else if has_shop_kw(&self.ocr.line(self.img, self.mid([550, 369, 260, 78]))) {
+            } else if {
+                // When Contact #0's detail popup is open in the shop, its red "N | 出售" pill
+                // overlaps the bottom of the "桌边服务" header. Fall back to a tightened top slice
+                // and unobstructed shop-unique landmarks ("下一回合" + mid-anchored "知情者 X/Y").
+                let title = self.ocr.line(self.img, self.mid([550, 369, 260, 78]));
+                has_shop_kw(&title)
+                    || has_shop_kw(&self.ocr.line(self.img, self.mid([550, 369, 260, 54])))
+                    || (has_next_round_kw(&self.line([1430, 1415, 345, 69])) && {
+                        let hdr = self.ocr.line(self.img, self.mid([340, 366, 192, 45]));
+                        has_contact_header_kw(&hdr) && pair(&hdr).is_some()
+                    })
+            } {
                 b.shop = true;
                 b.round = previous.round;
                 b.rounds = previous.rounds;
@@ -551,6 +575,7 @@ impl View<'_> {
         }
         b.capacity = cap;
         b.seal_capacity = sc;
+        b.seal_menu = seal_menu;
         let new_run = (!b.shop && previous.round > 0 && b.round < previous.round)
             || (!b.shop && b.round == 1 && previous.shop);
         let prev_nc = if new_run { 0 } else { previous.contacts.len() };
@@ -789,6 +814,76 @@ impl View<'_> {
         let prev_ns = if new_run { 0 } else { previous.seals.len() };
         let same_seal_roster = prev_ns == ns && prev_ns > 0;
         let bought_one_seal = b.shop && prev_ns > 0 && ns == prev_ns + 1;
+        let active_seal_slot: Option<usize> = if ns <= 1 {
+            (ns == 1).then_some(0)
+        } else {
+            let y_base = 350 + if b.shop { 200 } else { 0 };
+            let area_s = |r| if b.shop { self.mid(r) } else { self.top(r) };
+            let mut chosen: Option<usize> = None;
+            if seal_menu {
+                // Locate the red "出售" pill horizontal centroid to tell which seal slot is open.
+                let sell_y = if b.shop { 630 } else { 436 };
+                let [rx, ry, rw, rh] = area_s([1960, sell_y, 380, 56]);
+                if rw > 8 && rh > 8 && rx + rw <= self.img.width() && ry + rh <= self.img.height()
+                {
+                    let (mut sum_x, mut cnt) = (0f64, 0u64);
+                    for py in ry..ry + rh {
+                        for px in rx..rx + rw {
+                            let p = self.img.get_pixel(px, py);
+                            let (pr, pg, pb) = (p[0] as i32, p[1] as i32, p[2] as i32);
+                            if pr > 105 && pr - pg > 30 && pr - pb > 30 {
+                                sum_x += (px - rx) as f64;
+                                cnt += 1;
+                            }
+                        }
+                    }
+                    let s = self.scale().max(0.1) as f64;
+                    let min_red = ((24.0 * s * s).round() as u64).max(8);
+                    if cnt >= min_red {
+                        let cx_2560 = 1960.0 + (sum_x / cnt as f64) / s;
+                        let mut dists: Vec<(f64, usize)> = (0..ns)
+                            .map(|idx| {
+                                let sx = (2146 + (2 * idx as i32 + 1 - ns as i32) * 52) as f64;
+                                ((cx_2560 - sx).abs(), idx)
+                            })
+                            .collect();
+                        dists.sort_by(|a, b| a.0.total_cmp(&b.0));
+                        if dists.len() >= 2 && dists[1].0 - dists[0].0 >= 18.0 {
+                            chosen = Some(dists[0].1);
+                        }
+                    }
+                }
+            }
+            if chosen.is_none() {
+                // Tie-breaker (handles tray-centered pills and pure hover): pick the seal slot
+                // whose top/left frame rim is distinctly highlighted.
+                let mut rims: Vec<(f32, usize)> = (0..ns)
+                    .map(|idx| {
+                        let sx = (2146 + (2 * idx as i32 + 1 - ns as i32) * 52) as u32;
+                        let top_rim = self.feature(area_s([sx.saturating_sub(49), y_base - 75, 98, 16]));
+                        let mean = if top_rim.is_empty() {
+                            0.0
+                        } else {
+                            top_rim.iter().map(|&v| v as f32).sum::<f32>() / top_rim.len() as f32
+                        };
+                        (mean, idx)
+                    })
+                    .collect();
+                rims.sort_by(|a, b| b.0.total_cmp(&a.0));
+                if rims.len() >= 2 && rims[0].0 > 55.0 && rims[0].0 - rims[1].0 >= 14.0 {
+                    chosen = Some(rims[0].1);
+                }
+            }
+            if chosen.is_none() && seal_menu && previous.seals.len() == ns {
+                let unknowns: Vec<usize> = (0..ns)
+                    .filter(|&idx| previous.seals[idx].is_empty())
+                    .collect();
+                if unknowns.len() == 1 {
+                    chosen = Some(unknowns[0]);
+                }
+            }
+            chosen
+        };
         for i in 0..ns {
             let x = 2146 + (2 * i as i32 + 1 - ns as i32) * 52;
             let y = 350 + if b.shop { 200 } else { 0 };
@@ -823,7 +918,7 @@ impl View<'_> {
                     f = icon.clone()
                 }
             }
-            if name.is_none_or(|s| s.is_empty()) {
+            if name.is_none_or(|s| s.is_empty()) && active_seal_slot == Some(i) {
                 let label = normalize_zh(
                     &self
                         .ocr
@@ -1054,9 +1149,14 @@ pub(super) fn reconcile_shimmer_contacts(
             }
             return;
         }
-        // Multiple animated contacts: preserve slots when all recognized contacts stayed in place.
+        // Multiple animated contacts: preserve slots when all recognized contacts stayed in place
+        // (including a slot that was previously unknown and just got identified via its hover popup).
+        let hover_slot = b.hover.as_ref().map(|(s, _)| *s);
         let stationary = b.contacts.iter().enumerate().all(|(i, c)| {
-            c.name.is_empty() || previous.contacts.get(i).is_some_and(|p| p.name == c.name)
+            c.name.is_empty()
+                || previous.contacts.get(i).is_some_and(|p| {
+                    p.name == c.name || (p.name.is_empty() && hover_slot == Some(i))
+                })
         });
         if stationary {
             for idx in missing {

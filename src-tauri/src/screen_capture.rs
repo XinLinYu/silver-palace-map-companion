@@ -184,6 +184,123 @@ pub fn cached_monitor_hdr_info(rect: ScreenRect) -> MonitorHdrInfo {
     wgc_capture::detect_monitor_hdr_info(rect)
 }
 
+pub(crate) fn is_virtual_display_descriptor(device_string: &str, device_id: &str) -> bool {
+    let s = device_string.to_ascii_lowercase();
+    let id = device_id.to_ascii_lowercase();
+    const PATTERNS: &[&str] = &[
+        "gameviewer",
+        "virtual display",
+        "parsec",
+        "indirect display",
+        "idd",
+        "sunshine",
+        "moonlight",
+        "todesk",
+        "sunlogin",
+        "oray",
+        "spacedesk",
+        "rdp",
+        "remote display",
+        "miracast",
+        "citrix",
+        "anydesk",
+        "teamviewer",
+        "mumu",
+    ];
+    PATTERNS.iter().any(|p| s.contains(p) || id.contains(p))
+}
+
+/// Detects whether `rect` sits on a virtual/remote display adapter (such as GameViewer,
+/// Parsec, Sunshine/Moonlight, or indirect display drivers). On such adapters, Desktop
+/// Duplication hides `WDA_EXCLUDEFROMCAPTURE` overlays from the remote viewer, whereas WGC
+/// (`CreateForWindow`) captures only the game window directly so overlays stay visible.
+#[cfg(windows)]
+pub fn is_virtual_or_remote_monitor(rect: ScreenRect) -> bool {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::Graphics::Gdi::{
+        EnumDisplayDevicesW, GetMonitorInfoW, MonitorFromRect, DISPLAY_DEVICEW, MONITORINFOEXW,
+        MONITOR_DEFAULTTONEAREST,
+    };
+
+    static CACHE: OnceLock<Mutex<HashMap<isize, (bool, Instant)>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+
+    let wr = RECT {
+        left: rect.x,
+        top: rect.y,
+        right: rect.x.saturating_add(rect.w.max(1) as i32),
+        bottom: rect.y.saturating_add(rect.h.max(1) as i32),
+    };
+    let hmon = unsafe { MonitorFromRect(&wr, MONITOR_DEFAULTTONEAREST) };
+    let key = hmon as isize;
+    if let Ok(guard) = cache.lock() {
+        if let Some(&(val, ts)) = guard.get(&key) {
+            if ts.elapsed() < Duration::from_secs(5) {
+                return val;
+            }
+        }
+    }
+
+    let detected = unsafe {
+        let mut mi: MONITORINFOEXW = std::mem::zeroed();
+        mi.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+        if GetMonitorInfoW(hmon, &mut mi.monitorInfo as *mut _ as *mut _) == 0 {
+            false
+        } else {
+            let dev_len = mi
+                .szDevice
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(mi.szDevice.len());
+            let target_dev = String::from_utf16_lossy(&mi.szDevice[..dev_len]);
+            let mut found = false;
+            for i in 0..32u32 {
+                let mut dd: DISPLAY_DEVICEW = std::mem::zeroed();
+                dd.cb = std::mem::size_of::<DISPLAY_DEVICEW>() as u32;
+                if EnumDisplayDevicesW(std::ptr::null(), i, &mut dd, 0) == 0 {
+                    break;
+                }
+                let nlen = dd
+                    .DeviceName
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(dd.DeviceName.len());
+                let name = String::from_utf16_lossy(&dd.DeviceName[..nlen]);
+                if name.eq_ignore_ascii_case(&target_dev) {
+                    let slen = dd
+                        .DeviceString
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(dd.DeviceString.len());
+                    let ilen = dd
+                        .DeviceID
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(dd.DeviceID.len());
+                    let desc = String::from_utf16_lossy(&dd.DeviceString[..slen]);
+                    let did = String::from_utf16_lossy(&dd.DeviceID[..ilen]);
+                    found = is_virtual_display_descriptor(&desc, &did);
+                    break;
+                }
+            }
+            found
+        }
+    };
+
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(key, (detected, Instant::now()));
+    }
+    detected
+}
+
+#[cfg(not(windows))]
+pub fn is_virtual_or_remote_monitor(_rect: ScreenRect) -> bool {
+    false
+}
+
 /// Resolves which capture backend to use given user preference (`auto | gdi | wgc`),
 /// monitor HDR state, OS WGC support, and whether GDI previously produced abnormal frames.
 pub fn resolve_capture_decision(
@@ -221,7 +338,9 @@ pub fn resolve_capture_decision(
             }
         }
         _ => {
-            // Automatic mode: stay on zero-latency GDI for SDR, auto-switch to WGC on HDR or GDI failure
+            // Automatic mode: stay on zero-latency GDI for physical SDR monitors, auto-switch
+            // to WGC on HDR, GDI failure, or virtual/remote display adapters (so overlays remain
+            // visible to remote viewers while WGC captures the game window directly).
             if hdr_info.hdr_enabled && caps.supported {
                 ResolvedCaptureDecision {
                     backend: EffectiveCaptureBackend::WgcHdr,
@@ -236,6 +355,12 @@ pub fn resolve_capture_decision(
                     backend: EffectiveCaptureBackend::WgcSdr,
                     hdr_info,
                     fallback_reason: Some("检测到 GDI 抓帧异常（全黑/过曝），已自动切换 WGC".to_string()),
+                }
+            } else if is_virtual_or_remote_monitor(target_rect) && caps.supported {
+                ResolvedCaptureDecision {
+                    backend: EffectiveCaptureBackend::WgcSdr,
+                    hdr_info,
+                    fallback_reason: Some("检测到远程/虚拟显示器，已自动切换 WGC 以保持 HUD 与叠加层可见".to_string()),
                 }
             } else {
                 ResolvedCaptureDecision {
@@ -1801,5 +1926,26 @@ mod tests {
                 assert_eq!(dst[o + 3], 255);
             }
         }
+    }
+
+    #[test]
+    fn virtual_display_descriptor_detects_remote_adapters_only() {
+        assert!(is_virtual_display_descriptor(
+            "GameViewer Virtual Display Adapter",
+            r"Root\GameViewerIddDriver"
+        ));
+        assert!(is_virtual_display_descriptor(
+            "Parsec Virtual Display Adapter",
+            r"ROOT\DISPLAY\0000"
+        ));
+        assert!(is_virtual_display_descriptor("Indirect Display", ""));
+        assert!(!is_virtual_display_descriptor(
+            "AMD Radeon RX 9070 XT",
+            r"PCI\VEN_1002&DEV_7550"
+        ));
+        assert!(!is_virtual_display_descriptor(
+            "NVIDIA GeForce RTX 4090",
+            r"PCI\VEN_10DE&DEV_2684"
+        ));
     }
 }
