@@ -38,10 +38,21 @@ use std::time::{Duration, Instant};
 #[serde(rename_all = "camelCase")]
 pub enum MinigameKind {
     Coffee,
+    #[serde(rename = "redvine", alias = "redVine")]
     RedVine,
 }
 
 impl MinigameKind {
+    pub fn stop_message(self, reason: &StopReason) -> &'static str {
+        match (self, reason) {
+            (Self::RedVine, StopReason::SelectionUnconfirmed) =>
+                "红藤秘弈未确认操作结果，已暂停。请检查当前牌面后重新开始辅助",
+            (Self::RedVine, StopReason::OrderUnclear) =>
+                "红藤秘弈未能识别牌面或弹窗，已暂停。请检查游戏画面后重新开始辅助",
+            _ => reason.as_message(),
+        }
+    }
+
     pub fn parse(raw: &str) -> Self {
         match raw.trim().to_ascii_lowercase().as_str() {
             "redvine" | "red_vine" => Self::RedVine,
@@ -709,7 +720,7 @@ impl MinigameManager {
                         st.orders_completed
                     )
                 } else {
-                    stop_reason.as_message().to_string()
+                    cfg.game.stop_message(&stop_reason).to_string()
                 };
                 let manual_stop = matches!(
                     stop_reason,
@@ -1290,14 +1301,14 @@ fn drive_coffee(
             Action::Select(item) | Action::Deselect(item) => {
                 let (x, y) = item.tile_icon_center();
                 let (sx, sy) = canvas.top_norm_to_screen_px(x, y);
-                exec.move_and_click(sx, sy, None, guard)?;
+                exec.move_and_click(sx, sy, None, Duration::ZERO, guard)?;
                 frames.last_good = Instant::now();
                 true
             }
             Action::Next => {
                 let [x, y, w, h] = NEXT_BTN_NORM_RECT;
                 let (sx, sy) = canvas.bottom_norm_to_screen_px(x + w * 0.5, y + h * 0.5);
-                exec.move_and_click(sx, sy, Some(canvas.norm_to_screen_px(0.5, 0.5)), guard)?;
+                exec.move_and_click(sx, sy, Some(canvas.norm_to_screen_px(0.5, 0.5)), Duration::ZERO, guard)?;
                 frames.last_good = Instant::now();
                 true
             }
@@ -1622,6 +1633,22 @@ mod tests {
             .unwrap_err();
         assert!(err.contains("至少开启"), "unexpected error: {err}");
         assert!(!manager.is_active());
+    }
+
+    #[test]
+    fn redvine_pause_matches_overlay_game_and_keeps_coffee_messages_separate() {
+        let mut payload = MinigameOverlayPayload::default();
+        payload.game = MinigameKind::RedVine;
+        payload.phase_label = "已暂停".into();
+        for reason in [StopReason::SelectionUnconfirmed, StopReason::OrderUnclear] {
+            payload.stop_reason = Some(payload.game.stop_message(&reason).to_string());
+            let event = serde_json::to_value(&payload).unwrap();
+            assert_eq!(event["game"], "redvine");
+            assert_eq!(event["phaseLabel"], "已暂停");
+            assert!(event["stopReason"].as_str().unwrap().contains("红藤"));
+            assert_eq!(MinigameKind::Coffee.stop_message(&reason), reason.as_message());
+        }
+        assert_eq!(serde_json::from_str::<MinigameKind>(r#""redVine""#).unwrap(), MinigameKind::RedVine);
     }
 
     #[test]

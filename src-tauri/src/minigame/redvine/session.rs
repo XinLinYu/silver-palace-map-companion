@@ -375,7 +375,9 @@ impl Pilot {
             self.tally = None;
             self.observed = None;
             let g = &self.game;
-            let mut a = if let Some(i) = g
+            let mut a = if b.using.is_some() {
+                strategy::play(g, b.selected, b.using)
+            } else if let Some(i) = g
                 .contacts
                 .iter()
                 .position(|j| j.name.is_empty() || j.needs_sync)

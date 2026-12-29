@@ -834,6 +834,34 @@ pub struct FastScore {
     pub order_len: usize,
 }
 
+// With 宽容, two different four-card subsets can form a flush and a run.
+// Only a shared scoring set qualifies for 族中秘闻 and the 连环 multipliers.
+#[inline]
+fn scoring_run(ranks: &[u32; 15], flush: u32, limit: u32, shortcut: bool) -> u32 {
+    let gap = if shortcut { 2 } else { 1 };
+    let mut seq = 0u32;
+    let mut last = 0;
+    let mut run = 0;
+    for (rank, &bits) in ranks.iter().enumerate() {
+        if bits == 0 {
+            continue;
+        }
+        if rank - last > gap {
+            seq = 0;
+        }
+        let suited = bits & flush;
+        let candidates = if flush.count_ones() >= limit && suited != 0 { suited } else { bits };
+        seq |= candidates & candidates.wrapping_neg();
+        last = rank;
+        if seq.count_ones() >= limit
+            && (flush.count_ones() < limit || (seq & flush).count_ones() >= limit)
+        {
+            run = seq;
+        }
+    }
+    run
+}
+
 #[inline]
 pub fn score_fast(g: &Game, ctx: &ScoreContext, mask: u32, optimize: bool) -> FastScore {
     let valid_mask = if g.cards.is_empty() {
@@ -900,23 +928,8 @@ pub fn score_fast(g: &Game, ctx: &ScoreContext, mask: u32, optimize: bool) -> Fa
     let limit = if ctx.tolerant { 4 } else { 5 };
     let mut run = 0u32;
     if (mask & !chaos).count_ones() >= limit {
-        let gap = if ctx.shortcut { 2 } else { 1 };
         ranks[1] = ranks[14];
-        let mut seq = 0u32;
-        let mut last = 0usize;
-        for (r, &v) in ranks.iter().enumerate() {
-            if v == 0 {
-                continue;
-            }
-            if r - last > gap {
-                seq = 0;
-            }
-            seq |= v & v.wrapping_neg();
-            last = r;
-            if seq.count_ones() >= limit {
-                run = seq;
-            }
-        }
+        run = scoring_run(&ranks, flush, limit, ctx.shortcut);
     }
     let straight = run != 0;
     let same = flush.count_ones() >= limit;
@@ -1294,23 +1307,8 @@ pub fn score_with_ctx(g: &Game, ctx: &ScoreContext, mask: u32, optimize: bool) -
     let limit = if ctx.tolerant { 4 } else { 5 };
     let mut run = 0;
     if (mask & !chaos).count_ones() >= limit {
-        let gap = if ctx.shortcut { 2 } else { 1 };
         ranks[1] = ranks[14];
-        let mut seq = 0u32;
-        let mut last = 0;
-        for (r, &v) in ranks.iter().enumerate() {
-            if v == 0 {
-                continue;
-            }
-            if r - last > gap {
-                seq = 0
-            }
-            seq |= v & v.wrapping_neg();
-            last = r;
-            if seq.count_ones() >= limit {
-                run = seq
-            }
-        }
+        run = scoring_run(&ranks, flush, limit, ctx.shortcut);
     }
     let straight = run != 0;
     let same = flush.count_ones() >= limit;

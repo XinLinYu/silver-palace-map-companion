@@ -54,6 +54,56 @@ fn recording_scores_and_resource_choice() {
 }
 
 #[test]
+fn recorded_scoring_with_tolerance_and_recovered_marks() {
+    let contacts = &["宽容", "同谋", "顺与从", "笼络", "高等教育"];
+    // Only the score delta is known for the manually stamped hands. Exercise every
+    // scoring position instead of inferring which card the player actually stamped.
+    for (round, ranks, suits, growth, kind, scoring, plain, stamped) in [
+        (11, [12, 5, 4, 3, 2], [0, 2, 0, 0, 0], 1, 5, 29, 7276, None),
+        (12, [14, 13, 12, 11, 2], [1, 2, 0, 0, 0], 1, 4, 15, 21402, Some(24354)),
+        (13, [9, 7, 6, 5, 4], [3, 3, 2, 2, 3], 2, 4, 30, 24099, Some(27423)),
+        (14, [14, 5, 4, 3, 2], [2, 2, 2, 2, 1], 3, 8, 31, 40950, None),
+    ] {
+        let mut g = table(&ranks, contacts);
+        g.contacts[0].extra = 2;
+        g.contacts[3].extra = 1;
+        g.contacts[3].growth = growth;
+        g.levels[5] = 2;
+        for (c, suit) in g.cards.iter_mut().zip(suits) {
+            c.suit = suit;
+        }
+        for bit in std::iter::once(0).chain((0..5).map(|i| 1 << i)) {
+            if bit != 0 && stamped.is_none() {
+                continue;
+            }
+            let mut hand = g.clone();
+            change(&mut hand, "赋权", bit);
+            let expected = if scoring & bit == 0 { plain } else { stamped.unwrap() };
+            let full = score(&hand, 31, false);
+            let fast = score_fast(&hand, &ScoreContext::new(&hand, false), 31, false);
+            assert_eq!((full.kind, full.scoring, full.points), (kind, scoring, expected), "round {round}");
+            assert_eq!(fast.points, full.points);
+        }
+    }
+}
+
+#[test]
+fn discard_keeps_upgraded_cards_without_protecting_plain_queens() {
+    let mut g = table(&[2, 3, 4, 5, 12], &[]);
+    g.hands = 1;
+    g.target = 200;
+    g.left = vec![Card { rank: 6, ..Default::default() }];
+    let plain = play(&g, 0, None);
+    assert_eq!((plain.action, plain.mask), ("discard", 16));
+    for seal in ["威慑", "矫饰", "取悦", "赋权", "炼金"] {
+        let mut enhanced = g.clone();
+        change(&mut enhanced, seal, 16);
+        let a = play(&enhanced, 0, None);
+        assert!(a.action != "discard" || a.mask & 16 == 0, "{seal}");
+    }
+}
+
+#[test]
 fn classifications_and_non_scoring_cards() {
     for (kind, cards) in [
         (0, &[3, 8, 12][..]),

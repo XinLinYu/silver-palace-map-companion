@@ -441,7 +441,22 @@ pub fn play(g: &Game, selected: u32, using: Option<usize>) -> Advice {
             // Preserve useful partial hands, then compare draws from the same shuffled decks.
             let mut choices = Vec::new();
             let max_discard = 5u32.min(g.left.len() as u32);
+            let mut editions = 0;
+            let mut marks = 0u32;
+            for (i, card) in g.cards.iter().take(16).enumerate() {
+                if card.extra != 0 {
+                    editions |= 1u32 << i;
+                }
+                if card.mark != 0 {
+                    marks |= 1u32 << i;
+                }
+            }
+            let can_trade_marks = g.has("平民史观");
             for mask in subsets_range(g.cards.len(), 1, max_discard) {
+                let marked = (mask & marks).count_ones();
+                if mask & editions != 0 || (marked > 0 && !(can_trade_marks && marked >= 2)) {
+                    continue;
+                }
                 let kept = hand_mask ^ mask;
                 let mut ranks = [0u8; 15];
                 let mut suits = [0u8; 4];
@@ -491,7 +506,6 @@ pub fn play(g: &Game, selected: u32, using: Option<usize>) -> Advice {
                 let mut next = g.clone();
                 next.discards -= 1;
                 let faces = indices(discard).filter(|&i| g.face(g.cards[i])).count() as u32;
-                let marked = indices(discard).filter(|&i| g.cards[i].mark != 0).count();
                 for j in &mut next.contacts {
                     if j.name == "背叛者" {
                         j.growth += faces
@@ -517,13 +531,8 @@ pub fn play(g: &Game, selected: u32, using: Option<usize>) -> Advice {
                 if started.elapsed() > Duration::from_millis(680) {
                     break;
                 }
-                value = value / 24.
-                    + wins as f64 / 24.
-                    + if marked >= 2 && g.has("平民史观") {
-                        0.04
-                    } else {
-                        0.
-                    };
+                value = value / 24. + wins as f64 / 24.
+                    + if discard & marks != 0 { 0.04 } else { 0. };
                 if value > top.0 {
                     top = (value, discard, wins)
                 }

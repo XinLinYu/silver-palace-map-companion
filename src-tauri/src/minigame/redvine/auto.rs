@@ -105,6 +105,7 @@ pub(super) enum StepKind {
     ContactSell(usize),
     WaxOpen(usize),
     DismissPopup,
+    InspectCard(usize),
     ParkForShop,
     DragContact { from: usize, to: usize },
     DragCard { from: usize, to: usize },
@@ -214,6 +215,8 @@ fn has_run_complete_kw(text: &str) -> bool {
         "对局胜利",
         "最终胜利",
         "无尽",
+        "红藤尽头",
+        "紅藤尽頭",
         "结束对局",
         "退出牌局",
         "返回大厅",
@@ -289,8 +292,16 @@ pub(super) fn classify_transition_texts(
         return Transition::RunEnded("整局已结束");
     }
 
-    let tap_continue = has_tap_continue_kw(bottom_tap);
-    if has_round_start_kw(left_title) {
+    let tap_continue = has_tap_continue_kw(bottom_tap)
+        || ((has_round_start_kw(left_title) || has_round_win_kw(left_title))
+            && matches!(
+                normalize_zh(bottom_tap).as_str(),
+                "点击空自处继续" | "点击空处继续" | "点击自处继续"
+            ));
+    if has_score_popup_kw(score_popup_text) {
+        return Transition::Animating;
+    }
+    if has_round_start_kw(left_title) && tap_continue {
         return Transition::Cutscene(CutsceneKind::RoundStart);
     }
     if has_round_win_kw(left_title) {
@@ -299,14 +310,14 @@ pub(super) fn classify_transition_texts(
             Some((r, total)) => total > 0 && r >= total,
             None => last_rounds > 0 && last_round >= last_rounds,
         };
-        if tap_continue || pair.is_some() {
+        if is_final && !tap_continue && pair.is_some() {
+            return Transition::RunEnded("整局已通关");
+        }
+        if tap_continue {
             return Transition::Cutscene(CutsceneKind::RoundWin {
                 final_round: is_final,
             });
         }
-    }
-    if has_score_popup_kw(score_popup_text) {
-        return Transition::Animating;
     }
     if tap_continue {
         if final_round_cleared {
@@ -341,7 +352,7 @@ pub(super) fn detect_transition(
 
     let mut extra_owned: Vec<String> = Vec::new();
     let mut score_popup = String::new();
-    if deep_scan || tap_visible {
+    if deep_scan || tap_visible || normalize_zh(&bottom_tap).ends_with("继续") {
         // Scan central banners & bottom action buttons to guarantee we never click through
         // Victory / Endless / Defeat / Play-Again screens.
         for r in [
@@ -357,9 +368,7 @@ pub(super) fn detect_transition(
                 extra_owned.push(line);
             }
         }
-        if tap_visible {
-            score_popup = view.ocr.line(view.img, view.top([1030, 295, 500, 60]));
-        }
+        score_popup = view.ocr.line(view.img, view.top([1030, 295, 500, 60]));
     }
     let extra_refs: Vec<&str> = extra_owned.iter().map(String::as_str).collect();
     let tr = classify_transition_texts(
@@ -372,7 +381,7 @@ pub(super) fn detect_transition(
         last_rounds,
         final_round_cleared,
     );
-    if tr == Transition::Animating && deep_scan {
+    if tr == Transition::Animating && deep_scan && !has_score_popup_kw(&score_popup) {
         // When resuming mid-run with an open seal menu covering the seal counter ("火漆印章 X/Y"),
         // observe() cannot infer the seal capacity without a prior frame. Detect that RedVine
         // landmark + red "出售" pill so AutoPilot can dismiss it once and resume cleanly.
@@ -609,7 +618,10 @@ fn step_confirmed(
             now.shop != before.shop || now.hands < before.hands || now.round != before.round
         }
         StepKind::Discard => {
-            now.discards < before.discards || now.cards != before.cards || now.round != before.round
+            now.discards < before.discards
+                || now.round != before.round
+                || now.cards.iter().map(|c| (c.rank, c.suit))
+                    .ne(before.cards.iter().map(|c| (c.rank, c.suit)))
         }
         StepKind::SealOpen(_) => {
             buttons.use_rect.is_some() || buttons.sell_rect.is_some() || now.using.is_some()
@@ -649,12 +661,15 @@ fn step_confirmed(
         StepKind::ParkForShop => now.unread != before.unread || now.offer_slots != before.offer_slots,
         StepKind::DragContact { .. } => now.contact_names != before.contact_names,
         StepKind::DragCard { .. } => now.cards != before.cards,
-        StepKind::Cutscene(_) => true,
+        StepKind::Cutscene(_) | StepKind::InspectCard(_) => true,
     }
 }
 
 pub(super) struct AutoPilot {
     pending: Option<PendingStep>,
+    inspected: Vec<(u8, u8, usize)>,
+    pub inspecting: Option<usize>,
+    pub inspect_effects: bool,
     last_confirmed_at: Option<Instant>,
     last_step_kind: Option<StepKind>,
     last_action_summary: String,
@@ -685,6 +700,9 @@ impl AutoPilot {
     pub fn new() -> Self {
         Self {
             pending: None,
+            inspected: Vec::new(),
+            inspecting: None,
+            inspect_effects: false,
             last_confirmed_at: None,
             last_step_kind: None,
             last_action_summary: String::new(),
@@ -707,6 +725,8 @@ impl AutoPilot {
 
     pub fn invalidate(&mut self) {
         self.pending = None;
+        self.inspecting = None;
+        self.inspected.clear();
         self.opened_seal_slot = None;
         self.transition_streak = None;
         self.skipped_shop_park = None;
@@ -718,6 +738,9 @@ impl AutoPilot {
 
     /// Human-readable live automation status for the Top HUD and Right HUD even during Wait frames.
     pub fn live_board_summary(&self, advice: &Advice, board: &Board) -> String {
+        if let Some(i) = self.inspecting {
+            return format!("核对手牌 #{} 的印记和效果", i + 1);
+        }
         if let Some(p) = &self.pending {
             if !p.summary.is_empty() {
                 return if p.retries > 0 {
@@ -814,18 +837,31 @@ impl AutoPilot {
     ) -> Result<AutoCommand, StopReason> {
         let none_start = *self.none_since.get_or_insert(now);
         self.check_level_since = None;
+        if self.inspecting.is_some() {
+            if now.saturating_duration_since(none_start) < Duration::from_millis(420) {
+                return Ok(AutoCommand::Wait);
+            }
+            self.inspecting = None;
+            return Ok(AutoCommand::ParkCursor {
+                img_pt: park_pt,
+                summary: "移开鼠标，重新识别手牌".into(),
+                kind: StepKind::ParkForShop,
+            });
+        }
 
         // Clear any pending play/discard/next/seal-confirm once the board disappears into animation.
         if let Some(p) = &self.pending {
-            if matches!(
-                p.kind,
-                StepKind::Play
-                    | StepKind::Discard
-                    | StepKind::Next
-                    | StepKind::SealUse(_)
-                    | StepKind::SealConfirm
-                    | StepKind::SealCancel
-            ) {
+            if matches!(transition, Transition::Cutscene(_) | Transition::RunEnded(_))
+                && matches!(
+                    p.kind,
+                    StepKind::Play
+                        | StepKind::Discard
+                        | StepKind::Next
+                        | StepKind::SealUse(_)
+                        | StepKind::SealConfirm
+                        | StepKind::SealCancel
+                )
+            {
                 self.pending = None;
                 self.last_confirmed_at = Some(now);
                 self.opened_seal_slot = None;
@@ -856,6 +892,7 @@ impl AutoPilot {
                 }
                 if p.parked_tooltip
                     && !p.dismissed_blocking
+                    && matches!(p.kind, StepKind::ContactOpen(_) | StepKind::WaxOpen(_) | StepKind::SealOpen(_))
                     && elapsed >= Duration::from_millis(2200)
                 {
                     p.dismissed_blocking = true;
@@ -1018,6 +1055,10 @@ impl AutoPilot {
             self.final_round_cleared = false;
             self.final_round_cleared_at = None;
         }
+        if board.shop || board.round != self.last_round {
+            self.inspected.clear();
+            self.inspecting = None;
+        }
         if board.round > 0 {
             self.last_round = board.round;
         }
@@ -1103,6 +1144,43 @@ impl AutoPilot {
             }
         }
 
+        // A resumed game can contain enhancements applied while the assistant was stopped.
+        // Read each newly dealt card before selecting any targets or discards.
+        if self.inspect_effects
+            && !board.shop
+            && board.using.is_none()
+            && board.selected == 0
+            && !board.seal_menu
+            && matches!(advice.action, "play" | "discard" | "seal" | "checkLevel")
+        {
+            for (i, card) in board.cards.iter().enumerate() {
+                let occurrence = board.cards[..i].iter()
+                    .filter(|c| (c.rank, c.suit) == (card.rank, card.suit))
+                    .count();
+                let key = (card.rank, card.suit, occurrence);
+                if card.mark == 8 || self.inspected.contains(&key) {
+                    continue;
+                }
+                let Some(&rect) = ui.cards.get(i) else {
+                    return Ok(AutoCommand::Wait);
+                };
+                self.inspected.push(key);
+                self.inspecting = Some(i);
+                return Ok(AutoCommand::ParkCursor {
+                    img_pt: card_click_point(rect),
+                    summary: format!("核对 {} 的印记和效果", card.label()),
+                    kind: StepKind::InspectCard(i),
+                });
+            }
+        }
+        if self.inspecting.take().is_some() {
+            return Ok(AutoCommand::ParkCursor {
+                img_pt: park_pt,
+                summary: "手牌核对完毕，等待牌面稳定".into(),
+                kind: StepKind::ParkForShop,
+            });
+        }
+
         // Resolve effective action (fall through if contact drag was skipped after failed retries).
         let effective_action = if advice.action == "sort"
             && self.skipped_contact_sort.as_ref() == Some(&sig.contact_names)
@@ -1137,7 +1215,16 @@ impl AutoPilot {
             ));
         }
 
-        let need_dismiss_seal = (self.opened_seal_slot.is_some() || board.seal_menu)
+        if board.using.is_some() {
+            self.opened_seal_slot = None;
+            if !matches!(effective_action, "target" | "cancel") {
+                return Ok(AutoCommand::Wait);
+            }
+        } else if matches!(effective_action, "target" | "cancel") {
+            return Ok(AutoCommand::Wait);
+        }
+        let need_dismiss_seal = board.using.is_none()
+            && (self.opened_seal_slot.is_some() || board.seal_menu)
             && !matches!(effective_action, "seal" | "sellSeal" | "wax" | "wait");
         if need_dismiss_seal {
             self.opened_seal_slot = None;
@@ -1845,6 +1932,7 @@ mod tests {
 
         // Step 3: Entered targeting mode -> select card 0 -> click confirm.
         board.using = Some(0);
+        board.seal_menu = true;
         let target_advice = Advice {
             action: "target",
             slot: 0,
@@ -1862,6 +1950,256 @@ mod tests {
         assert_eq!(plan_once(&mut ap, t3, &target_advice, &board, &ui, SealButtons::default()).unwrap(), AutoCommand::Wait);
         let c4 = plan_once(&mut ap, t3 + Duration::from_millis(100), &target_advice, &board, &ui, SealButtons::default()).unwrap();
         assert!(matches!(c4, AutoCommand::Click { kind: StepKind::SealConfirm, park_after: true, .. }));
+    }
+
+    #[test]
+    #[ignore = "Set REDVINE_TRACE to a diagnostic JSONL with target selection and round transitions"]
+    fn replay_recorded_targets_and_transitions() {
+        use std::io::BufRead;
+        let file = std::fs::File::open(std::env::var_os("REDVINE_TRACE").unwrap()).unwrap();
+        let mut target_frames = 0;
+        let mut rejected_stale = 0;
+        let mut starts = 0;
+        let mut title = String::new();
+        let mut tap = String::new();
+        let mut sessions = 0;
+        for line in std::io::BufReader::new(file).lines() {
+            let record: serde_json::Value = serde_json::from_str(&line.unwrap()).unwrap();
+            let d = &record["data"];
+            match record["event"].as_str().unwrap() {
+                "session" => {
+                    sessions += 1;
+                    title.clear();
+                    tap.clear();
+                }
+                "ocr" => {
+                    let text = if d["rejected"] == true {
+                        ""
+                    } else {
+                        d["text"].as_str().unwrap()
+                    };
+                    match (d["rect"][0].as_u64(), d["rect"][1].as_u64()) {
+                        (Some(440), Some(730)) => title = text.into(),
+                        (Some(1080), Some(1418)) => tap = text.into(),
+                        _ => {}
+                    }
+                }
+                "transition" if d["type"] == "Cutscene(RoundStart)" => {
+                    let tr = classify_transition_texts(&title, "", &tap, &[], "", 0, 0, false);
+                    if tap.chars().count() < 4 {
+                        assert_eq!(tr, Transition::Animating);
+                        rejected_stale += 1;
+                    } else if tap.contains("继续") {
+                        assert_eq!(tr, Transition::Cutscene(CutsceneKind::RoundStart));
+                        starts += 1;
+                    }
+                }
+                "board" if d["advice"]["action"] == "target" => {
+                    let b = &d["board"];
+                    let board = Board {
+                        using: serde_json::from_value(b["using"].clone()).unwrap(),
+                        seal_menu: b["seal_menu"].as_bool().unwrap(),
+                        cards: serde_json::from_value(b["cards"].clone()).unwrap(),
+                        selected: b["selected"].as_u64().unwrap() as u32,
+                        ..Default::default()
+                    };
+                    let ui = Layout {
+                        cards: serde_json::from_value(d["layout"]["cards"].clone()).unwrap(),
+                        ..Default::default()
+                    };
+                    let advice = Advice {
+                        action: "target",
+                        mask: d["advice"]["mask"].as_u64().unwrap() as u32,
+                        ..Default::default()
+                    };
+                    let cmd = plan_once(
+                        &mut AutoPilot::new(),
+                        Instant::now(),
+                        &advice,
+                        &board,
+                        &ui,
+                        SealButtons::default(),
+                    )
+                    .unwrap();
+                    match cmd {
+                        AutoCommand::Click {
+                            kind: StepKind::SelectCard(i),
+                            ..
+                        } => assert_eq!(
+                            next_card_toggle(advice.mask, board.selected, board.cards.len()),
+                            Some((i, false))
+                        ),
+                        AutoCommand::Click {
+                            kind: StepKind::SealConfirm,
+                            ..
+                        } => assert_eq!(advice.mask, board.selected),
+                        AutoCommand::Click {
+                            kind: StepKind::DeselectCard(i),
+                            ..
+                        } => assert_eq!(
+                            next_card_toggle(advice.mask, board.selected, board.cards.len()),
+                            Some((i, true))
+                        ),
+                        other => panic!("unexpected targeting command {other:?}"),
+                    }
+                    target_frames += 1;
+                }
+                _ => {}
+            }
+        }
+        println!("{sessions} sessions, {target_frames} target frames, {rejected_stale} stale titles, {starts} start frames");
+        assert!(target_frames > 0 && rejected_stale > 0 && starts > 0);
+    }
+
+    #[test]
+    fn inspection_only_moves_cursor_once_per_new_card_before_discard() {
+        let ui = sample_layout();
+        let mut ap = AutoPilot::new();
+        ap.inspect_effects = true;
+        let mut b = Board {
+            round: 11,
+            discards: 3,
+            cards: vec![
+                Card { rank: 12, suit: 1, ..Default::default() },
+                Card { rank: 10, suit: 1, ..Default::default() },
+            ],
+            ..Default::default()
+        };
+        let a = Advice { action: "discard", mask: 2, ..Default::default() };
+        let t = Instant::now();
+        for i in 0..2 {
+            let cmd = plan_once(&mut ap, t, &a, &b, &ui, SealButtons::default()).unwrap();
+            assert!(matches!(cmd, AutoCommand::ParkCursor {kind: StepKind::InspectCard(j), ..} if i == j));
+            b.cards[0].extra = 2;
+        }
+        let cmd = plan_once(&mut ap, t, &a, &b, &ui, SealButtons::default()).unwrap();
+        assert!(matches!(cmd, AutoCommand::ParkCursor { kind: StepKind::ParkForShop, .. }));
+        let cmd = plan_once(&mut ap, t, &a, &b, &ui, SealButtons::default()).unwrap();
+        assert!(matches!(cmd, AutoCommand::Click { kind: StepKind::SelectCard(1), .. }));
+    }
+
+    #[test]
+    fn multi_target_seal_never_dismisses_or_plays_through_targeting() {
+        let ui = sample_layout();
+        let park = (1960., 1130.);
+        let mut board = Board {
+            cards: vec![Card::default(); 6],
+            seals: vec!["矫饰", "赋权"],
+            using: Some(1),
+            seal_menu: true,
+            ..Default::default()
+        };
+        for (name, mask) in [("矫饰", 2), ("赋权", 3), ("结晶", 21)] {
+            board.seals[1] = name;
+            board.selected = 0;
+            let mut ap = AutoPilot::new();
+            ap.inspect_effects = true;
+            ap.opened_seal_slot = Some(1);
+            let mut t = Instant::now();
+            let mut advice = Advice { action: "target", item: name.into(), mask, slot: 1, ..Default::default() };
+            for idx in indices(mask) {
+                let command = plan_once(&mut ap, t, &advice, &board, &ui, SealButtons::default()).unwrap();
+                assert!(matches!(command, AutoCommand::Click {kind: StepKind::SelectCard(i), ..} if i == idx));
+                board.selected |= 1 << idx;
+                t += Duration::from_millis(120);
+                assert_eq!(ap.on_non_board(t, Transition::Animating, park).unwrap(), AutoCommand::Wait);
+                assert_eq!(
+                    plan_once(&mut ap, t, &advice, &board, &ui, SealButtons::default()).unwrap(),
+                    AutoCommand::Wait
+                );
+                t += Duration::from_millis(100);
+            }
+            let cmd = plan_once(&mut ap, t, &advice, &board, &ui, SealButtons::default()).unwrap();
+            assert!(matches!(cmd, AutoCommand::Click { kind: StepKind::SealConfirm, .. }));
+            let mut ap = AutoPilot::new();
+            advice.action = "play";
+            assert_eq!(
+                plan_once(&mut ap, t, &advice, &board, &ui, SealButtons::default()).unwrap(),
+                AutoCommand::Wait
+            );
+            advice.action = "cancel";
+            let cmd = plan_once(&mut ap, t, &advice, &board, &ui, SealButtons::default()).unwrap();
+            assert!(matches!(cmd, AutoCommand::Click { kind: StepKind::SealCancel, .. }));
+        }
+    }
+
+    #[test]
+    fn no_target_seal_finishes_when_inventory_shrinks() {
+        let mut ap = AutoPilot::new();
+        let mut board =
+            Board { seals: vec!["赋权", "溢流"], money: 37, seal_menu: true, ..Default::default() };
+        let ui = sample_layout();
+        let t = Instant::now();
+        ap.opened_seal_slot = Some(1);
+        let a = Advice { action: "seal", slot: 1, item: "溢流".into(), ..Default::default() };
+        let btn = SealButtons { use_rect: Some([2100, 510, 190, 60]), ..Default::default() };
+        assert!(matches!(
+            plan_once(&mut ap, t, &a, &board, &ui, btn).unwrap(),
+            AutoCommand::Click { kind: StepKind::SealUse(1), .. }
+        ));
+        board.seals.pop();
+        board.seal_menu = false;
+        board.money = 57;
+        let next = Advice { action: "seal", item: "赋权".into(), ..Default::default() };
+        assert_eq!(
+            plan_once(&mut ap, t + Duration::from_millis(200), &next, &board, &ui, SealButtons::default())
+                .unwrap(),
+            AutoCommand::Wait
+        );
+        assert!(matches!(
+            plan_once(&mut ap, t + Duration::from_millis(400), &next, &board, &ui, SealButtons::default())
+                .unwrap(),
+            AutoCommand::Click { kind: StepKind::SealOpen(0), .. }
+        ));
+    }
+
+    #[test]
+    fn stale_round_title_during_scoring_and_seal_animation_cannot_click() {
+        for tap in ["", "229", "765", "i"] {
+            assert_eq!(
+                classify_transition_texts("回合开始", "回合6/14冷", tap, &[], "", 6, 14, false),
+                Transition::Animating
+            );
+        }
+        for tap in ["点击空自处继续", "点击空处继续", "点击自处继续", "點擊空白處繼續"]
+        {
+            assert_eq!(
+                classify_transition_texts("回合开始饮", "", tap, &[], "", 6, 14, false),
+                Transition::Cutscene(CutsceneKind::RoundStart)
+            );
+            assert_eq!(
+                classify_transition_texts("回合开始", "", tap, &[], "本次出牌得分", 6, 14, false),
+                Transition::Animating
+            );
+        }
+    }
+
+    #[test]
+    fn transient_missing_board_does_not_repeat_discard() {
+        let mut ap = AutoPilot::new();
+        let ui = sample_layout();
+        let t = Instant::now();
+        let a = Advice { action: "discard", mask: 1, ..Default::default() };
+        let mut b = Board { selected: 1, discards: 3, cards: vec![Card::default()], ..Default::default() };
+        assert!(matches!(
+            plan_once(&mut ap, t, &a, &b, &ui, SealButtons::default()).unwrap(),
+            AutoCommand::Click { kind: StepKind::Discard, .. }
+        ));
+        assert_eq!(
+            ap.on_non_board(t + Duration::from_millis(100), Transition::Animating, (0., 0.)).unwrap(),
+            AutoCommand::Wait
+        );
+        assert_eq!(
+            plan_once(&mut ap, t + Duration::from_millis(304), &a, &b, &ui, SealButtons::default()).unwrap(),
+            AutoCommand::Wait
+        );
+        b.discards -= 1;
+        b.selected = 0;
+        assert_eq!(
+            plan_once(&mut ap, t + Duration::from_millis(910), &a, &b, &ui, SealButtons::default()).unwrap(),
+            AutoCommand::Wait
+        );
+        assert!(ap.pending.is_none());
     }
 
     #[test]
@@ -1988,6 +2326,14 @@ mod tests {
             Transition::Cutscene(CutsceneKind::RoundWin { final_round: true })
         );
 
+        assert_eq!(
+            classify_transition_texts("竞秘成功", "回合14/14茶", "", &[], "", 14, 14, false),
+            Transition::RunEnded("整局已通关")
+        );
+        assert_eq!(
+            classify_transition_texts("竞秘成功", "回合14/14", "", &["结算", "红藤尽头"], "", 14, 14, false),
+            Transition::RunEnded("整局已结束")
+        );
         // After final round cleared, generic 点击空白处继续 must stop the run, NOT click through!
         assert_eq!(
             classify_transition_texts("", "", "点击空白处继续", &[], "", 12, 12, true),

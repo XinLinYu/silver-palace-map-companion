@@ -59,6 +59,7 @@ fn match_glyph_rank(feature: &[f32; 80], width: u32, std_w: u32) -> (f32, f32, u
 }
 
 pub struct View<'a> {
+    pub inspecting: Option<usize>,
     pub img: &'a RgbaImage,
     pub ocr: &'a mut Ocr,
     pub horiz_anchor: HorizontalAnchor,
@@ -69,6 +70,7 @@ impl<'a> View<'a> {
     pub fn new(img: &'a RgbaImage, ocr: &'a mut Ocr) -> Self {
         let (vx, vy, vw, vh) = detect_inner_content_bounds(img);
         Self {
+            inspecting: None,
             img,
             ocr,
             horiz_anchor: HorizontalAnchor::Pillarbox,
@@ -363,7 +365,7 @@ impl<'a> View<'a> {
                     suit: suit as u8,
                     ..Card::default()
                 };
-                if dy == 23 && !using {
+                if !using && self.inspecting.map_or(dy == 23, |slot| slot == i) {
                     self.hover_card_meta(cx, cy, &mut card);
                 }
                 found = Some((card, self.bottom([cx, cy, step as u32, 227])));
@@ -388,7 +390,7 @@ impl<'a> View<'a> {
                     if dy == 90 {
                         selected |= 1 << i
                     }
-                    if dy == 23 && !using {
+                    if !using && self.inspecting.map_or(dy == 23, |slot| slot == i) {
                         self.hover_card_meta(cx, cy, &mut card);
                     }
                     found = Some((card, self.bottom([cx, cy, step as u32, 227])));
@@ -437,6 +439,7 @@ impl<'a> View<'a> {
                 self.img,
                 [tx, first.saturating_sub(pad), tw, height + 2 * pad],
             );
+            let line = normalize_zh(&line);
             if let Some(k) = (1..MARKS.len()).find(|&k| line.contains(MARKS[k])) {
                 card.mark = k as u8
             }
@@ -658,6 +661,24 @@ impl<'a> View<'a> {
             suit: suit as u8,
             ..Card::default()
         })
+    }
+}
+
+#[test]
+#[ignore = "Set REDVINE_TOOLTIP and REDVINE_OCR_DIR to the tooltip fixture and installed OCR directory"]
+fn replay_recorded_tooltip() {
+    let img = image::open(std::env::var_os("REDVINE_TOOLTIP").unwrap()).unwrap().to_rgba8();
+    let dir = std::path::PathBuf::from(std::env::var_os("REDVINE_OCR_DIR").unwrap());
+    let mut ocr = Ocr::open(&dir).unwrap();
+    for width in [2560, 1920, 1280] {
+        let scaled =
+            image::imageops::resize(&img, width, width * 10 / 16, image::imageops::FilterType::Triangle);
+        let mut view = View::new(&scaled, &mut ocr);
+        for (x, expected) in [(800, (2, 2)), (1400, (0, 0))] {
+            let mut card = Card { rank: 12, suit: 1, ..Default::default() };
+            view.hover_card_meta(x, 1211, &mut card);
+            assert_eq!((card.mark, card.extra), expected, "width {width} x {x}");
+        }
     }
 }
 

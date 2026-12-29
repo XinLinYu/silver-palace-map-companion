@@ -9875,6 +9875,7 @@ fn resolve_notice_overlay_rect(app: &AppHandle, preferred: Option<ScreenRect>) -
 
 fn show_minigame_overlay_notice(
     app: &AppHandle,
+    game: minigame::MinigameKind,
     preferred_rect: Option<ScreenRect>,
     phase_label: String,
     reason: String,
@@ -9901,7 +9902,7 @@ fn show_minigame_overlay_notice(
         .is_wgc();
     let payload = minigame::MinigameOverlayPayload {
         active: true,
-        game: minigame::MinigameKind::parse(&cfg.minigame_selected),
+        game,
         mode: minigame::MinigameRunMode::parse(
             &cfg.minigame_mode,
             cfg.minigame_auto_risk_accepted,
@@ -10101,6 +10102,7 @@ async fn toggle_minigame_internal(
                 StopReason::UipiBlocked => {
                     show_minigame_overlay_notice(
                         &app_dn,
+                        game,
                         Some(rect),
                         "自动输入被拦截".to_string(),
                         stop_reason.as_message().to_string(),
@@ -10110,6 +10112,7 @@ async fn toggle_minigame_internal(
                 StopReason::RunEnded => {
                     show_minigame_overlay_notice(
                         &app_dn,
+                        game,
                         Some(rect),
                         "红藤秘弈已结束".to_string(),
                         stop_reason.as_message().to_string(),
@@ -10119,9 +10122,10 @@ async fn toggle_minigame_internal(
                 _ => {
                     show_minigame_overlay_notice(
                         &app_dn,
+                        game,
                         Some(rect),
                         if stop_reason.is_pause() { "已暂停" } else { "小游戏辅助已中断" }.to_string(),
-                        stop_reason.as_message().to_string(),
+                        game.stop_message(&stop_reason).to_string(),
                         if stop_reason.is_pause() { 6000 } else { 3600 },
                     );
                 }
@@ -10189,6 +10193,7 @@ fn handle_hotkey_toggle_minigame(app: &AppHandle) {
             let _ = app_c.emit_to("main", "minigame-status-changed", st);
             show_minigame_overlay_notice(
                 &app_c,
+                minigame::MinigameKind::parse(&cfg.minigame_selected),
                 None,
                 "无法启动小游戏辅助".to_string(),
                 err,
@@ -11226,13 +11231,14 @@ pub fn run() {
                     tokio::time::sleep(std::time::Duration::from_millis(650)).await;
                     if let Err(err) = toggle_minigame_internal(
                         &app_r,
-                        Some(resume_game),
+                        Some(resume_game.clone()),
                         Some("autoExecute".to_string()),
                     )
                     .await
                     {
                         show_minigame_overlay_notice(
                             &app_r,
+                            minigame::MinigameKind::parse(&resume_game),
                             None,
                             "自动恢复启动失败".to_string(),
                             err,

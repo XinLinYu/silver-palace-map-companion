@@ -539,6 +539,7 @@ impl View<'_> {
                 b.selected = selected;
                 b.level = None;
                 b.hover = None;
+                b.seal_menu = false;
                 b.shop_ocr_mask = 0;
                 b.seal_ocr_mask = 0;
                 ui.cards = rects;

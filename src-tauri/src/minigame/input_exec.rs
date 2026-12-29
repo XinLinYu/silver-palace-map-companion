@@ -35,6 +35,7 @@ pub enum StopReason {
     SelectionUnconfirmed,
     CaptureStalled,
     RecognitionFailed,
+    ModifierHeld,
     InputFailed,
     MeterStalled,
     RunEnded,
@@ -61,6 +62,7 @@ impl StopReason {
             Self::SelectionUnconfirmed => "选料或翻页未确认，已暂停。请检查当前选择后重新开始辅助",
             Self::CaptureStalled => "游戏画面没有更新，已暂停。画面恢复后请重新开始辅助",
             Self::RecognitionFailed => "红藤识别组件或学习库无法加载，请检查本地数据目录和离线组件",
+            Self::ModifierHeld => "检测到修饰键按下，已停止以避免组合键误操作",
             Self::InputFailed => "未能完成键鼠操作，已停止。请检查游戏焦点和输入状态",
             Self::MeterStalled => "控火或打发进度未确认，已暂停。确认制作步骤后可重新开始辅助",
             Self::RunEnded => "本局红藤秘弈已结束，已自动停止辅助",
@@ -461,7 +463,13 @@ fn send_button(button: Button, down: bool) -> Result<(), StopReason> {
             Button::Space => VK_SPACE,
             Button::Key(k) => k,
         };
-        if down && (any_modifier_key_down() || GetAsyncKeyState(vk as i32) < 0) {
+        if down && any_modifier_key_down() {
+            return Err(StopReason::ModifierHeld);
+        }
+        if down && GetAsyncKeyState(vk as i32) < 0 {
+            if button == Button::Left {
+                return Err(StopReason::ManualMouseTakeover);
+            }
             return Err(StopReason::InputFailed);
         }
         let event = match button {
@@ -681,7 +689,7 @@ impl InputExecutor {
     ) -> Result<(), StopReason> {
         guard.check()?;
         if any_modifier_key_down() {
-            return Err(StopReason::InputFailed);
+            return Err(StopReason::ModifierHeld);
         }
         let tx = px + self.next_jitter(2);
         let ty = py + self.next_jitter(2);
@@ -693,20 +701,22 @@ impl InputExecutor {
         px: i32,
         py: i32,
         recenter: Option<(i32, i32)>,
+        settle: Duration,
         guard: &mut SafetyGuard,
     ) -> Result<(), StopReason> {
         guard.check()?;
         if any_modifier_key_down() {
-            return Err(StopReason::InputFailed);
+            return Err(StopReason::ModifierHeld);
         }
         let tx = px + self.next_jitter(2);
         let ty = py + self.next_jitter(2);
         self.move_pointer_to(tx, ty, 16, guard)?;
-        guard.check()?;
+        guard.interruptible_sleep(settle)?;
         if let Some(center) = recenter {
             guard.allow_page_recenter(center);
         }
-        self.tap(Button::Left, || guard.interruptible_sleep(Duration::from_millis(26)))
+        let hold = Duration::from_millis(26).max(settle);
+        self.tap(Button::Left, || guard.interruptible_sleep(hold))
     }
 
     pub fn hold_space(&mut self, guard: &mut SafetyGuard) -> Result<(), StopReason> {
@@ -735,7 +745,7 @@ impl InputExecutor {
     ) -> Result<(), StopReason> {
         guard.check()?;
         if any_modifier_key_down() {
-            return Err(StopReason::InputFailed);
+            return Err(StopReason::ModifierHeld);
         }
         let steps = steps.clamp(6, 36);
         let sx = from_x + self.next_jitter(1);

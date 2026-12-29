@@ -94,8 +94,9 @@ fn execute_auto_command(
             let (sx, sy) = auto::img_point_to_screen(rect, img_w, img_h, img_pt);
             let recenter = matches!(kind, auto::StepKind::Next | auto::StepKind::Cutscene(_))
                 .then_some((rect.x + rect.w as i32 / 2, rect.y + rect.h as i32 / 2));
-            exec.move_and_click(sx, sy, recenter, guard)?;
-            if park_after {
+            // Give the game a render frame to hit-test the new pointer position before pressing.
+            exec.move_and_click(sx, sy, recenter, Duration::from_millis(42), guard)?;
+            if park_after && !any_modifier_key_down() {
                 let (px, py) = auto::img_point_to_screen(rect, img_w, img_h, park_pt);
                 exec.move_cursor(px, py, guard)?;
             }
@@ -103,12 +104,15 @@ fn execute_auto_command(
             Ok(true)
         }
         AutoCommand::ParkCursor {
-            img_pt, summary, ..
+            img_pt, summary, kind
         } => {
             payload.summary = summary;
             emit(payload.clone());
             let (sx, sy) = auto::img_point_to_screen(rect, img_w, img_h, img_pt);
             exec.move_cursor(sx, sy, guard)?;
+            if matches!(kind, auto::StepKind::InspectCard(_)) {
+                guard.interruptible_sleep(Duration::from_millis(300))?;
+            }
             frames.last_good = Instant::now();
             Ok(true)
         }
@@ -125,7 +129,7 @@ fn execute_auto_command(
             let (fx, fy) = auto::img_point_to_screen(rect, img_w, img_h, from);
             let (tx, ty) = auto::img_point_to_screen(rect, img_w, img_h, to);
             exec.drag(fx, fy, tx, ty, steps, guard)?;
-            if park_after {
+            if park_after && !any_modifier_key_down() {
                 let (px, py) = auto::img_point_to_screen(rect, img_w, img_h, park_pt);
                 exec.move_cursor(px, py, guard)?;
             }
@@ -188,6 +192,7 @@ pub(super) fn drive(
 
     let mut pilot = Pilot::new(cfg.redvine_deck, lib);
     let mut auto_pilot = AutoPilot::new();
+    auto_pilot.inspect_effects = auto;
     if let Ok(mut st) = redvine_state.lock() {
         *st = Some(pilot.state_snapshot());
     }
@@ -209,6 +214,17 @@ pub(super) fn drive(
             guard.check()?;
             if !is_window_foreground(hwnd) {
                 return Err(StopReason::FocusLost);
+            }
+            if any_modifier_key_down() {
+                let start = Instant::now();
+                while any_modifier_key_down() {
+                    guard.interruptible_sleep(Duration::from_millis(16))?;
+                    if start.elapsed() > Duration::from_secs(1) {
+                        return Err(StopReason::ModifierHeld);
+                    }
+                }
+                frames.last_good = Instant::now();
+                continue;
             }
         } else {
             guard.check_stop_only()?;
@@ -290,6 +306,7 @@ pub(super) fn drive(
             let (img_w, img_h) = (img.width(), img.height());
             let anchor = locked_anchor.unwrap_or(HorizontalAnchor::Pillarbox);
             let mut v = View::new(img, &mut ocr).with_anchor(anchor);
+            v.inspecting = auto_pilot.inspecting;
             let is_uw = v.is_ultrawide();
             let mut active_anchor = anchor;
             let mut obs = pilot.observe(&mut v);

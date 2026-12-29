@@ -42,6 +42,41 @@ fn observe_step(p: &mut Pilot, mut board: Board) {
 }
 
 #[test]
+fn hover_metadata_survives_selection_replacement_and_new_round() {
+    let lib = memory::Library::init(rusqlite::Connection::open_in_memory().unwrap()).unwrap();
+    let mut p = Pilot::new(0, lib);
+    let queen = Card { rank: 12, suit: 1, ..Default::default() };
+    let king = Card { rank: 13, suit: 2, ..Default::default() };
+    let mut b = Board {
+        round: 12,
+        rounds: 14,
+        total: 52,
+        hands: 4,
+        discards: 3,
+        target: 20000,
+        cards: vec![king, queen],
+        ..Board::default()
+    };
+    observe_step(&mut p, b.clone());
+    b.cards[0].mark = 2;
+    b.cards[1].extra = 2;
+    observe_step(&mut p, b.clone());
+    b.cards = vec![king, queen];
+    b.selected = 1;
+    observe_step(&mut p, b.clone());
+    assert_eq!((p.game.cards[0].mark, p.game.cards[1].extra), (2, 2));
+    b.selected = 0;
+    b.discards -= 1;
+    b.cards = vec![queen, Card { rank: 2, ..Default::default() }];
+    observe_step(&mut p, b.clone());
+    assert_eq!((p.game.cards[0].extra, p.game.cards[1].mark), (2, 0));
+    b.round += 1;
+    b.cards = vec![king, queen];
+    observe_step(&mut p, b);
+    assert_eq!((p.game.cards[0].mark, p.game.cards[1].extra), (2, 2));
+}
+
+#[test]
 fn shopping_reconciles_duplicate_sodas_inventory_and_next_round() {
     for batched in [true, false] {
         let lib = memory::Library::init(rusqlite::Connection::open_in_memory().unwrap()).unwrap();
