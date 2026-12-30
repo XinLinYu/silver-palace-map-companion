@@ -218,6 +218,38 @@ pub struct Ocr {
     pixels_buf: Vec<f32>,
 }
 
+fn score_number(text: &str) -> Option<u64> {
+    let digits = match text.split_once([':', '：']) {
+        Some((label, _)) if label.chars().any(|c| c.is_ascii_digit()) => return None,
+        Some((_, digits)) => digits,
+        None => text.strip_prefix("我方").unwrap_or(text),
+    };
+    let mut groups = digits.split([',', '，', '.']);
+    let first = groups.next()?;
+    if first.is_empty() || !first.bytes().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let mut value = first.parse::<u64>().ok()?;
+    for group in groups {
+        if first.len() > 3 || group.len() != 3 || !group.bytes().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        value = value.checked_mul(1000)?.checked_add(group.parse().ok()?)?;
+    }
+    Some(value)
+}
+
+#[test]
+fn score_rejects_partial_or_ambiguous_numbers() {
+    for text in ["12996", "我方12996", "我方：12,996", "我方:12，996", "方：12.996"] {
+        assert_eq!(score_number(text), Some(12996), "{text}");
+    }
+    assert_eq!(score_number("我方：0"), Some(0));
+    for text in ["", "我方：", "12.99", "12996]", "1/12", "1-2", "12:996", "12:9:96", "12,3", "999999999999999999999"] {
+        assert_eq!(score_number(text), None, "{text}");
+    }
+}
+
 impl Ocr {
     pub fn open(dir: &Path) -> Result<Self, String> {
         if !ready(dir) {
@@ -253,6 +285,28 @@ impl Ocr {
             sig_buf: Vec::with_capacity(2400),
             pixels_buf: Vec::with_capacity(3 * 48 * 320),
         })
+    }
+
+    pub(super) fn player_score(
+        &mut self,
+        img: &RgbaImage,
+        regions: [[u32; 4]; 3],
+        minimum: u64,
+    ) -> Option<u64> {
+        let read = |text: &str| score_number(text).filter(|&v| v >= minimum);
+        if let Some(score) = read(&self.line(img, regions[0])) {
+            return Some(score);
+        }
+        // The animated label can depress confidence even when every digit is legible.
+        let digits = read(&self.line(img, regions[1]));
+        if digits.is_some() && digits == read(&self.line(img, regions[2])) {
+            return digits;
+        }
+        // A rejected value must not survive indefinitely on a stationary table.
+        for rect in regions {
+            self.cache.remove(&rect);
+        }
+        None
     }
 
     pub fn line(&mut self, img: &RgbaImage, rect: [u32; 4]) -> String {

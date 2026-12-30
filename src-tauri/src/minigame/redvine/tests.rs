@@ -6,6 +6,99 @@ use super::{
 };
 use std::path::PathBuf;
 
+#[test]
+fn hotkey_release_waits_for_quiet_and_preserves_toggle_and_emergency_stop() {
+    for sequence in [vec![false], vec![true; 12], vec![true, false, true, false, true]] {
+        let mut guard = SafetyGuard::new(Arc::default(), Arc::default(), 0, false);
+        let mut prompts = 0;
+        let expected = usize::from(sequence.contains(&true));
+        let mut keys = sequence.into_iter();
+        wait_for_key_release(&mut guard, || keys.next().unwrap_or(false), || prompts += 1).unwrap();
+        assert_eq!(keys.len(), 0);
+        assert_eq!(prompts, expected);
+    }
+    for emergency in [false, true] {
+        let mut guard = SafetyGuard::new(Arc::default(), Arc::default(), 0, false);
+        let flag = if emergency { guard.emergency_flag.clone() } else { guard.stop_flag.clone() };
+        let result = wait_for_key_release(&mut guard, || true, || flag.store(true, Ordering::SeqCst));
+        assert_eq!(result, Err(if emergency { StopReason::EmergencyHotkey } else { StopReason::UserToggle }));
+    }
+}
+
+#[test]
+#[ignore = "Set REDVINE_FINAL_TABLE and REDVINE_OCR_DIR to the final table screenshot and OCR directory"]
+fn final_table_after_second_play() {
+    let img = image::open(std::env::var_os("REDVINE_FINAL_TABLE").unwrap()).unwrap().to_rgba8();
+    let dir = PathBuf::from(std::env::var_os("REDVINE_OCR_DIR").unwrap());
+    let mut ocr = ocr::Ocr::open(&dir).unwrap();
+    for width in [2560, 1920, 1280] {
+        let scaled = image::imageops::resize(&img, width, width * 10 / 16, image::imageops::FilterType::Triangle);
+        let lib = memory::Library::init(rusqlite::Connection::open_in_memory().unwrap()).unwrap();
+        let mut pilot = Pilot::new(1, lib);
+        let mut view = View::new(&scaled, &mut ocr);
+        assert!(pilot.observe(&mut view).is_none());
+        assert!(pilot.has_pending(), "missing candidate at {width}");
+        assert!(pilot.observe(&mut view).is_some(), "unstable table at {width}");
+        let b = &pilot.board;
+        assert_eq!((b.round, b.rounds, b.score, b.target), (12, 12, 12996, 16000));
+        assert_eq!((b.hands, b.discards, b.remaining, b.total), (1, 0, 24, 52));
+        assert_eq!(b.cards.iter().map(|c| c.rank).collect::<Vec<_>>(), [13, 10, 9, 7, 5, 4, 3, 2]);
+        assert_eq!(b.contacts.len(), 6);
+        assert!(b.hover.is_none());
+        for (rect, expected) in pilot.ui.contacts.iter().zip([250, 323, 395, 468, 541, 613]) {
+            assert!((auto::rect_center_f32(*rect).1 - expected as f32 * view.scale()).abs() <= 1.);
+        }
+        assert!(view.player_score(12997).is_none());
+        assert_eq!(view.player_score(8640), Some(12996));
+        let mut obscured = scaled.clone();
+        let [x, y, w, h] = view.top([2000, 180, 260, 55]);
+        for row in y..y + h {
+            for col in x..x + w {
+                obscured.put_pixel(col, row, image::Rgba([0, 0, 0, 255]));
+            }
+        }
+        let mut missing = View::new(&obscured, &mut ocr);
+        assert!(pilot.observe(&mut missing).is_none());
+        assert!(missing.score_pending);
+        let mut restored = View::new(&scaled, &mut ocr);
+        assert!(pilot.observe(&mut restored).is_some());
+        assert!(!restored.score_pending);
+    }
+}
+
+#[test]
+#[ignore = "Set REDVINE_PANEL_FIXTURES, REDVINE_FINAL_TABLE and REDVINE_OCR_DIR"]
+fn final_table_contact_panels() {
+    let img = image::open(std::env::var_os("REDVINE_FINAL_TABLE").unwrap()).unwrap().to_rgba8();
+    let dir = PathBuf::from(std::env::var_os("REDVINE_OCR_DIR").unwrap());
+    let panels = PathBuf::from(std::env::var_os("REDVINE_PANEL_FIXTURES").unwrap());
+    let mut ocr = ocr::Ocr::open(&dir).unwrap();
+    for (case, slot, name, extra, sell) in [
+        ("normal", 1, "镜中之冠", 0, 2),
+        ("fated", 2, "长风之冠", 5, 0),
+        ("clipped", 2, "长风之冠", 5, 0),
+        ("empty", 2, "", 0, 0),
+    ] {
+        let mut frame = img.clone();
+        let y = observe::contact_center_y(slot, 6, false);
+        for row in y - 26..y + 26 {
+            for col in 331..343 {
+                frame.put_pixel(col, row, image::Rgba([135, 135, 145, 255]));
+            }
+        }
+        let detail = image::open(panels.join(format!("rv30-{case}.png"))).unwrap().to_rgba8();
+        image::imageops::overlay(&mut frame, &detail, 540, i64::from(y) - 40);
+        let lib = memory::Library::init(rusqlite::Connection::open_in_memory().unwrap()).unwrap();
+        let mut pilot = Pilot::new(1, lib);
+        let mut v = View::new(&frame, &mut ocr);
+        assert!(pilot.observe(&mut v).is_none());
+        assert!(pilot.observe(&mut v).is_some(), "{case}");
+        assert_eq!(pilot.board.hover.as_ref().map(|h| h.0), (!name.is_empty()).then_some(slot), "{case}");
+        let contact = pilot.board.contacts[slot];
+        assert_eq!((contact.name, contact.extra, contact.sell), (name, extra, sell), "{case}");
+    }
+}
+
 fn shop_frame() -> Board {
     let offers = [("烟熏拉格", 3), ("亲与爱", 8), ("烟熏拉格", 3), ("机遇", 3)]
         .into_iter()

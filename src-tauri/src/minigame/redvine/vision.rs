@@ -59,6 +59,7 @@ fn match_glyph_rank(feature: &[f32; 80], width: u32, std_w: u32) -> (f32, f32, u
 }
 
 pub struct View<'a> {
+    pub score_pending: bool,
     pub inspecting: Option<usize>,
     pub img: &'a RgbaImage,
     pub ocr: &'a mut Ocr,
@@ -70,6 +71,7 @@ impl<'a> View<'a> {
     pub fn new(img: &'a RgbaImage, ocr: &'a mut Ocr) -> Self {
         let (vx, vy, vw, vh) = detect_inner_content_bounds(img);
         Self {
+            score_pending: false,
             inspecting: None,
             img,
             ocr,
@@ -138,6 +140,11 @@ impl<'a> View<'a> {
     }
     pub fn line(&mut self, area: Rect) -> String {
         self.ocr.line(self.img, self.rect(area))
+    }
+    pub fn player_score(&mut self, minimum: u64) -> Option<u64> {
+        let regions = [[2015, 190, 235, 33], [2090, 190, 147, 33], [2092, 188, 145, 38]]
+            .map(|r| self.top(r));
+        self.ocr.player_score(self.img, regions, minimum)
     }
     pub fn top(&self, [x, y, w, h]: Rect) -> Rect {
         let s = self.scale();

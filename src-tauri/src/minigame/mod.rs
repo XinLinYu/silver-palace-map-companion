@@ -945,6 +945,12 @@ where
     if let Err(reason) = exec.release() {
         return reason;
     }
+    if cfg.game == MinigameKind::RedVine && result == Err(StopReason::ModifierHeld) {
+        // Alt can arrive just before the toggle/stop event. Never resend the interrupted input.
+        if let Err(reason) = guard.interruptible_sleep(Duration::from_millis(180)) {
+            return reason;
+        }
+    }
     result.err().unwrap_or(StopReason::SceneExited)
 }
 

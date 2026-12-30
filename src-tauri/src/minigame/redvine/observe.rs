@@ -115,6 +115,45 @@ fn pair(s: &str) -> Option<(usize, usize)> {
 fn num(s: &str) -> Option<u64> {
     numbers(s).first().copied()
 }
+
+pub(super) fn contact_center_y(slot: usize, count: usize, shop: bool) -> u32 {
+    // The six-contact roster fits into a 436px strip, including both end slots.
+    let y = match count {
+        6 => 214 + (2 * slot as u32 + 1) * 436 / 12,
+        0..=5 => 250 + slot as u32 * 85,
+        _ => 250 + slot as u32 * (510 / count as u32).clamp(60, 85),
+    };
+    y + if shop { 200 } else { 0 }
+}
+
+fn crown_from_detail(text: &str) -> Option<&'static str> {
+    let text = normalize_zh(text);
+    [
+        ("羽毛花色传闻", "长风之冠"),
+        ("蔷薇花色传闻", "血蔷之冠"),
+        ("雪花花色传闻", "霜雪之冠"),
+        ("月牙花色传闻", "金月之冠"),
+    ]
+    .into_iter()
+    .find_map(|(phrase, name)| text.starts_with(phrase).then_some(name))
+}
+
+#[test]
+fn contact_rows_and_clipped_fated_descriptions() {
+    for (slot, y) in [250, 323, 395, 468, 541, 613].into_iter().enumerate() {
+        assert_eq!(contact_center_y(slot, 6, false), y);
+        assert_eq!(contact_center_y(slot, 6, true), y + 200);
+    }
+    assert_eq!(contact_center_y(2, 4, false), 420);
+    assert_eq!(contact_center_y(4, 5, true), 790);
+    for text in ["羽毛花色传闻计", "羽毛花色传闻i", "羽毛花色傳聞計分時+3可信度"] {
+        assert_eq!(crown_from_detail(text), Some("长风之冠"));
+    }
+    for text in ["花色传闻计分时", "将最多3张选定传闻转换为羽毛花色", "2出售", ""] {
+        assert_eq!(crown_from_detail(text), None);
+    }
+}
+
 pub(super) fn edition(s: &str) -> u8 {
     let norm = normalize_zh(s);
     let s = norm.as_str();
@@ -275,6 +314,7 @@ impl View<'_> {
         previous: &Board,
         prev_ui: &Layout,
     ) -> Option<(Board, Layout)> {
+        self.score_pending = false;
         if self.viewport[2] < 640 || self.viewport[3] < 360 {
             return None;
         }
@@ -286,9 +326,18 @@ impl View<'_> {
             if let Some((r, total)) = pair(&round).filter(|_| has_round_kw(&round)) {
                 b.round = r as u32;
                 b.rounds = total as u32;
-                b.target = num(&self.line([2320, 190, 210, 33]))?;
-                b.score = num(&self.line([2015, 190, 235, 33]))?;
-                if b.target == 0 || b.score >= b.target {
+                b.target = num(&self.line([2320, 190, 210, 33])).filter(|&n| n > 0)?;
+                let minimum = if !previous.shop && previous.round == b.round && previous.target == b.target {
+                    previous.score
+                } else {
+                    0
+                };
+                let Some(score) = self.player_score(minimum) else {
+                    self.score_pending = true;
+                    return None;
+                };
+                b.score = score;
+                if b.score >= b.target {
                     return None;
                 }
                 b.hands = num(&self.line([1543, 1050, 179, 56]))? as u32;
@@ -590,9 +639,8 @@ impl View<'_> {
             });
         let same_contact_roster = prev_nc == nc && prev_nc > 0 && !contact_offer_gone;
         let bought_one_contact = b.shop && prev_nc > 0 && nc == prev_nc + 1;
-        let contact_step: u32 = if nc <= 6 { 85 } else { (510 / nc.max(1) as u32).clamp(60, 85) };
         for i in 0..nc {
-            let y = 250 + i as u32 * contact_step + if b.shop { 200 } else { 0 };
+            let y = contact_center_y(i, nc, b.shop);
             let area = |v: &View<'_>, r| if b.shop { v.mid(r) } else { v.top(r) };
             let rim = self.feature(area(self, [331, y - 26, 12, 52]));
             let rim_red = !rim.is_empty()
@@ -620,25 +668,41 @@ impl View<'_> {
                             .iter()
                             .any(|r| rar.contains(r))
                     };
+                let mut detail_y = y + 114;
+                if !popup_open {
+                    // Fated contacts have no sell row, so the title and description move up.
+                    let width = if b.shop { 238 } else { 320 };
+                    let title = trim_bright_x(self.img, area(self, [548, y - 9, width, 48]));
+                    let label = normalize_zh(&self.ocr.line(self.img, title));
+                    let narrow = trim_bright_x(self.img, area(self, [620, y + 101, 165, 34]));
+                    name = CONTACTS.iter().copied().find(|&n| label.contains(n))
+                        .or_else(|| crown_from_detail(&self.ocr.line(self.img, narrow)))
+                        .or_else(|| {
+                            let line = self.ocr.line(self.img, area(self, [544, y + 96, width, 41]));
+                            crown_from_detail(&line)
+                        });
+                    if name.is_some() {
+                        detail_y = y + 96;
+                    }
+                }
                 if popup_open {
                     let tight_label = trim_bright_x(self.img, area(self, [548, y + 37, 290, 47]));
                     let label = normalize_zh(&self.ocr.line(self.img, tight_label));
-                    let mut info = CONTACTS.iter().copied().find(|&n| label.contains(n));
-                    if info.is_none() {
+                    name = CONTACTS.iter().copied().find(|&n| label.contains(n));
+                    if name.is_none() {
                         let wide_w = if b.shop { 244 } else { 340 };
                         let wide = normalize_zh(&self.ocr.line(self.img, area(self, [548, y + 37, wide_w, 47])));
-                        info = CONTACTS.iter().copied().find(|&n| wide.contains(n));
+                        name = CONTACTS.iter().copied().find(|&n| wide.contains(n));
                     }
-                    if let Some(n) = info {
-                        name = Some(n)
-                    }
+                }
+                if popup_open || name.is_some() {
                     // In the shop, clip detail lines before x=789 so adjacent shop slot text
                     // (e.g. another item's name or edition) never leaks into the contact popup.
                     let line_w = if b.shop { 244 } else { 320 };
                     let mut lines = vec![];
                     let mut empty_run = 0u8;
-                    for dy in [114, 149, 184, 219, 254, 289] {
-                        let l = self.ocr.line(self.img, area(self, [544, y + dy, line_w, 41]));
+                    for dy in [0, 35, 70, 105, 140, 175] {
+                        let l = self.ocr.line(self.img, area(self, [544, detail_y + dy, line_w, 41]));
                         if l.is_empty() {
                             if !lines.is_empty() {
                                 empty_run += 1;
@@ -652,13 +716,7 @@ impl View<'_> {
                         }
                     }
                     let txt = lines.join(" ");
-                    if name.is_none_or(|s| s.is_empty()) {
-                        if let Some(n) =
-                            from_description(&txt).filter(|n| CONTACTS.contains(n))
-                        {
-                            name = Some(n);
-                        }
-                    }
+                    name = name.or_else(|| crown_from_detail(&txt));
                     if let Some(old) = prev_ui.icons.get(i) {
                         if !new_run
                             && previous.contacts.len() == nc
@@ -674,6 +732,9 @@ impl View<'_> {
                     }
                     if let Some(resolved) = name.filter(|s| !s.is_empty()) {
                         c.extra = edition(&txt);
+                        if !popup_open && c.extra == 0 && !b.shop {
+                            c.extra = 5;
+                        }
                         if let Some(g_val) = parse_growth(resolved, &txt) {
                             c.growth = g_val;
                         }
@@ -761,7 +822,7 @@ impl View<'_> {
                 if c.extra == 0 {
                     c.extra = old.extra
                 }
-                if c.sell == 0 {
+                if c.sell == 0 && c.extra != 5 {
                     c.sell = old.sell
                 }
                 if b.hover

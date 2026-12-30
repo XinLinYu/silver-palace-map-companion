@@ -139,6 +139,29 @@ fn execute_auto_command(
     }
 }
 
+fn wait_for_key_release(
+    guard: &mut SafetyGuard,
+    mut held: impl FnMut() -> bool,
+    mut on_hold: impl FnMut(),
+) -> Result<(), StopReason> {
+    // A single key-up sample can fall between two presses of the toggle.
+    let mut released = Instant::now();
+    let mut prompted = false;
+    loop {
+        guard.check()?;
+        if held() {
+            if !prompted {
+                on_hold();
+                prompted = true;
+            }
+            released = Instant::now();
+        } else if released.elapsed() >= Duration::from_millis(120) {
+            return Ok(());
+        }
+        guard.interruptible_sleep(Duration::from_millis(16))?;
+    }
+}
+
 pub(super) fn drive(
     cfg: &MinigameSessionConfig,
     guard: &mut SafetyGuard,
@@ -170,8 +193,8 @@ pub(super) fn drive(
         }
         guard.enforce_foreground = true;
         guard.enforce_mouse = true;
-        if any_modifier_key_down() {
-            let init_rect = query_game_client_rect(hwnd).ok_or(StopReason::GameClosed)?;
+        let init_rect = query_game_client_rect(hwnd).ok_or(StopReason::GameClosed)?;
+        wait_for_key_release(guard, any_modifier_key_down, || {
             let mut init_payload = overlay(
                 cfg,
                 init_rect,
@@ -183,11 +206,7 @@ pub(super) fn drive(
                 ..Default::default()
             });
             emit(init_payload);
-            while any_modifier_key_down() {
-                guard.interruptible_sleep(Duration::from_millis(16))?;
-            }
-        }
-        guard.expected_cursor = None;
+        })?;
     }
 
     let mut pilot = Pilot::new(cfg.redvine_deck, lib);
@@ -216,6 +235,10 @@ pub(super) fn drive(
                 return Err(StopReason::FocusLost);
             }
             if any_modifier_key_down() {
+                let rect = query_game_client_rect(hwnd).ok_or(StopReason::GameClosed)?;
+                let mut held = overlay(cfg, rect, "等待松开快捷键", "检测到修饰键，正在等待松开".into());
+                held.redvine = Some(Advice { action: "wait", ..Default::default() });
+                emit(held);
                 let start = Instant::now();
                 while any_modifier_key_down() {
                     guard.interruptible_sleep(Duration::from_millis(16))?;
@@ -310,6 +333,7 @@ pub(super) fn drive(
             let is_uw = v.is_ultrawide();
             let mut active_anchor = anchor;
             let mut obs = pilot.observe(&mut v);
+            let mut score_pending = v.score_pending;
             if obs.is_some() || pilot.has_pending() {
                 if locked_anchor.is_none() {
                     locked_anchor = Some(anchor);
@@ -317,6 +341,7 @@ pub(super) fn drive(
             } else if is_uw && locked_anchor.is_none() {
                 let mut v_edge = View::new(img, &mut ocr).with_anchor(HorizontalAnchor::EdgePinned);
                 obs = pilot.observe(&mut v_edge);
+                score_pending |= v_edge.score_pending;
                 if obs.is_some() || pilot.has_pending() {
                     locked_anchor = Some(HorizontalAnchor::EdgePinned);
                     active_anchor = HorizontalAnchor::EdgePinned;
@@ -385,7 +410,7 @@ pub(super) fn drive(
                         }
                     }
                 }
-            } else if override_applied {
+            } else if override_applied && !score_pending {
                 let v_now = View::new(img, &mut ocr)
                     .with_anchor(locked_anchor.unwrap_or(HorizontalAnchor::Pillarbox));
                 let (a, anns) = pilot.current_advice(&v_now);
@@ -397,12 +422,18 @@ pub(super) fn drive(
                 last_stable = Some((last_visible, a, anns));
             } else {
                 let mut non_board_summary: Option<String> = None;
-                if auto && !pilot.has_pending() {
+                if (auto || score_pending) && !pilot.has_pending() {
                     let now = Instant::now();
                     let deep_scan = auto_pilot.should_deep_scan_transition(now);
                     let (lr, lrs, fin) = auto_pilot.last_round_info();
                     let mut v_tr = View::new(img, &mut ocr).with_anchor(active_anchor);
-                    let transition = auto::detect_transition(&mut v_tr, deep_scan, lr, lrs, fin);
+                    let transition = if score_pending {
+                        last_stable = None;
+                        last_visible = now;
+                        Transition::ScorePending
+                    } else {
+                        auto::detect_transition(&mut v_tr, deep_scan, lr, lrs, fin)
+                    };
                     let park_pt = auto::neutral_park_point(&v_tr);
                     if matches!(transition, Transition::Cutscene(_) | Transition::BlockingPopup) {
                         last_visible = now;

@@ -151,6 +151,7 @@ export class MinigameOverlay {
     if (this.rootEl.hidden) this.rootEl.hidden = false;
     this.updateCompactClass();
     const isAlert = Boolean(p.stopReason);
+    const isManual = isAlert && p.game === 'redvine' && p.phaseLabel === '已停止';
     const isDone = isAlert && p.phaseLabel === '红藤秘弈已结束';
     const statusHidden = false;
     if (statusHidden !== this.lastStatusHidden) {
@@ -160,13 +161,15 @@ export class MinigameOverlay {
     if (!statusHidden) {
       const isAuto = p.mode === 'autoExecute';
       const paused = isAlert && p.phaseLabel === '已暂停';
-      const modeLabel = isDone
-        ? t('minigame.overlayDoneBadge')
-        : isAlert
-          ? t(paused ? 'minigame.coffee.paused' : 'minigame.overlayAlertBadge')
-          : isAuto
-            ? t('minigame.modeAutoShort')
-            : t('minigame.modeHintShort');
+      const modeLabel = isManual
+        ? t('minigame.coffee.stoppedShort')
+        : isDone
+          ? t('minigame.overlayDoneBadge')
+          : isAlert
+            ? t(paused ? 'minigame.coffee.paused' : 'minigame.overlayAlertBadge')
+            : isAuto
+              ? t('minigame.modeAutoShort')
+              : t('minigame.modeHintShort');
       const rawSummary = isAlert ? (p.stopReason ?? p.summary) : p.summary;
       const summaryText = (() => {
         if (p.game === 'redvine' && !isAlert && REDVINE_ACTION_KEYS.has(rawSummary)) {
@@ -191,7 +194,7 @@ export class MinigameOverlay {
             })
           : t('minigame.overlayStopHintVisual', { toggle: p.hotkeyToggle });
 
-      const alertStyle = isAlert && !isDone;
+      const alertStyle = isAlert && !isDone && !isManual;
       if (alertStyle !== this.lastIsAlert) {
         this.lastIsAlert = alertStyle;
         this.statusBarEl.classList.toggle('is-alert', alertStyle);
@@ -200,10 +203,10 @@ export class MinigameOverlay {
         this.lastIsDone = isDone;
         this.statusBarEl.classList.toggle('is-done', isDone);
       }
-      const phaseText = paused
+      const phaseText = paused || isManual
         ? t(p.game === 'redvine' ? 'minigame.gameRedVine' : 'minigame.gameCoffee')
         : coffeeText(p.phaseLabel);
-      const pillClass = isDone ? 'is-done' : isAlert ? 'is-alert' : isAuto ? 'is-auto' : 'is-hint';
+      const pillClass = isManual ? 'is-hint' : isDone ? 'is-done' : isAlert ? 'is-alert' : isAuto ? 'is-auto' : 'is-hint';
       const nextStatusHtml = `
       <span class="mg-mode-pill ${pillClass}">${escapeHtml(modeLabel)}</span>
       <span class="mg-phase-text">${escapeHtml(phaseText)}</span>

@@ -37,6 +37,7 @@ impl CutsceneKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Transition {
     Animating,
+    ScorePending,
     BlockingPopup,
     Cutscene(CutsceneKind),
     RunEnded(&'static str),
@@ -471,12 +472,7 @@ pub(super) fn find_contact_sell_button(
     if nc == 0 || slot >= nc {
         return None;
     }
-    let step: u32 = if nc <= 6 {
-        85
-    } else {
-        (510 / nc.max(1) as u32).clamp(60, 85)
-    };
-    let y = 250 + slot as u32 * step + if shop { 200 } else { 0 };
+    let y = observe::contact_center_y(slot, nc, shop);
     let ocr_rect = if shop {
         view.mid([547, y.saturating_sub(27), 195, 58])
     } else {
@@ -793,6 +789,7 @@ impl AutoPilot {
 
     pub fn live_non_board_summary(&self, transition: Transition) -> String {
         match transition {
+            Transition::ScorePending => "正在重读我方分数，确认前暂停操作".into(),
             Transition::Cutscene(kind) => format!("检测到{}，准备自动继续", kind.label_zh()),
             Transition::BlockingPopup => "检测到残留印章菜单，准备自动关闭".into(),
             Transition::RunEnded(_) => "检测到本局已结束，准备自动停止".into(),
@@ -837,7 +834,7 @@ impl AutoPilot {
     ) -> Result<AutoCommand, StopReason> {
         let none_start = *self.none_since.get_or_insert(now);
         self.check_level_since = None;
-        if self.inspecting.is_some() {
+        if self.inspecting.is_some() && transition != Transition::ScorePending {
             if now.saturating_duration_since(none_start) < Duration::from_millis(420) {
                 return Ok(AutoCommand::Wait);
             }
@@ -908,6 +905,12 @@ impl AutoPilot {
         }
 
         match transition {
+            Transition::ScorePending => {
+                // A visible round and target mark a live table even when the score is uncertain.
+                self.none_since = None;
+                self.transition_streak = None;
+                Ok(AutoCommand::Wait)
+            }
             Transition::BlockingPopup => {
                 let count = match self.transition_streak {
                     Some((prev, n)) if prev == transition => n.saturating_add(1),
@@ -2357,6 +2360,49 @@ mod tests {
             classify_transition_texts("", "", "", &[], "本次出牌得分", 5, 12, false),
             Transition::Animating
         );
+    }
+
+    #[test]
+    fn uncertain_score_never_clicks_or_exits_and_a_real_departure_times_out() {
+        let mut ap = AutoPilot::new();
+        let t = Instant::now();
+        let park = (1960., 1130.);
+        ap.inspecting = Some(2);
+        for second in [0, 1, 25, 26, 61, 120] {
+            assert_eq!(
+                ap.on_non_board(t + Duration::from_secs(second), Transition::ScorePending, park),
+                Ok(AutoCommand::Wait)
+            );
+        }
+        assert!(ap.live_non_board_summary(Transition::ScorePending).contains("我方分数"));
+        ap.inspecting = None;
+        let left = t + Duration::from_secs(121);
+        assert_eq!(ap.on_non_board(left, Transition::Animating, park), Ok(AutoCommand::Wait));
+        assert_eq!(
+            ap.on_non_board(left + Duration::from_secs(25), Transition::Animating, park),
+            Err(StopReason::SceneExited)
+        );
+    }
+
+    #[test]
+    fn six_slot_roster_advances_after_an_unsellable_popup() {
+        let mut ap = AutoPilot::new();
+        let mut ui = sample_layout();
+        ui.contacts = (0..6)
+            .map(|i| [337, observe::contact_center_y(i, 6, false) - 40, 192, 80])
+            .collect();
+        let mut b = Board { contacts: vec![Contact::default(); 6], ..Default::default() };
+        let mut a = Advice { action: "contact", slot: 2, ..Default::default() };
+        let t = Instant::now();
+        let cmd = plan_once(&mut ap, t, &a, &b, &ui, SealButtons::default()).unwrap();
+        assert!(matches!(cmd, AutoCommand::Click { kind: StepKind::ContactOpen(2), img_pt: (433., 395.), .. }));
+        b.contacts[2] = Contact { name: "长风之冠", extra: 5, ..Default::default() };
+        b.hover = Some((2, "羽毛花色传闻计".into()));
+        a.slot = 3;
+        let seen = t + Duration::from_millis(120);
+        assert_eq!(plan_once(&mut ap, seen, &a, &b, &ui, SealButtons::default()).unwrap(), AutoCommand::Wait);
+        let cmd = plan_once(&mut ap, seen + Duration::from_millis(180), &a, &b, &ui, SealButtons::default()).unwrap();
+        assert!(matches!(cmd, AutoCommand::Click { kind: StepKind::ContactOpen(3), img_pt: (433., 468.), .. }));
     }
 
     #[test]

@@ -332,12 +332,11 @@ impl Pilot {
                         .first()
                         .copied()
                         .filter(|v| *v > 0)
+                } else if view.score_pending {
+                    None
                 } else {
                     // At 2.0x speed, the popup may drain quickly into 我方; confirm from settled score.
-                    let settled = view.line([2015, 190, 235, 33]);
-                    super::vision::numbers(&settled)
-                        .first()
-                        .copied()
+                    view.player_score(self.board.score)
                         .filter(|&v| v >= self.board.target && v > self.board.score)
                         .map(|v| v - self.board.score)
                 };
@@ -897,7 +896,7 @@ impl Pilot {
                 if j.extra == 0 {
                     j.extra = old.extra
                 }
-                if j.sell == 0 {
+                if j.sell == 0 && j.extra != 5 {
                     j.sell = old.sell
                 }
                 j.needs_sync = old.needs_sync && detail.is_none();
@@ -910,7 +909,7 @@ impl Pilot {
                     if j.extra == 0 {
                         j.extra = re;
                     }
-                    if j.sell == 0 {
+                    if j.sell == 0 && j.extra != 5 {
                         j.sell = rs;
                     }
                 } else if mid_run_first && is_growing_contact(j.name) && detail.is_none() {

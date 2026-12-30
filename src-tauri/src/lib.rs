@@ -10097,6 +10097,16 @@ async fn toggle_minigame_internal(
             }
             use minigame::input_exec::StopReason;
             match stop_reason {
+                StopReason::UserToggle if game == minigame::MinigameKind::RedVine => {
+                    show_minigame_overlay_notice(
+                        &app_dn,
+                        game,
+                        Some(rect),
+                        "已停止".into(),
+                        stop_reason.as_message().into(),
+                        1500,
+                    );
+                }
                 StopReason::UserToggle | StopReason::EmergencyHotkey
                 | StopReason::FocusLost | StopReason::GameClosed => {}
                 StopReason::UipiBlocked => {
@@ -10170,10 +10180,14 @@ async fn toggle_minigame_internal(
 }
 
 fn handle_hotkey_toggle_minigame(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    // A stop must not turn into a new start if the worker exits before the async task runs.
+    if state.minigame.is_active() {
+        state.minigame.request_stop(false);
+        return;
+    }
     // A global shortcut pressed in a different application must never steal focus.
-    if !app.state::<AppState>().minigame.is_active()
-        && !find_game_window_hwnd().is_some_and(minigame::input_exec::is_window_foreground)
-    {
+    if !find_game_window_hwnd().is_some_and(minigame::input_exec::is_window_foreground) {
         return;
     }
     let app_c = app.clone();
