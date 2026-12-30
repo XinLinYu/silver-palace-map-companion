@@ -208,7 +208,7 @@ export class SilverPalaceApp {
   private dismissedUnavailableEpisode = -1;
   private updateStatus: UpdateStatusPayload = {
     state: 'idle',
-    currentVersion: '1.4.0',
+    currentVersion: '1.5.2',
     latestVersion: null,
     notes: null,
     pubDate: null,
@@ -219,7 +219,7 @@ export class SilverPalaceApp {
     stagedPath: null,
     checkedAtMs: null,
   };
-  private currentAppVersion = '1.4.0';
+  private currentAppVersion = '1.5.2';
   private pendingWhatsNewVersion: string | null = null;
   private activeRoute: RoutePlan | null = null;
   private packUpdateStatus: PackUpdateStatusPayload = {
@@ -1969,7 +1969,7 @@ export class SilverPalaceApp {
     this.hotkeyWarning = data.hotkeyWarning;
     this.hudHotkeyWarning = data.hudHotkeyWarning ?? null;
     this.selftestMode = data.selftestMode;
-    this.currentAppVersion = data.currentAppVersion || data.updateStatus?.currentVersion || '1.4.0';
+    this.currentAppVersion = data.currentAppVersion || data.updateStatus?.currentVersion || '1.5.2';
     this.pendingWhatsNewVersion =
       !this.selftestMode && data.upgradedFromVersion ? this.currentAppVersion : null;
     if (data.updateStatus) {

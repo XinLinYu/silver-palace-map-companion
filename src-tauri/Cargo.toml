@@ -1,6 +1,6 @@
 [package]
 name = "silver-palace-map-companion"
-version = "1.4.0"
+version = "1.5.2"
 description = "External Zero-Injection Map Companion for Silver Palace"
 edition = "2021"
 

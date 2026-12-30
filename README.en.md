@@ -5,12 +5,12 @@
 <h1 align="center">Silver Palace · Trail Atlas</h1>
 
 <p align="center">
-  An external interactive map &amp; all-collectibles companion for <strong>Silver Palace (白银之城 / 白銀之城)</strong> on Windows<br />
-  <strong>0 injection · 0 memory access · 0 decompilation</strong> — live tracking, smart route planning, interactive phone companion sync, and all 1,568 collectibles at a glance
+  An external interactive map, all-collectibles &amp; minigame companion for <strong>Silver Palace (白银之城 / 白銀之城)</strong> on Windows<br />
+  <strong>0 injection · 0 memory access · 0 decompilation</strong> — live tracking, smart route planning, two-way phone companion sync, and built-in Coffee Workshop &amp; RedVine Copilot minigame assists
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Version-v1.4.0-3b82f6?style=flat-square" alt="Version v1.4.0" />
+  <img src="https://img.shields.io/badge/Version-v1.5.2-3b82f6?style=flat-square" alt="Version v1.5.2" />
   <a href="https://github.com/XinLinYu/silver-palace-map-companion/releases">
     <img src="https://img.shields.io/github/downloads/XinLinYu/silver-palace-map-companion/total?style=flat-square&label=Downloads&color=f59e0b" alt="Total Downloads" />
   </a>
@@ -26,7 +26,7 @@
 </p>
 
 <p align="center">
-  <a href="#whats-new-in-v140">What's New in v1.4.0</a> ·
+  <a href="#whats-new-in-v152">What's New in v1.5.2</a> ·
   <a href="#highlights">Highlights</a> ·
   <a href="#screenshots">Screenshots</a> ·
   <a href="#features">Features</a> ·
@@ -41,42 +41,42 @@
 
 ---
 
-## What's New in v1.4.0
+## What's New in v1.5.2
 
 > [!IMPORTANT]
-> **Two Headline New Features arrive in v1.4.0!** Introducing **Smart Route Planning (Synced Across Every Surface)** and **Interactive Phone Map (Full PC-Parity Marker Controls + Mobile Route Planning + Real-Time Two-Way Sync)** — alongside Reactor Crystal Statistics, Upgrade Release Notes Modal, Deep Interactive Onboarding for v1.4.0, UI Scale (50%–150%), and end-to-end performance optimization.
+> **The all-new Minigame Assist suite arrives in v1.5.2!** Introducing **Coffee Workshop** and **RedVine Copilot (Scarlet Gambit)** directly in the sidebar, with both **Visual Hint** and **Auto Execute** modes, live dual HUD overlays, and multi-layer safety stops — alongside deep real-play RedVine automation hardening, automatic WGC capture on remote displays, and routing/phone performance upgrades.
 
-### [Headline Feature] Smart Route Planning · Synced Everywhere
+### [Headline Feature] Minigame Assist · Coffee Workshop (Visual Hint & Auto Execute)
 
-Stop backtracking across districts. Open **Plan Route** in the sidebar to generate an efficient sweep route with full real-time guidance across every screen:
+- **Dual-mode control with safety guards**: switch between read-only **Visual Hint** (overlay highlights only, zero simulated input) and opt-in **Auto Execute** (requires explicit risk confirmation; uses standard Win32 `SendInput`, with UIPI privilege detection, one-click admin relaunch, and instant focus-loss / mouse-takeover / `Alt + F10` emergency stops).
+- **End-to-end order queue & meter solvers**: anchors top and queued customer portrait rings for clean handoffs, solves ingredient selection, heating, and frothing gauges in real time, pipelines the next order immediately on cup completion, and prevents heat-flicker and final-cup double-counts.
+- **Per-stage toggles & tuning**: enable or disable **Auto Select / Auto Heat / Auto Froth** independently, tune **QTE lead compensation (0–80 ms)**, match your in-game action key (`Space / Enter / F / E / J / K`), and run single-frame diagnostics anytime.
 
-- **Three planning strategies & flexible scope**: choose **Short sweep** (clear every eligible marker in scope), **Highest value** (target the top N Reactor Crystal payouts), or **Crystals per metre** (maximize crystal return per estimated distance — the two reward modes default to 20 stops, or enter `0` to include every crystal-yielding marker). Combine **current district / multi-district / whole city** with **surface / underground / both**, preview stop count, crystal value, and distance before starting.
-- **Live sync across Main Map, Floating Minimap, Proximity HUD & Phone**: your active route polyline, numbered stop badges, remaining stop count, and distance stay completely synchronized across all four views. Both the Proximity HUD and Floating Minimap automatically track **Stop #1** of the active route, even after collapsing to the Floating Minimap with `Alt + M`.
-- **Collect any stop without breaking your route**: whether you grab the **first stop, last stop, or any stop in the middle** along the way, the route stays intact — the collected stop is cleanly removed and tracking seamlessly advances to the new first remaining stop.
-- **Smart underground grouping & pause/resume**: underground stops are grouped by scene and floor to minimize elevator/ladder backtracking. Skip stops on the fly, **Reorder from here** after teleporting, pause or resume across restarts (saved separately in `route.json`, kept clean from progress exports).
+### [Headline Feature] Minigame Assist · RedVine Copilot (Scoring, Shop & Full AutoPilot)
 
-### [Headline Feature] Phone Map · Full PC-Parity Controls & Two-Way Sync
+- **Local offline OCR & SQLite learning library**: downloads and SHA-256 verifies ~91 MB of local recognition components on first use (PaddleOCR + ONNX Runtime) with automatic direct / mirror / system-proxy fallback. Stores learned visual templates and run history locally in `redvine/redvine.sqlite3`, requiring cross-round confirmation before activation and quarantining conflicting entries automatically.
+- **Full table scoring, wax seals & table-service shop guidance**: choose from all 6 decks and press `Alt + G` at the table to highlight **Play (green), Discard (orange), Wax Seals (blue), Shop actions (gold)**, and numbered informant ordering — backed by a **Top Status Bar + Live Right HUD** showing exact score formulas, remaining target points, alternatives, and shop cost/post-balance calculations.
+- **Closed-loop Auto Execute & multi-round live-play hardening**:
+  - Automates card selection, play, discard, hand-level checks, hover inspection of newly drawn enhanced/sealed cards, direct & target-selection wax seals (use/sell), drag-and-drop informant & hand reordering, shop buy/sell/refresh & blocking-popup recovery, and round cutscenes, stopping cleanly on defeat, victory, or endless-mode prompts.
+  - **Hardened against real gameplay edge cases**: recovers low-confidence score OCR stalls via dual numeric crop cross-checking and stale-cache invalidation; pauses safely with explicit `ScorePending` status instead of false `SceneExited` timeouts while table round/target remain visible; unifies 6-slot informant coordinates and reads popup title/effect text when no sell button is shown; prevents `Alt + G` startup modifier conflicts with distinct manual-stop, modifier-wait, and score-reread HUD notices across 720p–4K, 21:9, and 32:9 screens.
 
-Turn your phone or tablet into a dedicated interactive second screen for Silver Palace — no app install, no cloud server required:
+### Route Planning, Phone Companion, Capture & Performance Upgrades
 
-- **One-scan LAN pairing**: connect both devices to the same trusted private Wi-Fi/LAN, pick your network adapter in **Phone Map**, click **Start Sharing**, and scan the QR code in your phone browser. Sync stays live even when the PC main window is minimized to the Floating Minimap.
-- **Full PC-parity marker controls on mobile**: tapping any marker on your phone opens the exact same rich detail card experience as on PC — **Track target, tag "Collect Later" (with reason pills), inspect guide notes & full-size location screenshots, one-tap copy 4-digit passcodes, mark collected, edit height calibration, and write personal notes** — with every action syncing **bidirectionally in real time** between phone and PC.
-- **Plan routes right from your phone**: the mobile web app includes a full **Plan Route** sheet so you can pick modes, scope, preview, start, skip, or cancel routes without alt-tabbing out of the game — instantly syncing to your PC map, Floating Minimap, and Proximity HUD.
-- **Private LAN-only security**: sharing is off by default and runs over local HTTP on your private network only. Each QR code pairs one browser session once; stopping sharing or quitting the app immediately invalidates previous sessions. If your phone cannot connect, check the selected adapter, Windows Private Network firewall rules, and router Wi-Fi client/AP isolation.
-
-### More Highlights in v1.4.0
-
-- **Reactor Crystal Statistics & Breakdown**: click the new **Reactor Crystal Stats** card in the sidebar to compare remaining quantities, unit values, and subtotals by **Type** or **District** across the whole city or current filter (city total includes "Collect Later"; safes count as 20, danger zones & wall puzzles 10, anecdotes included, Citizen Errands / Mind Pins / rewardless markers excluded, locked chests counted once at the chest; see the [crystal breakdown](docs/crystal-checklist.md)).
-- **Upgrade Release Notes Modal & Deep v1.4.0 Interactive Guides**: on first launch after upgrading, a concise **What's New** modal summarizes the release; after clicking **OK**, upgrading users are guided directly through interactive hands-on walkthroughs for **Route Planning** and **Phone Map** (including exact QR spotlighting), while fresh installs get the complete full-feature tour.
-- **UI Scale (50%–150%) & Smoother Transitions**: freely scale the interface from 50% to 150% under **Settings → Hotkeys & Theme** for HiDPI displays or larger text, paired with smoother sidebar view transitions.
-- **End-to-End Performance Optimization**: optimized route computation, map & floating minimap redraw loops, HUD refresh throttling, and LAN mobile state syncing for consistently smooth, low-overhead performance even on 1,000+ stop routes.
+- **8× faster route planning & cleaner tracking**: accelerated 2-opt/value routing and pre-baked Canvas stop pills; fixed dual-monitor teleport reorder prompts, hidden-category skip ghosting, and multi-sewer entrance alignment.
+- **Always-alive Phone Map sync**: keeps SSE live-position streaming responsive even when the PC window is collapsed or minimized, pushes live theme/accent/locale deltas cleanly, preserves mobile viewport/sheets across reconnects, and upgrades multi-token search.
+- **Remote display auto-WGC & 3-locale parity**: automatically switches to WGC capture on virtual/remote displays (e.g., GameViewer / Parsec) so overlays remain visible; full 966-key parity across Simplified Chinese, Traditional Chinese, and English with zero high-frequency DOM thrashing on minigame panels and HUDs.
 
 <details>
-<summary><strong>Previous Release Notes (v1.3.3)</strong></summary>
+<summary><strong>Previous Release Notes (v1.4.0 / v1.3.3)</strong></summary>
 
-- **Map data & new collectibles**: Added support for the new columnar-table format in Gucia Library v1.0.3 while keeping backward compatibility, and bundled medallion icons, sidebar categories, tri-locale names, and height tags for Special Collectibles, Archival Codex, and Street Tales.
-- **Fallback & cache protection**: Online map updates now stage and verify all data files and image headers before backing up the working cache and committing. If an update fails or cache files are damaged, the app automatically falls back to valid local/bundled/backup data without disrupting normal use.
-- **Silent updates & ready popovers**: Map updates download silently in the background with no blocking popup. Once either a map update or app update is ready, its toolbar icon lights up and the update popover opens automatically; map updates apply live in place without restarting.
+#### v1.4.0
+- **Smart Route Planning across every view**: Short sweep, Highest value, and Crystals per metre modes synced live across Main Map, Floating Minimap, Proximity HUD, and Phone Map; collecting any stop preserves the route cleanly.
+- **Interactive Phone Map**: LAN QR pairing with full PC-parity marker actions (track, Collect Later, screenshots, passcode copy, height calibration, personal notes) and mobile route planning synced bidirectionally in real time.
+- **Reactor Crystal stats & UI upgrades**: added sidebar crystal breakdown by type/district, concise What's New upgrade modal, deep interactive guides, and 50%–150% UI scale.
+
+#### v1.3.3
+- **Map data & new collectibles**: supported Gucia Library v1.0.3 columnar-table format and added icons/categories/height tags for Special Collectibles, Archival Codex, and Street Tales.
+- **Fallback & silent updates**: staged/verified map updates with automatic backup fallback, silent background downloads, and live hot-apply updates.
 
 </details>
 
@@ -84,7 +84,8 @@ Turn your phone or tablet into a dedicated interactive second screen for Silver 
 
 ## Highlights
 
-- **Screen-only tracking, safe for your account**: strictly **0 injection, 0 memory access, 0 decompilation**. It never touches game files or processes and needs **no admin rights**. Free, open source, and works with Windows 11 HDR and ultrawide screens.
+- **Screen-only recognition, open & transparent**: strictly **0 injection, 0 memory access, 0 decompilation**. Map tracking, Floating Minimap, Proximity HUD, and Minigame "Visual Hint" mode are 100% read-only with no admin rights required; supports Win11 HDR, 21:9 / 32:9 ultrawide, and remote-display streaming.
+- **[Headline] Minigame Assist (Coffee Workshop & RedVine Copilot)**: switch between **Coffee Workshop** and **RedVine Copilot** right in the sidebar, with both **Visual Hint** and opt-in **Auto Execute** modes, live dual HUDs, offline OCR + local learning library, and instant safety stops.
 - **[Headline] Smart Route Planning & Multi-Surface Sync**: plan **Short sweep / Highest value / Crystals per metre** routes across any districts and floors; paths and Stop #1 tracking stay live across the Main Map, Floating Minimap, Proximity HUD, and Phone, and collecting any stop mid-route preserves the route cleanly.
 - **[Headline] Interactive Phone Map with Full PC Parity**: scan a LAN QR code to get a full interactive second-screen map on mobile — track, mark collected, tag "Collect Later", edit height/notes, copy passcodes, and plan routes with real-time two-way PC sync.
 - **Live position, movement trail & sewer previews**: follows your character and facing direction automatically, switches underground sewer floors as you enter them (4 areas, 7 floors), draws your movement trail, and lets you hover surface sewer badges to preview real entrance photos.
@@ -97,25 +98,49 @@ Turn your phone or tablet into a dedicated interactive second screen for Silver 
 ## Screenshots
 
 <p align="center">
-  <img src="docs/assets/screenshots/route-planning.jpg" alt="Headline Feature: Smart Route Planning with multi-surface sync" width="960" />
+  <img src="docs/assets/screenshots/minigame-redvine.jpg" alt="New in v1.5.2: Minigame Assist — RedVine Copilot panel and local learning library" width="960" />
   <br />
-  <strong>[Headline Feature] Smart Route Planning & Multi-Surface Sync</strong>
+  <strong>[New in v1.5.2] Minigame Assist: RedVine Copilot Control Panel</strong>
+  <br />
+  <sub>Switch between Visual Hint and Auto Execute, pick from 6 decks, manage offline OCR components, and inspect or unblock entries in the local SQLite learning library</sub>
+</p>
+
+<p align="center">
+  <img src="docs/assets/screenshots/minigame-coffee.jpg" alt="New in v1.5.2: Minigame Assist — Coffee Workshop panel" width="960" />
+  <br />
+  <strong>[New in v1.5.2] Minigame Assist: Coffee Workshop Control Panel</strong>
+  <br />
+  <sub>Toggle Auto Select / Auto Heat / Auto Froth stages independently, tune QTE lead time (0–80 ms), sync your in-game action key, and check input privileges or single-frame diagnostics</sub>
+</p>
+
+<p align="center">
+  <img src="docs/assets/screenshots/minigame-hud.jpg" alt="New in v1.5.2: RedVine Copilot live right HUD for table play and shop recommendations" width="960" />
+  <br />
+  <strong>[New in v1.5.2] RedVine Live HUD: Table Scoring &amp; Shop Decisions</strong>
+  <br />
+  <sub>Shows real-time Auto Execute status, recommended play, hand-type score formula, remaining target, and comparison at the table (left), plus recommended purchases, cost, and remaining clues in Table Service (right)</sub>
+</p>
+
+<p align="center">
+  <img src="docs/assets/screenshots/route-planning.jpg" alt="Smart Route Planning with multi-surface sync" width="960" />
+  <br />
+  <strong>Smart Route Planning &amp; Multi-Surface Sync</strong>
   <br />
   <sub>Choose Short sweep, Highest value, or Crystals per metre to draw numbered paths across districts and floors — collecting any stop along the way preserves the route and seamlessly tracks Stop #1</sub>
 </p>
 
 <p align="center">
-  <img src="docs/assets/screenshots/phone-map.jpg" alt="Headline Feature: Interactive Phone Map with PC-parity controls, mobile route planning, and two-way sync" width="960" />
+  <img src="docs/assets/screenshots/phone-map.jpg" alt="Interactive Phone Map with PC-parity controls, mobile route planning, and two-way sync" width="960" />
   <br />
-  <strong>[Headline Feature] Interactive Phone Map: PC-Parity Controls, Mobile Routing & Two-Way Sync</strong>
+  <strong>Interactive Phone Map: PC-Parity Controls, Mobile Routing &amp; Two-Way Sync</strong>
   <br />
-  <sub>Scan the LAN QR code for a full interactive mobile companion: PC-identical marker detail card with passcode copy, tracking, Collect Later, height edit & notes (left), mobile route planner (center), and live synced active route bar (right)</sub>
+  <sub>Scan the LAN QR code for a full interactive mobile companion: PC-identical marker detail card with passcode copy, tracking, Collect Later, height edit &amp; notes (left), mobile route planner (center), and live synced active route bar (right)</sub>
 </p>
 
 <p align="center">
   <img src="docs/assets/screenshots/player-trail.jpg" alt="Live positioning and movement trail" width="960" />
   <br />
-  <strong>Live position & movement trail</strong>
+  <strong>Live position &amp; movement trail</strong>
   <br />
   <sub>Locks onto your position and facing direction while drawing where you've walked — see at a glance what you've cleared and what's ahead</sub>
 </p>
@@ -125,7 +150,7 @@ Turn your phone or tablet into a dedicated interactive second screen for Silver 
   <br />
   <strong>Full-city collectibles overview</strong>
   <br />
-  <sub>All 12 districts and 1,568 collectibles, featuring sidebar Reactor Crystal stats, Route Planning, Phone Map, custom filter presets, and the top-left Quick Filter Bar</sub>
+  <sub>All 12 districts and 1,568 collectibles, featuring sidebar Reactor Crystal stats, Route Planning, Phone Map, Minigame Assist entry, custom filter presets, and the top-left Quick Filter Bar</sub>
 </p>
 
 <table>
@@ -133,14 +158,14 @@ Turn your phone or tablet into a dedicated interactive second screen for Silver 
     <td align="center" width="50%">
       <img src="docs/assets/screenshots/crystal-stats.jpg" alt="Reactor Crystal Statistics breakdown by district and type" />
       <br />
-      <strong>Reactor Crystal Statistics & Breakdown</strong>
+      <strong>Reactor Crystal Statistics &amp; Breakdown</strong>
       <br />
       <sub>Click the sidebar crystal card to inspect estimated remaining Reactor Crystals by district or marker type for both the full map and active filters</sub>
     </td>
     <td align="center" width="50%">
       <img src="docs/assets/screenshots/track-collectible.jpg" alt="Track Collectible and Find Nearest (Alt + N)" />
       <br />
-      <strong>Track Collectible & Find Nearest (Alt + N)</strong>
+      <strong>Track Collectible &amp; Find Nearest (Alt + N)</strong>
       <br />
       <sub>Press Alt + N anytime to lock onto the nearest uncollected item in your current district with a live guide line and top status bar — skip or cancel anytime, or let it advance automatically when collected</sub>
     </td>
@@ -149,14 +174,14 @@ Turn your phone or tablet into a dedicated interactive second screen for Silver 
     <td align="center" width="50%">
       <img src="docs/assets/screenshots/floating-minimap.jpg" alt="Floating Minimap in rotate-with-view and fixed-north modes with synced route path" />
       <br />
-      <strong>Floating Minimap, compass & synced routes</strong>
+      <strong>Floating Minimap, compass &amp; synced routes</strong>
       <br />
       <sub>Press Alt + M to collapse into a Floating Minimap supporting rotate-with-view (left) or fixed north (right), complete with synced numbered route paths and bottom route status pill</sub>
     </td>
     <td align="center" width="50%">
       <img src="docs/assets/screenshots/proximity-hud.jpg" alt="Proximity HUD in gameplay passthrough and Alt interactive modes with synced route header" />
       <br />
-      <strong>Proximity HUD & Route Stop #1 Tracking</strong>
+      <strong>Proximity HUD &amp; Route Stop #1 Tracking</strong>
       <br />
       <sub>Pops up near uncollected items (left) with synced route summary, Stop #1 tracking, arrows, heights, 4-digit passcodes, Alt + 1~5 quick-mark, and Alt + X undo; hold Alt for interactive buttons (right)</sub>
     </td>
@@ -172,7 +197,7 @@ Turn your phone or tablet into a dedicated interactive second screen for Silver 
     <td align="center" width="50%">
       <img src="docs/assets/screenshots/quick-filter-presets.jpg" alt="Map Quick Filter Bar and Sidebar Custom Filter Presets" />
       <br />
-      <strong>Quick Filter Bar & Custom Presets</strong>
+      <strong>Quick Filter Bar &amp; Custom Presets</strong>
       <br />
       <sub>Filter by height or "Password Only" right on the map (synced to Floating Minimap, Proximity HUD, and Alt + N), and save up to 8 custom filter presets in the sidebar</sub>
     </td>
@@ -188,23 +213,23 @@ Turn your phone or tablet into a dedicated interactive second screen for Silver 
     <td align="center" width="50%">
       <img src="docs/assets/screenshots/multilang-switch.jpg" alt="Live Multi-Language UI switch, UI Scale (50%-150%), and Hotkeys settings" />
       <br />
-      <strong>Multi-Language UI, UI Scale & Hotkeys</strong>
+      <strong>Multi-Language UI, UI Scale &amp; Hotkeys</strong>
       <br />
-      <sub>Switch live between Simplified Chinese, Traditional Chinese, and English under Hotkeys & Theme, adjust 50%–150% UI Scale and accent colors, and rebind all global hotkeys</sub>
+      <sub>Switch live between Simplified Chinese, Traditional Chinese, and English under Hotkeys &amp; Look, adjust 50%–150% UI Scale and accent colors, and rebind all global hotkeys including Minigame Assist &amp; Emergency Stop</sub>
     </td>
   </tr>
   <tr>
     <td align="center" width="50%">
       <img src="docs/assets/screenshots/collect-later.jpg" alt="Collect Later filter list, clock map badges, and reason tags" />
       <br />
-      <strong>"Collect Later" tags & sidebar filter</strong>
+      <strong>"Collect Later" tags &amp; sidebar filter</strong>
       <br />
       <sub>Tag blocked or timed items as "Collect Later" with a reason (missing prerequisite, wait time, can't find, too tough) — marked with clock icons on the map and filterable in one click from the sidebar</sub>
     </td>
     <td align="center" width="50%">
       <img src="docs/assets/screenshots/settings-overlay.jpg" alt="Grouped settings panel for Floating Minimap and HUD distance slider" />
       <br />
-      <strong>Grouped Settings: minimap & alert distance</strong>
+      <strong>Grouped Settings: minimap &amp; alert distance</strong>
       <br />
       <sub>Organized into 5 auto-saving tabs: switch between Floating Minimap and mini orb, adjust opacity and orientation, and tune Proximity HUD distance with a 20%–80% slider</sub>
     </td>
@@ -213,30 +238,30 @@ Turn your phone or tablet into a dedicated interactive second screen for Silver 
     <td align="center" width="50%">
       <img src="docs/assets/screenshots/underground-sewer.jpg" alt="Underground sewer layers and district progress" />
       <br />
-      <strong>7 sewer floors & district progress</strong>
+      <strong>7 sewer floors &amp; district progress</strong>
       <br />
       <sub>Auto-switches floors when you enter the sewers (manual B1–B4 also available), with per-district progress and one-click jump or mark-all</sub>
     </td>
     <td align="center" width="50%">
       <img src="docs/assets/screenshots/elevation-filter.jpg" alt="Height filter and movement trail settings" />
       <br />
-      <strong>Height filters & trail controls</strong>
+      <strong>Height filters &amp; trail controls</strong>
       <br />
-      <sub>Filter to "High / Sky" or "Indoor" items in Display & Trail settings, and adjust trail length or window opacity anytime</sub>
+      <sub>Filter to "High / Sky" or "Indoor" items in Display &amp; Trail settings, and adjust trail length or window opacity anytime</sub>
     </td>
   </tr>
   <tr>
     <td align="center" width="50%">
       <img src="docs/assets/screenshots/detail-safe.jpg" alt="Marker details, passcodes, crystal rewards, location photo, and quick actions" />
       <br />
-      <strong>Marker details, 4-digit passcodes & crystal rewards</strong>
+      <strong>Marker details, 4-digit passcodes &amp; crystal rewards</strong>
       <br />
       <sub>Left-click any marker for tips, an in-game location photo (click to zoom), 4-digit safe passcode (one-click copy), Reactor Crystal rewards, Track / Collect Later actions, custom notes, and height edits</sub>
     </td>
     <td align="center" width="50%">
       <img src="docs/assets/screenshots/search-passcode.jpg" alt="City-wide search and passcode lookup" />
       <br />
-      <strong>Instant search & passcode lookup</strong>
+      <strong>Instant search &amp; passcode lookup</strong>
       <br />
       <sub>Search by chest name, district, ID, mixed Chinese/English keywords, or type a 4-digit passcode directly, then hit Enter to jump straight there</sub>
     </td>
@@ -247,7 +272,20 @@ Turn your phone or tablet into a dedicated interactive second screen for Silver 
 
 ## Features
 
-### 1. [Headline] Smart Route Planning & Multi-Surface Sync
+### 1. [Headline] Minigame Assist (Coffee Workshop & RedVine Copilot)
+
+Open **Minigames** in the sidebar to access both **Coffee Workshop** and **RedVine Copilot**. Both support **Visual Hint** (100% read-only screen overlay, zero input) and opt-in **Auto Execute** (requires explicit risk confirmation, uses standard Win32 `SendInput`, with UIPI privilege detection, one-click admin relaunch, and instant focus-loss / mouse-takeover / `Alt + F10` emergency stops):
+
+- **Coffee Workshop**:
+  - Tracks primary and queued customer order portraits, ingredient slots, and heating/frothing progress meters, pipelining the next order automatically on handoff.
+  - Toggle **Auto Select / Auto Heat / Auto Froth** independently (disabled stages fall back to Visual Hint), adjust **0–80 ms QTE lead**, sync your action key (`Space / Enter / F / E / J / K`), and run single-frame diagnostics.
+- **RedVine Copilot (Scarlet Gambit)**:
+  - **One-time offline OCR setup**: pick your deck in **Minigames → RedVine**; the first run downloads and SHA-256 verifies ~91 MB of local OCR/runtime files with direct, mirror, and system-proxy fallback, running 100% offline afterward.
+  - **Live overlays & Dual HUD**: press `Alt + G` at the table for green play boxes, orange discard boxes, blue wax-seal prompts, gold shop prompts, and numbered informant ordering, paired with a Top Status Bar and draggable Right HUD showing score formulas, remaining target points, alternatives, and shop cost/post-balance. Press `Alt + G` again to stop.
+  - **Closed-loop AutoPilot & local learning library**: handles card selection, play/discard, hover inspection of enhanced cards, direct & target-selection wax seals, drag reordering, shop buy/sell/refresh, and round cutscenes, stopping cleanly when a run ends. Starting from Round 1 gives the most accurate deck/level tracking (mid-run starts, random effects, and unverified hand levels affect estimates; discard and shop advice use sampling). Expand **Local Learning Library** after stopping to inspect confirmed patterns stored locally in `%APPDATA%\com.silverpalace.mapcompanion\redvine\redvine.sqlite3` (conflicting samples are auto-quarantined and can be unblocked or reset).
+  - **OCR & reference credits**: offline components come from [PaddleOCR](https://huggingface.co/PaddlePaddle/PP-OCRv5_mobile_rec_onnx) and [Microsoft ONNX Runtime](https://github.com/microsoft/onnxruntime/releases/tag/v1.24.4) (verified via SHA-256); hand types, decks, and affixes reference the [Scarlet Gambit Database](https://silverpalace.life/zh-hans/database/scarlet-gambit/) and [Silver Palace Wiki](https://sp.csxylic.com/city-affairs/scarlet-gambit/) (in-game scoring is authoritative).
+
+### 2. Smart Route Planning & Multi-Surface Sync
 
 - **Three planning strategies**:
   - **Short sweep**: builds a low-backtracking sweep through every eligible uncollected marker in scope.
@@ -257,41 +295,41 @@ Turn your phone or tablet into a dedicated interactive second screen for Silver 
 - **Route stays intact when collecting any stop**: whether you collect the first stop, the final stop, or a convenient stop in the middle of your path, the route is preserved rather than cleared — the collected stop drops out and active tracking immediately updates to the new **Stop #1**.
 - **Consistent across all 4 surfaces**: route polylines, numbered badges, remaining stops, and distance stay in sync across the **Main Map, Floating Minimap, Proximity HUD, and Phone Map**. Reorder from your current location after teleporting, skip individual stops, or pause and resume across app restarts (stored locally in `route.json`).
 
-### 2. [Headline] Interactive Phone Map (PC-Parity Controls & Two-Way Sync)
+### 3. Interactive Phone Map (PC-Parity Controls & Two-Way Sync)
 
 - **Zero-install QR pairing**: select your LAN adapter in **Phone Map**, click **Start Sharing**, and scan the QR code from your phone or tablet browser. Supports dark/light themes and portrait/landscape layouts.
 - **Full PC-parity marker interactions**: tap any marker on mobile to view its location screenshot (zoomable), notes, Reactor Crystal rewards, and 4-digit passcode (one-tap copy), and perform every PC action — **Track target, tag/untag "Collect Later" with reason tags, adjust height calibration, edit & save personal notes, and mark collected**.
 - **Mobile route planning**: open **Plan Route** directly from the mobile bottom bar to configure strategies, preview stops, start, skip, or end routes without leaving your game. Every marker edit, tracked target, and route change syncs **two-way in real time** with the PC app even when minimized.
 - **Private LAN-only design**: sharing is disabled by default, each QR code pairs once, and stopping sharing or closing the app invalidates old sessions immediately. All traffic stays strictly on your local network.
 
-### 3. Live positioning, movement trail & underground floors
+### 4. Live positioning, movement trail & underground floors
 
 - **Follows as you play**: reads your in-game top-left minimap to show where you are and which way you're facing. Works whether your game minimap is locked north or rotates with the camera.
 - **Remembers where you walked**: keeps the last **10 minutes** of your path by default (switchable to 5 / 8 / 10 / 15 minutes or clear with one click) so you don't double back in big districts.
 - **Pauses cleanly**: opening menus, cutscenes, or unlocatable scenes pauses tracking automatically so the marker never jumps around (entering ordinary rooms won't trigger a false pause). Resumes as soon as you're back to exploring.
 - **Sync with the in-game map**: press `M` to open the in-game map, then `Alt + S` to align the companion to the exact area you're viewing and recalibrate your position.
-- **Win11 HDR & ultrawide ready**: handles Windows 11 HDR automatically without washed-out capture. On 21:9, 16:10, or 32:9 screens, open **Settings → Tracking & Calibration** to run auto-detect or drag the green ring onto your minimap and save (stored separately per aspect ratio).
+- **Win11 HDR, ultrawide & remote-display ready**: automatically uses WGC capture for Windows 11 HDR and virtual/remote displays (e.g. GameViewer / Parsec) without washed-out capture or hidden overlays. On 21:9, 16:10, or 32:9 screens, open **Settings → Tracking & Calibration** to run auto-detect or drag the green ring onto your minimap and save (stored separately per aspect ratio).
 
-### 4. Floating Minimap & mini orb (stay in the game)
+### 5. Floating Minimap & mini orb (stay in the game)
 
 - **Collapses into a Floating Minimap**: press `Alt + M` to shrink the main window into a movable, resizable floating minimap (you can switch back to the compact mini orb in Settings anytime).
 - **Nearby spots & routes at a glance**: shows surrounding terrain, uncollected markers, height tags, "Collect Later" clock icons, your trail, **active route paths with stop badges**, and the bottom route progress pill. Supports fixed north or rotate-with-view with a live compass needle.
 - **Never blocks gameplay**: clicks pass straight through to the game while you run or fight. Hold `Alt` to bring up your cursor so you can move or resize it, scroll to zoom, left-click a marker to track it, or right-click to mark it collected (`Shift + Right-click` for "Collect Later").
 
-### 5. Collectible tracking, sewer previews & Quick Peek (`Alt + N` / `Alt + Q`)
+### 6. Collectible tracking, sewer previews & Quick Peek (`Alt + N` / `Alt + Q`)
 
 - **Find nearest**: press `Alt + N` to prioritize uncollected markers in your district using your category, height, and passcode filters (skipping deferred items by default). Selecting **Collect Later** in the sidebar focuses Find Nearest, Skip, auto-advance, the minimap, proximity alerts, and Quick Peek solely on that list until you exit the view.
 - **Synced everywhere**: your target line and direction show up together on the main map, Floating Minimap, Proximity HUD, and Phone Map. Once collected, it automatically advances to the next closest item (toggleable in Settings).
 - **Sewer routing & entrance photo previews**: hover any sewer entrance badge on the surface map to see its real location photo (left-click to enter, right-click for full size). If you track an underground chest while on the surface, it guides you to the nearest sewer entrance first — and holding `Alt` over the HUD target card or pressing `Alt + Q` shows that entrance photo immediately.
 - **Quick Peek guide photo (`Alt + Q`)**: hold `Alt + Q` while playing to pop up the location screenshot, height, 4-digit passcode, and notes for your tracked or nearby item without leaving the game — hides on release and never steals focus (switchable to press-to-toggle in **Settings → Minimap & HUD**).
 
-### 6. Proximity alerts & "Collect Later"
+### 7. Proximity alerts & "Collect Later"
 
 - **Shows up only when you're close**: by default, the Proximity HUD sits neatly below the Floating Minimap without overlapping. When a route is active, its header shows your route strategy, remaining stops/distance, and locks onto Stop #1. Walk near uncollected items to see direction, distance, height, 4-digit passcodes, and prerequisite hints (alert distance tunable from 20% to 80%).
 - **One-hand marking**: while alerts are on screen, press `Alt + 1~5` to mark that item collected, or `Alt + X` within 5 seconds to undo. Hotkeys release automatically when nothing is nearby, and you can change the modifier key or turn them off.
 - **Tag tricky spots "Collect Later"**: missing a quest, waiting on a time window, or can't reach a chest yet? Click the clock icon on the detail card (PC or phone) or HUD (or `Alt + Right-click` on the main map / `Shift + Right-click` on the Floating Minimap) and pick a reason. It won't count toward completion or spam your proximity alerts, clears automatically once collected, and has a one-click sidebar filter for cleanup runs.
 
-### 7. Reactor Crystal stats, height tags & clean settings
+### 8. Reactor Crystal stats, height tags & clean settings
 
 - **Reactor Crystal Statistics**: the sidebar card tracks estimated remaining Reactor Crystals for both the entire city and your current filter, with a full breakdown by marker type or district (see [crystal breakdown](docs/crystal-checklist.md)).
 - **Height tags**: height tags use the ground on your current floor as a reference. Markers with insufficient evidence show **Unknown** and can be updated on either PC or mobile detail cards.
@@ -317,25 +355,25 @@ Turn your phone or tablet into a dedicated interactive second screen for Silver 
 ## Quick Start
 
 1. **Download & extract**: grab the latest version from the [Releases page](https://github.com/XinLinYu/silver-palace-map-companion/releases/latest):
-   - **Full edition (`SilverPalaceMapCompanion-v1.4.0-win-x64-full.zip`, recommended)**: includes the offline map and all 1,568 markers. **Extract the whole ZIP to a folder** first, then run `白银之城全收集地图助手.exe` (don't launch from inside the ZIP or pull out only the `.exe`).
-   - **Lite edition (`SilverPalaceMapCompanion-v1.4.0-win-x64-lite.zip`)**: app executable only. On first launch, click **Download Data** (~7 MB) and you're ready in seconds.
-2. **Set game display mode**: set Silver Palace to **Borderless Windowed** or **Windowed** so the map and floating minimap can stay on top of the game.
+   - **Full edition (`SilverPalaceMapCompanion-v1.5.2-win-x64-full.zip`, recommended)**: includes the offline map and all 1,568 markers. **Extract the whole ZIP to a folder** first, then run `白银之城全收集地图助手.exe` (don't launch from inside the ZIP or pull out only the `.exe`).
+   - **Lite edition (`SilverPalaceMapCompanion-v1.5.2-win-x64-lite.zip`)**: app executable only. On first launch, click **Download Data** (~7 MB) and you're ready in seconds.
+2. **Set game display mode**: set Silver Palace to **Borderless Windowed** or **Windowed** so the map, floating minimap, and minigame overlays can stay on top of the game.
 3. **Wait a few seconds on first launch**: the first run takes about **5–10 seconds** to build the local positioning index. Once it shows ready, switch back to the game — future launches are instant.
-4. **Start clearing**: press `Alt + M` anytime to toggle between the main map and Floating Minimap, open **Plan Route** to generate an optimized sweep path, open **Phone Map** to pair your phone for two-way second-screen control, press `Alt + N` for the nearest collectible, or hold `Alt + Q` to Quick Peek location photos.
+4. **Start clearing & playing**: press `Alt + M` anytime to toggle between the main map and Floating Minimap, open **Plan Route** or **Phone Map** for collection sweeps, or open **Minigames** for Coffee Workshop & RedVine Copilot (`Alt + G` start/stop, `Alt + F10` emergency stop).
 
 ---
 
 ## Hotkeys
 
-> Rebind any global hotkey under **Settings → Hotkeys & Theme** by clicking and pressing your preferred keys.
+> Rebind any global hotkey under **Settings → Hotkeys & Look** by clicking and pressing your preferred keys.
 
 | Control | Action |
 | :--- | :--- |
 | `Alt + M` | Show the main map centered on you / collapse to Floating Minimap (or mini orb) and return focus to the game |
 | `Alt + S` | After opening the in-game map with `M`, align the view and recalibrate your position |
+| `Alt + G` / `Alt + F10` | Start/stop selected Minigame Assist (Coffee Workshop or RedVine Copilot) / Emergency Stop |
 | `Alt + N` | Find the nearest uncollected item (current district first) and start tracking |
 | `Alt + Q` | Hold to Quick Peek the location photo and passcode for your tracked or nearby item; hides on release (switchable to toggle in Settings) |
-| `Alt + G` / `Alt + F10` | Manually start/stop Minigame Assist (Phase 1: Coffee Workshop; read-only Visual Hint by default, opt-in Auto Execute) / Emergency Stop |
 | `Alt + 1~5` / `Alt + X` | Mark the matching Proximity HUD item collected / undo within 5 seconds |
 | **Hover / click sewer badge** | Hover to preview the entrance photo · Left-click to enter the sewer layer · Right-click to open full size |
 | **Left-click marker** | View notes, 4-digit passcode (one-click copy), crystal rewards, track target, and location photo |
@@ -355,15 +393,15 @@ Turn your phone or tablet into a dedicated interactive second screen for Silver 
 
 This tool strictly follows **0 injection, 0 memory access, 0 decompilation, and 0 target-process handles**, with all source code open for inspection:
 - **Map tracking, Floating Minimap, Proximity HUD, and Minigame "Visual Hint" mode (default)**: 100% read-only screen recognition and overlay hints — zero simulated input, no admin rights required.
-- **Minigame "Auto Execute" mode (off by default, requires explicit risk confirmation)**: uses standard Win32 `SendInput` only, which may still violate online game Terms of Service or trigger anti-cheat heuristics — use strictly at your own discretion. If the game runs elevated, Windows UIPI blocks input automatically (this companion never attempts to bypass OS privilege boundaries).
+- **Minigame "Auto Execute" mode (requires explicit risk confirmation)**: uses standard Win32 `SendInput` only, with focus-loss, mouse-takeover, and `Alt + F10` emergency stops. Simulated input may still violate online game Terms of Service or trigger anti-cheat heuristics — use strictly at your own discretion. If the game runs elevated, Windows UIPI blocks input automatically (this companion never attempts to bypass OS privilege boundaries).
 </details>
 
 <details>
-<summary><strong>Why isn't the map showing on top of the game?</strong></summary>
+<summary><strong>Why isn't the map or minigame overlay showing on top of the game?</strong></summary>
 
 Check two things:
 1. Silver Palace is set to **Borderless Windowed** or **Windowed** (exclusive fullscreen hides all overlays).
-2. **Always on top of the game** is turned on in **Settings → Hotkeys & Theme**.
+2. **Always on top** is turned on in **Settings → Hotkeys & Look**.
 </details>
 
 <details>
@@ -382,13 +420,13 @@ Check these 4 items:
 - **First-run indexing**: the very first launch takes 5–10 seconds to prepare local tracking data; once ready, tracking starts automatically.
 - **Auto-pause on non-gameplay screens**: menus, the big map, cutscenes, or the map window covering the top-left minimap pause tracking to avoid jumps. It resumes immediately once you're back in gameplay.
 - **Quick manual sync**: press `M` in game to open the big map, then press `Alt + S` to recalibrate on the spot.
-- **Ultrawide or Windows 11 HDR**: open **Settings → Tracking & Calibration**, make sure capture is set to **Auto** or **Force WGC**, then open the calibration window to run auto-detect or align the green circle with your minimap and save.
+- **Ultrawide, remote displays, or Windows 11 HDR**: open **Settings → Tracking & Calibration**, make sure capture is set to **Auto** or **Force WGC**, then open the calibration window to run auto-detect or align the green circle with your minimap and save.
 </details>
 
 <details>
-<summary><strong>How do updates work? Will I lose my progress?</strong></summary>
+<summary><strong>How do updates work? Will I lose my progress or learning library?</strong></summary>
 
-Updates are automatic. Map markers refresh silently in the background without restarting. When a new app version is downloaded, you can click the top update icon to restart right away, or simply let it apply automatically the next time you open the app. Only the executable is replaced — your offline map and progress stay intact.
+Updates are automatic. Map markers refresh silently in the background without restarting. When a new app version is downloaded, you can click the top update icon to restart right away, or simply let it apply automatically the next time you open the app. Only the executable is replaced — your offline map, collection progress, routes, and RedVine OCR files / learning library stay intact.
 </details>
 
 <details>

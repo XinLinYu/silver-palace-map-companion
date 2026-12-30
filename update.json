@@ -1,11 +1,11 @@
 {
-    "version":  "1.4.0",
-    "pubDate":  "2026-12-27",
-    "notes":  "1. 新增路线规划（最短清图 / 最高价值 / 收益优先）与全端实时同步，收集路径任意点位均保持路径并自动追踪首站。\n2. 手机端地图全面升级为与 PC 端一致的标记点操作体验，并新增手机端路线规划与实时双向同步。\n3. 新增反应釜晶体统计与明细查看，支持按类型与城区统计剩余预估晶体。\n4. 新增版本更新提示弹窗与路线规划/手机地图深度新手引导，并完成全链路性能优化。",
+    "version":  "1.5.2",
+    "pubDate":  "2026-12-30",
+    "notes":  "1. 新增小游戏助手（咖啡工坊 \u0026 红藤秘弈）：支持纯视觉提示与自动执行双模式、实时双 HUD 及多重急停保护。\n2. 红藤自动化实测加固：修复分数重读卡死、选牌类火漆用印、强化牌识别、知情者定位与 Alt+G 启停冲突。\n3. 路线规划、手机地图同步与捕获优化：路线规划提速、收起主窗保持手机同步，新增远程串流自动 WGC 适配。",
     "assetName":  "SilverPalaceMapCompanion.exe",
-    "sha256":  "94dde22f1a613de7ea3fcbf76f4a64798e7f92f09653edc4d988e845ce86a887",
-    "size":  20665856,
-    "githubUrl":  "https://github.com/XinLinYu/silver-palace-map-companion/releases/download/v1.4.0/SilverPalaceMapCompanion.exe",
+    "sha256":  "93397e31753bcc26539e84827cf3c99c51083b9013bf86dcdbf124ae67a85423",
+    "size":  24476160,
+    "githubUrl":  "https://github.com/XinLinYu/silver-palace-map-companion/releases/download/v1.5.2/SilverPalaceMapCompanion.exe",
     "mirrorUrls":  [
 
                    ],

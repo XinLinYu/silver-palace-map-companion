@@ -11,6 +11,53 @@ export interface VersionReleaseNotes {
 }
 
 const RELEASE_NOTES: Record<string, VersionReleaseNotes> = {
+  '1.5.2': {
+    version: '1.5.2',
+    items: {
+      'zh-CN': [
+        {
+          title: '小游戏助手 · 咖啡工坊',
+          desc: '支持纯视觉提示与自动执行，涵盖订单识别、温控与奶泡求解，提供切窗与 Alt+F10 急停保护。',
+        },
+        {
+          title: '小游戏助手 · 红藤秘弈',
+          desc: '支持离线识牌算分、用印与商店决策及全自动闭环，配备实时双 HUD 与本地学习库。',
+        },
+        {
+          title: '识别修复与全端优化',
+          desc: '修复红藤分数重读、用印选牌与知情者识别问题，新增远程串流自动 WGC，优化路线与手机同步。',
+        },
+      ],
+      'zh-TW': [
+        {
+          title: '小遊戲助手 · 咖啡工坊',
+          desc: '支援純視覺提示與自動執行，涵蓋訂單辨識、溫控與奶泡求解，提供切窗與 Alt+F10 急停保護。',
+        },
+        {
+          title: '小遊戲助手 · 紅藤秘弈',
+          desc: '支援離線識牌算分、用印與商店決策及全自動閉環，配備即時雙 HUD 與本機學習庫。',
+        },
+        {
+          title: '辨識修復與全端最佳化',
+          desc: '修復紅藤分數重讀、用印選牌與知情者辨識問題，新增遠端串流自動 WGC，最佳化路線與手機同步。',
+        },
+      ],
+      'en-US': [
+        {
+          title: 'Minigame Assist: Coffee Workshop',
+          desc: 'Visual hints and opt-in auto-execute for orders, heating, and frothing, with focus-loss and Alt+F10 safety stops.',
+        },
+        {
+          title: 'Minigame Assist: RedVine Copilot',
+          desc: 'Offline OCR table scoring, wax seal & shop guidance, live dual HUD, and full auto-execute support.',
+        },
+        {
+          title: 'Fixes, Capture & Sync',
+          desc: 'Hardened RedVine score/seal/contact OCR, added remote-display auto-WGC, and sped up routing & phone sync.',
+        },
+      ],
+    },
+  },
   '1.4.0': {
     version: '1.4.0',
     items: {
